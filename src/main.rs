@@ -1,10 +1,14 @@
 mod app;
 mod claude;
 mod config;
+#[allow(dead_code)] // TODO(step 4): wired up with the pane
+mod event;
 mod git;
 #[allow(dead_code)] // wired up with the pane
 mod keys;
 mod naming;
+#[allow(dead_code)] // TODO(step 4): wired up with the pane
+mod pane;
 mod ui;
 
 use anyhow::Result;
@@ -12,8 +16,9 @@ use app::{Action, App};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self as term_event, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
+    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -103,8 +108,8 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
         terminal.draw(|f| ui::draw(f, app))?;
 
         let mut action = app.poll();
-        if matches!(action, Action::None) && event::poll(Duration::from_millis(100))? {
-            match event::read()? {
+        if matches!(action, Action::None) && term_event::poll(Duration::from_millis(100))? {
+            match term_event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => action = app.on_key(key),
                 Event::Paste(text) => app.on_paste(&text),
                 _ => {}
@@ -156,7 +161,7 @@ fn wait_for_return() {
     if enable_raw_mode().is_err() {
         return;
     }
-    while let Ok(ev) = event::read() {
+    while let Ok(ev) = term_event::read() {
         if let Event::Key(key) = ev
             && key.kind == KeyEventKind::Press
             && (matches!(key.code, KeyCode::Enter | KeyCode::Esc)

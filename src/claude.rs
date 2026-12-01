@@ -1,6 +1,7 @@
 //! Launching Claude Code in a worktree.
 
 use anyhow::{Context, Result, ensure};
+use portable_pty::CommandBuilder;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 
@@ -64,6 +65,36 @@ pub fn run_inline(cwd: &Path, session: &Session) -> Result<ExitStatus> {
         .current_dir(cwd)
         .status()
         .with_context(|| format!("failed to start `{}`", claude_bin()))
+}
+
+/// The command for a Claude session in the pane. The child sees a plain
+/// xterm: variables naming the outer terminal are removed, or Claude might
+/// use features the pane's emulator lacks.
+#[allow(dead_code)] // TODO(step 4): used by App::start_pane
+pub fn pane_command(cwd: &Path, session: &Session) -> Result<CommandBuilder> {
+    ensure_dir(cwd)?;
+    let mut cmd = CommandBuilder::new(claude_bin());
+    cmd.args(session.args(cwd));
+    cmd.cwd(cwd);
+    cmd.env("TERM", "xterm-256color");
+    cmd.env("COLORTERM", "truecolor");
+    cmd.env("MEAT_PROXY_PANE", "1");
+    for k in [
+        "TERM_PROGRAM",
+        "TERM_PROGRAM_VERSION",
+        "TMUX",
+        "TMUX_PANE",
+        "GHOSTTY_RESOURCES_DIR",
+        "GHOSTTY_BIN_DIR",
+        "GHOSTTY_SHELL_FEATURES",
+        "KITTY_WINDOW_ID",
+        "ITERM_SESSION_ID",
+        "LC_TERMINAL",
+        "LC_TERMINAL_VERSION",
+    ] {
+        cmd.env_remove(k);
+    }
+    Ok(cmd)
 }
 
 fn ensure_dir(cwd: &Path) -> Result<()> {

@@ -1,0 +1,711 @@
+//! Claude sessions running in pseudo-terminals inside the app.
+//!
+//! Each session has three threads: a reader that feeds the child's output to
+//! a `vt100` parser (and answers its terminal queries), a writer that sends
+//! our input to the child, and a waiter that reports the child's exit. The
+//! main thread draws from the shared parser.
+
+use crate::event::AppEvent;
+use crate::keys;
+use portable_pty::CommandBuilder;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+use tui_term::vt100;
+
+pub type SessionId = u64;
+
+pub enum PtyEvent {
+    /// New output was parsed. At most one is in flight per session: the
+    /// receiver calls `clear_wake` before drawing.
+    Output(SessionId),
+    Exited(SessionId, ExitInfo),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExitInfo {
+    pub code: u32,
+    pub signal: Option<String>,
+    pub success: bool,
+}
+
+impl From<portable_pty::ExitStatus> for ExitInfo {
+    fn from(st: portable_pty::ExitStatus) -> Self {
+        ExitInfo {
+            code: st.exit_code(),
+            signal: st.signal().map(String::from),
+            success: st.success(),
+        }
+    }
+}
+
+impl ExitInfo {
+    /// The signal is checked first: portable-pty reports code 1 for a
+    /// signal death.
+    pub fn describe(&self) -> String {
+        match &self.signal {
+            Some(sig) => format!("stopped ({sig})"),
+            None if self.success => "exited".into(),
+            None => format!("exited with code {}", self.code),
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+pub enum State {
+    Running,
+    /// Hung up, waiting for the child to exit.
+    Stopping,
+    Exited(ExitInfo),
+}
+
+/// Largest OSC 52 payload forwarded to the outer terminal.
+const CLIPBOARD_MAX: usize = 1 << 20;
+
+/// What the child asked of its terminal beyond drawing: replies to
+/// queries, the title, bells, and modes vt100 doesn't track.
+#[derive(Default)]
+pub struct Hooks {
+    /// Bytes to write back to the child (DSR/DA replies).
+    pub replies: Vec<u8>,
+    /// OSC 0/2 window title.
+    pub title: Option<String>,
+    /// BEL, OSC 9, OSC 99 or OSC 777;notify since last taken.
+    pub bell: bool,
+    /// Synchronized output (DECSET 2026) on since this instant.
+    pub sync_since: Option<Instant>,
+    /// Focus in/out reports (DECSET 1004) requested.
+    pub focus_reporting: bool,
+    /// The last OSC 52 clipboard write (base64), not yet forwarded.
+    pub clipboard: Option<Vec<u8>>,
+}
+
+impl vt100::Callbacks for Hooks {
+    fn audible_bell(&mut self, _: &mut vt100::Screen) {
+        self.bell = true;
+    }
+
+    fn set_window_title(&mut self, _: &mut vt100::Screen, title: &[u8]) {
+        self.title = Some(String::from_utf8_lossy(title).into_owned());
+    }
+
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
+        if data.len() <= CLIPBOARD_MAX {
+            self.clipboard = Some(data.to_vec());
+        }
+    }
+
+    // vt100 calls this once per parameter it doesn't know, each time with
+    // the full parameter list, so everything here must be idempotent.
+    fn unhandled_csi(
+        &mut self,
+        screen: &mut vt100::Screen,
+        i1: Option<u8>,
+        i2: Option<u8>,
+        params: &[&[u16]],
+        c: char,
+    ) {
+        let first = params.first().and_then(|p| p.first()).copied().unwrap_or(0);
+        match (i1, i2, c) {
+            (None, None, 'n') if first == 6 => {
+                let (row, col) = screen.cursor_position();
+                self.replies
+                    .extend(format!("\x1b[{};{}R", row + 1, col + 1).bytes());
+            }
+            (None, None, 'n') if first == 5 => self.replies.extend(b"\x1b[0n"),
+            (None, None, 'c') if first == 0 => self.replies.extend(b"\x1b[?62;22c"),
+            (Some(b'>'), None, 'c') => self.replies.extend(b"\x1b[>0;0;0c"),
+            (Some(b'?'), None, 'h' | 'l') => {
+                let on = c == 'h';
+                for p in params {
+                    match p.first() {
+                        Some(2026) => {
+                            self.sync_since = if on {
+                                self.sync_since.or(Some(Instant::now()))
+                            } else {
+                                None
+                            }
+                        }
+                        Some(1004) => self.focus_reporting = on,
+                        _ => {}
+                    }
+                }
+            }
+            // Deliberately unanswered: `CSI ? u` (the kitty keyboard query).
+            // Apps follow it with DA1 as a sentinel and, getting no `?u`
+            // reply, stay on legacy keys, which is what `keys` produces.
+            _ => {}
+        }
+    }
+
+    fn unhandled_osc(&mut self, _: &mut vt100::Screen, params: &[&[u8]]) {
+        match params.first() {
+            Some(&b"9") | Some(&b"99") => self.bell = true,
+            Some(&b"777") if params.get(1) == Some(&&b"notify"[..]) => self.bell = true,
+            _ => {}
+        }
+    }
+}
+
+pub type Parser = vt100::Parser<Hooks>;
+
+pub struct PaneSession {
+    pub id: SessionId,
+    pub path: PathBuf,
+    pub parser: Arc<Mutex<Parser>>,
+    /// To the writer thread. `None` once closed.
+    input: Option<mpsc::Sender<Vec<u8>>>,
+    /// An `Output` event is in flight.
+    wake: Arc<AtomicBool>,
+    /// The wait thread has reaped the child.
+    reaped: Arc<AtomicBool>,
+    /// `None` for test fakes.
+    pty: Option<PtyHandles>,
+    pub state: State,
+    /// Remove the session from the app once its `Exited` event arrives.
+    pub close_on_exit: bool,
+    /// Rows, cols last applied.
+    pub size: (u16, u16),
+    pub last_output: Instant,
+    /// Wants the user's attention (rang the bell, or started unseen).
+    pub attention: bool,
+}
+
+struct PtyHandles {
+    master: Box<dyn portable_pty::MasterPty + Send>,
+    killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
+}
+
+impl PaneSession {
+    /// Start `cmd` in a new PTY of `size` (rows, cols). Output and exit are
+    /// reported on `tx`.
+    #[cfg(unix)]
+    pub fn spawn(
+        id: SessionId,
+        path: PathBuf,
+        cmd: CommandBuilder,
+        size: (u16, u16),
+        tx: mpsc::Sender<AppEvent>,
+    ) -> anyhow::Result<Self> {
+        use portable_pty::{PtySize, native_pty_system};
+        use std::io::{Read, Write};
+        use std::thread;
+
+        let (rows, cols) = size;
+        let pair = native_pty_system().openpty(PtySize {
+            rows,
+            cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+        let mut child = pair.slave.spawn_command(cmd)?;
+        // Without this the reader never sees EOF when the child exits.
+        drop(pair.slave);
+
+        let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+            rows,
+            cols,
+            0,
+            Hooks::default(),
+        )));
+        let wake = Arc::new(AtomicBool::new(false));
+        let reaped = Arc::new(AtomicBool::new(false));
+
+        // Writer: our own dup of the master fd, never `take_writer()`,
+        // whose drop types "\n" + EOF into the child.
+        let mut writer = dup_master(&*pair.master)?;
+        let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
+        thread::spawn(move || {
+            while let Ok(bytes) = in_rx.recv() {
+                if writer
+                    .write_all(&bytes)
+                    .and_then(|_| writer.flush())
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let mut reader = pair.master.try_clone_reader()?;
+        {
+            let (parser, wake, tx, replies) =
+                (parser.clone(), wake.clone(), tx.clone(), in_tx.clone());
+            thread::spawn(move || {
+                let mut buf = vec![0u8; 1 << 16];
+                loop {
+                    let n = match reader.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
+                    };
+                    let out = {
+                        let mut p = lock(&parser);
+                        p.process(&buf[..n]);
+                        std::mem::take(&mut p.callbacks_mut().replies)
+                    };
+                    if !out.is_empty() {
+                        let _ = replies.send(out);
+                    }
+                    if !wake.swap(true, SeqCst)
+                        && tx.send(AppEvent::Pty(PtyEvent::Output(id))).is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+
+        let killer = child.clone_killer();
+        {
+            let reaped = reaped.clone();
+            thread::spawn(move || {
+                let info = match child.wait() {
+                    Ok(st) => st.into(),
+                    Err(_) => ExitInfo {
+                        code: 1,
+                        signal: None,
+                        success: false,
+                    },
+                };
+                reaped.store(true, SeqCst);
+                let _ = tx.send(AppEvent::Pty(PtyEvent::Exited(id, info)));
+            });
+        }
+
+        Ok(PaneSession {
+            id,
+            path,
+            parser,
+            input: Some(in_tx),
+            wake,
+            reaped,
+            pty: Some(PtyHandles {
+                master: pair.master,
+                killer,
+            }),
+            state: State::Running,
+            close_on_exit: false,
+            size,
+            last_output: Instant::now(),
+            attention: false,
+        })
+    }
+
+    #[cfg(not(unix))]
+    pub fn spawn(
+        _id: SessionId,
+        _path: PathBuf,
+        _cmd: CommandBuilder,
+        _size: (u16, u16),
+        _tx: mpsc::Sender<AppEvent>,
+    ) -> anyhow::Result<Self> {
+        anyhow::bail!("the Claude pane needs a Unix system")
+    }
+
+    /// A session with no process: what's sent arrives on the receiver.
+    #[cfg(test)]
+    pub fn fake(id: SessionId, path: PathBuf) -> (Self, mpsc::Receiver<Vec<u8>>) {
+        let (tx, rx) = mpsc::channel();
+        let session = PaneSession {
+            id,
+            path,
+            parser: Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
+                24,
+                80,
+                0,
+                Hooks::default(),
+            ))),
+            input: Some(tx),
+            wake: Arc::new(AtomicBool::new(false)),
+            reaped: Arc::new(AtomicBool::new(false)),
+            pty: None,
+            state: State::Running,
+            close_on_exit: false,
+            size: (24, 80),
+            last_output: Instant::now(),
+            attention: false,
+        };
+        (session, rx)
+    }
+
+    pub fn lock(&self) -> MutexGuard<'_, Parser> {
+        lock(&self.parser)
+    }
+
+    /// Queue bytes for the child. Does nothing unless it's running.
+    pub fn send(&self, bytes: Vec<u8>) {
+        if self.is_running()
+            && let Some(input) = &self.input
+        {
+            let _ = input.send(bytes);
+        }
+    }
+
+    pub fn paste(&self, text: &str) {
+        let bracketed = self.lock().screen().bracketed_paste();
+        self.send(keys::paste_bytes(text, bracketed));
+    }
+
+    pub fn resize(&mut self, rows: u16, cols: u16) {
+        if let Some(pty) = &self.pty {
+            let _ = pty.master.resize(portable_pty::PtySize {
+                rows,
+                cols,
+                pixel_width: 0,
+                pixel_height: 0,
+            });
+        }
+        self.lock().screen_mut().set_size(rows, cols);
+        self.size = (rows, cols);
+    }
+
+    /// Send SIGHUP, the way closing a terminal window does. Only while the
+    /// child is running and unreaped, so a reused pid is never signalled.
+    pub fn hangup(&mut self) {
+        if self.state != State::Running || self.reaped.load(SeqCst) {
+            return;
+        }
+        if let Some(pty) = &mut self.pty {
+            let _ = pty.killer.kill();
+        }
+        self.state = State::Stopping;
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.state == State::Running
+    }
+
+    /// Running and printed something in the last 700 ms.
+    pub fn working(&self) -> bool {
+        self.is_running() && self.last_output.elapsed() < Duration::from_millis(700)
+    }
+
+    pub fn clear_wake(&self) {
+        self.wake.store(false, SeqCst);
+    }
+}
+
+fn lock(parser: &Mutex<Parser>) -> MutexGuard<'_, Parser> {
+    parser.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// A `File` on a duplicate of the master fd. Dropping it is a plain
+/// `close`, unlike portable-pty's writer.
+#[cfg(unix)]
+fn dup_master(master: &dyn portable_pty::MasterPty) -> std::io::Result<std::fs::File> {
+    use std::os::fd::BorrowedFd;
+    let fd = master
+        .as_raw_fd()
+        .ok_or_else(|| std::io::Error::other("no master fd"))?;
+    // SAFETY: `fd` is the live master fd owned by `master` for the duration
+    // of this call; it's duplicated (F_DUPFD_CLOEXEC), not taken.
+    let owned = unsafe { BorrowedFd::borrow_raw(fd) }.try_clone_to_owned()?;
+    Ok(std::fs::File::from(owned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parser() -> Parser {
+        vt100::Parser::new_with_callbacks(24, 80, 0, Hooks::default())
+    }
+
+    fn replies(p: &mut Parser) -> Vec<u8> {
+        std::mem::take(&mut p.callbacks_mut().replies)
+    }
+
+    #[test]
+    fn hooks_dsr_reply() {
+        let mut p = parser();
+        p.process(b"\x1b[3;5H\x1b[6n");
+        assert_eq!(replies(&mut p), b"\x1b[3;5R");
+        p.process(b"\x1b[5n");
+        assert_eq!(replies(&mut p), b"\x1b[0n");
+    }
+
+    #[test]
+    fn hooks_da_replies() {
+        let mut p = parser();
+        p.process(b"\x1b[c");
+        assert_eq!(replies(&mut p), b"\x1b[?62;22c");
+        p.process(b"\x1b[>c");
+        assert_eq!(replies(&mut p), b"\x1b[>0;0;0c");
+    }
+
+    #[test]
+    fn hooks_kitty_query_unanswered() {
+        let mut p = parser();
+        p.process(b"\x1b[?u");
+        assert!(replies(&mut p).is_empty());
+        p.process(b"\x1b[?u\x1b[c");
+        assert_eq!(replies(&mut p), b"\x1b[?62;22c");
+    }
+
+    #[test]
+    fn hooks_decset_combined_idempotent() {
+        let mut p = parser();
+        p.process(b"\x1b[?1004;2026h");
+        assert!(p.callbacks().focus_reporting);
+        let since = p.callbacks().sync_since;
+        assert!(since.is_some());
+        p.process(b"\x1b[?2026h");
+        assert_eq!(p.callbacks().sync_since, since, "start time kept");
+        p.process(b"\x1b[?1;2026l");
+        assert!(p.callbacks().sync_since.is_none());
+        assert!(p.callbacks().focus_reporting);
+        p.process(b"\x1b[?1004l");
+        assert!(!p.callbacks().focus_reporting);
+    }
+
+    #[test]
+    fn hooks_title_bell_notify() {
+        let mut p = parser();
+        p.process(b"\x1b]0;hi\x07");
+        assert_eq!(p.callbacks().title.as_deref(), Some("hi"));
+        assert!(!p.callbacks().bell, "a BEL ending an OSC isn't a bell");
+        for seq in [&b"\x07"[..], b"\x1b]9;done\x07", b"\x1b]777;notify;a;b\x07"] {
+            p.callbacks_mut().bell = false;
+            p.process(seq);
+            assert!(p.callbacks().bell, "{seq:?}");
+        }
+    }
+
+    #[test]
+    fn hooks_osc52_captured() {
+        let mut p = parser();
+        p.process(b"\x1b]52;c;aGk=\x07");
+        assert_eq!(p.callbacks().clipboard.as_deref(), Some(&b"aGk="[..]));
+    }
+
+    #[test]
+    fn exit_info_describe() {
+        let hup = ExitInfo {
+            code: 1,
+            signal: Some("Hangup".into()),
+            success: false,
+        };
+        assert_eq!(hup.describe(), "stopped (Hangup)");
+        let ok = ExitInfo {
+            code: 0,
+            signal: None,
+            success: true,
+        };
+        assert_eq!(ok.describe(), "exited");
+        let bad = ExitInfo {
+            code: 2,
+            signal: None,
+            success: false,
+        };
+        assert_eq!(bad.describe(), "exited with code 2");
+    }
+}
+
+/// Integration tests against real processes in real PTYs. They skip (and
+/// pass) where no PTY can be opened.
+#[cfg(all(test, unix))]
+mod pty_tests {
+    use super::*;
+    use portable_pty::{PtySize, native_pty_system};
+    use std::io::{Read, Write};
+
+    const DEADLINE: Duration = Duration::from_secs(10);
+
+    fn pty_or_skip() -> bool {
+        match native_pty_system().openpty(PtySize::default()) {
+            Ok(_) => true,
+            Err(e) => {
+                eprintln!("skipping: no pty available ({e})");
+                false
+            }
+        }
+    }
+
+    fn sh(script: &str) -> CommandBuilder {
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.args(["-c", script]);
+        cmd
+    }
+
+    fn wait_until(mut f: impl FnMut() -> bool) -> bool {
+        let end = Instant::now() + DEADLINE;
+        while Instant::now() < end {
+            if f() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    fn text(parser: &Mutex<Parser>) -> String {
+        lock(parser).screen().contents()
+    }
+
+    fn spawn(script: &str, size: (u16, u16)) -> (PaneSession, mpsc::Receiver<AppEvent>) {
+        let (tx, rx) = mpsc::channel();
+        let s = PaneSession::spawn(1, PathBuf::from("/"), sh(script), size, tx).expect("spawn");
+        (s, rx)
+    }
+
+    fn wait_exit(rx: &mpsc::Receiver<AppEvent>) -> ExitInfo {
+        let end = Instant::now() + DEADLINE;
+        while let Ok(ev) = rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+            if let AppEvent::Pty(PtyEvent::Exited(_, info)) = ev {
+                return info;
+            }
+        }
+        panic!("no Exited event");
+    }
+
+    #[test]
+    fn pty_output_and_exit_any_order() {
+        if !pty_or_skip() {
+            return;
+        }
+        let (s, rx) = spawn("printf hi; exit 3", (24, 80));
+        let (mut output, mut exit) = (false, None);
+        let end = Instant::now() + DEADLINE;
+        while !(output && exit.is_some()) {
+            match rx.recv_timeout(end.saturating_duration_since(Instant::now())) {
+                Ok(AppEvent::Pty(PtyEvent::Output(1))) => output = true,
+                Ok(AppEvent::Pty(PtyEvent::Exited(1, info))) => exit = Some(info),
+                Ok(_) => {}
+                Err(_) => panic!("timed out: output={output} exit={exit:?}"),
+            }
+        }
+        let info = exit.unwrap();
+        assert_eq!(info.code, 3);
+        assert!(!info.success);
+        assert!(wait_until(|| text(&s.parser).contains("hi")));
+    }
+
+    #[test]
+    fn pty_echo() {
+        if !pty_or_skip() {
+            return;
+        }
+        let (mut s, _rx) = spawn("exec cat", (24, 80));
+        s.send(b"abc\r".to_vec());
+        assert!(wait_until(|| text(&s.parser).contains("abc")));
+        s.hangup();
+    }
+
+    #[test]
+    fn pty_initial_and_resized_size() {
+        if !pty_or_skip() {
+            return;
+        }
+        let (mut s, rx) = spawn("stty size; read x; stty size", (30, 100));
+        assert!(wait_until(|| text(&s.parser).contains("30 100")));
+        s.resize(40, 120);
+        s.send(b"\r".to_vec());
+        assert!(wait_until(|| text(&s.parser).contains("40 120")));
+        assert!(wait_exit(&rx).success);
+    }
+
+    #[test]
+    fn pty_hangup_reports_signal() {
+        if !pty_or_skip() {
+            return;
+        }
+        let (mut s, rx) = spawn("exec sleep 30", (24, 80));
+        s.hangup();
+        assert_eq!(s.state, State::Stopping);
+        let info = wait_exit(&rx);
+        assert_eq!(info.signal.as_deref(), Some("Hangup"));
+        assert_eq!(info.describe(), "stopped (Hangup)");
+        s.state = State::Exited(info.clone());
+        assert!(s.reaped.load(SeqCst));
+        s.hangup();
+        assert_eq!(s.state, State::Exited(info));
+    }
+
+    /// The child echoes "ready" once its tty is raw, then dumps the first
+    /// four bytes it reads.
+    const OD4: &str = "stty raw -echo; echo ready; dd bs=1 count=4 2>/dev/null | od -An -c";
+
+    #[test]
+    fn writer_drop_sends_nothing() {
+        if !pty_or_skip() {
+            return;
+        }
+        let pair = native_pty_system().openpty(PtySize::default()).unwrap();
+        let mut child = pair.slave.spawn_command(sh(OD4)).unwrap();
+        drop(pair.slave);
+        let out = Arc::new(Mutex::new(Vec::new()));
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        {
+            let out = out.clone();
+            std::thread::spawn(move || {
+                let mut b = [0u8; 4096];
+                while let Ok(n) = reader.read(&mut b) {
+                    if n == 0 {
+                        break;
+                    }
+                    out.lock().unwrap().extend_from_slice(&b[..n]);
+                }
+            });
+        }
+        let got = || String::from_utf8_lossy(&out.lock().unwrap()).into_owned();
+        assert!(wait_until(|| got().contains("ready")));
+
+        let mut w = dup_master(&*pair.master).unwrap();
+        w.write_all(b"ab").unwrap();
+        drop(w);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!got().contains("004"), "{:?}", got());
+        assert!(child.try_wait().unwrap().is_none(), "child still running");
+
+        // And the bytes did arrive: two more complete the dump.
+        let mut w = dup_master(&*pair.master).unwrap();
+        w.write_all(b"cd").unwrap();
+        assert!(
+            wait_until(|| got().contains("a   b   c   d")),
+            "{:?}",
+            got()
+        );
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn session_drop_after_close_sends_nothing() {
+        if !pty_or_skip() {
+            return;
+        }
+        let (s, rx) = spawn(OD4, (24, 80));
+        assert!(wait_until(|| text(&s.parser).contains("ready")));
+        s.send(b"ab".to_vec());
+        let parser = s.parser.clone();
+        let mut killer = s.pty.as_ref().unwrap().killer.clone_killer();
+        drop(s);
+        std::thread::sleep(Duration::from_millis(500));
+        assert!(!text(&parser).contains("004"), "{:?}", text(&parser));
+        killer.kill().unwrap();
+        assert!(wait_exit(&rx).signal.is_some());
+    }
+
+    #[test]
+    fn dsr_answered_over_pty() {
+        if !pty_or_skip() {
+            return;
+        }
+        let (s, rx) = spawn(
+            r#"stty raw -echo; printf "\033[6n"; dd bs=1 count=6 2>/dev/null | od -An -c"#,
+            (24, 80),
+        );
+        assert!(
+            wait_until(|| {
+                let t = text(&s.parser);
+                t.contains("033") && t.contains('R')
+            }),
+            "{:?}",
+            text(&s.parser)
+        );
+        assert!(wait_exit(&rx).success);
+    }
+}
