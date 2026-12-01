@@ -191,7 +191,7 @@ impl App {
         app
     }
 
-    fn with_repos(repos: Vec<Repo>) -> Self {
+    pub(crate) fn with_repos(repos: Vec<Repo>) -> Self {
         let mut app = App {
             repos,
             rows: vec![],

@@ -1,7 +1,8 @@
 //! Rendering.
 
-use crate::app::{App, Mode, Row};
+use crate::app::{App, Focus, Mode, Row};
 use crate::config::tilde;
+use crate::pane::{PaneSession, State};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -10,23 +11,59 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap,
 };
 use std::path::Path;
+use tui_term::widget::{Cursor, PseudoTerminal};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ACCENT: Color = Color::Cyan;
 
-pub fn draw(f: &mut Frame, app: &mut App) {
-    let [main, status] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(f.area());
-    if main.width < 70 {
-        draw_sidebar(f, app, main);
+/// The screen's regions. The sidebar is always there; the right side
+/// whenever there's room for a border and a cell.
+pub struct Areas {
+    pub sidebar: Rect,
+    pub right: Option<Rect>,
+    pub status: Rect,
+}
+
+pub fn layout(area: Rect) -> Areas {
+    let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
+    let w = main.width;
+    let sidebar_w = if w >= 80 {
+        (w / 4).clamp(24, 34)
     } else {
-        let width = (main.width / 2).min(36);
-        let [sidebar, detail] =
-            Layout::horizontal([Constraint::Length(width), Constraint::Min(0)]).areas(main);
-        draw_sidebar(f, app, sidebar);
-        draw_details(f, app, detail);
+        (w * 3 / 10).clamp(16, 24).min(w)
+    };
+    let [sidebar, right] =
+        Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(0)]).areas(main);
+    Areas {
+        sidebar,
+        right: (right.width >= 3).then_some(right),
+        status,
     }
-    draw_status(f, app, status);
+}
+
+/// The terminal area inside the right side's border.
+#[allow(dead_code)] // TODO: used by the main loop (next step)
+pub fn pane_inner(area: Rect) -> Option<Rect> {
+    layout(area).right.map(|r| Block::bordered().inner(r))
+}
+
+/// Big enough to run Claude in; smaller panes show a note instead and
+/// sessions keep their last size.
+pub fn fits(r: &Rect) -> bool {
+    r.width >= 20 && r.height >= 3
+}
+
+pub fn draw(f: &mut Frame, app: &mut App) {
+    let areas = layout(f.area());
+    draw_sidebar(f, app, areas.sidebar);
+    if let Some(right) = areas.right {
+        if app.shown_session().is_some() {
+            draw_session(f, app, right);
+        } else {
+            draw_details(f, app, right);
+        }
+    }
+    draw_status(f, app, areas.status);
 
     match &app.mode {
         Mode::NewWorktree { repo, input, error } => {
@@ -71,6 +108,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                         .into(),
                 );
             }
+            if running_at(app, &w.path) {
+                lines.push(Line::from("Its Claude session will be stopped."));
+            }
             if let Some(e) = error {
                 lines.push(Line::default());
                 lines.push(format!("✗ {e}").red().into());
@@ -94,6 +134,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 ]),
                 Line::from("Nothing on disk is deleted."),
             ];
+            let repo = &app.repos[*repo];
+            let mut lines = lines;
+            if running_at(app, &repo.root)
+                || repo.worktrees.iter().any(|w| running_at(app, &w.path))
+            {
+                lines.push(Line::from("Its Claude sessions will be stopped."));
+            }
             draw_popup(f, " Stop tracking ", lines, "y stop tracking · esc cancel");
         }
         Mode::ConfirmQuit { running, creating } => {
@@ -118,25 +165,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_popup(f, " Stop Claude ", lines, "y stop · esc cancel");
         }
         Mode::Help => {
-            let lines = help_lines(f.area().height);
+            let lines = help_lines(f.area().height, app.focus_key.label());
             draw_popup(f, " Keys ", lines, "any key to close");
         }
         Mode::Normal => {}
     }
 }
 
-/// Key, description.
+/// Key, description. `{key}` is replaced by the focus key.
 const KEYS: &[(&str, &str)] = &[
-    ("j k  ↑ ↓", "move"),
+    ("j k  ↑ ↓", "move · g G first / last"),
     ("J K  ⇥ ⇧⇥", "next / previous repo"),
-    ("g G", "first / last"),
+    ("⏎  l  →", "Claude here, in the pane"),
+    ("{key}", "switch focus: sidebar ⇄ pane"),
     ("n", "new worktree from a prompt"),
-    ("⏎", "open Claude here"),
     ("o", "open in a new Ghostty window"),
-    ("w", "toggle inline / new window"),
+    ("w", "⏎ opens: pane ⇄ Ghostty window"),
+    ("x", "stop / close Claude here"),
     ("d", "remove worktree · untrack repo"),
-    ("a", "add a repository"),
-    ("r", "refresh"),
+    ("a  r", "add a repository · refresh"),
     ("q", "quit"),
 ];
 
@@ -146,45 +193,95 @@ const PROMPT_KEYS: &[(&str, &str)] = &[
     ("⌃W  ⌥⌫", "delete word"),
 ];
 
-/// The help text, with the prompt keys squeezed onto one line when the
-/// screen is too short for the full layout.
-fn help_lines(screen_height: u16) -> Vec<Line<'static>> {
+const PANE_KEYS: &[(&str, &str)] = &[
+    ("{key}", "back to the sidebar"),
+    ("⇧⏎ ⌥⏎ \\⏎", "newline (⌃⏎ arrives as ⏎)"),
+    ("⏎  x", "once exited: restart · close"),
+    ("⌃Z", "disabled"),
+];
+
+/// The help text. On shorter screens the prompt and pane sections are
+/// squeezed to a line each, and on very short ones left out.
+fn help_lines(screen_height: u16, focus_key: &str) -> Vec<Line<'static>> {
     let accent = Style::new().fg(ACCENT);
+    let key_text = |key: &str| key.replace("{key}", focus_key);
     let row = |&(key, desc): &(&str, &'static str)| {
         Line::from(vec![
-            Span::styled(format!("{key:<11}"), accent),
+            Span::styled(format!("{:<11}", key_text(key)), accent),
             Span::raw(desc),
         ])
     };
+    let squeezed = |title: &'static str, keys: &[(&str, &str)]| {
+        let mut spans = vec![title.bold()];
+        for (i, &(key, desc)) in keys.iter().enumerate() {
+            spans.push(if i == 0 { " " } else { " · " }.into());
+            spans.push(Span::styled(key_text(key), accent));
+            spans.push(format!(" {desc}").into());
+        }
+        Line::from(spans)
+    };
     let mut lines: Vec<Line> = KEYS.iter().map(row).collect();
-    // Blank line and heading, then borders and a margin row above and below.
-    let full_height = KEYS.len() + 2 + PROMPT_KEYS.len() + 4;
-    if usize::from(screen_height) >= full_height {
+    // Blank line and heading per section, then borders and a margin row
+    // above and below.
+    let full_height = KEYS.len() + 2 + PROMPT_KEYS.len() + 2 + PANE_KEYS.len() + 4;
+    let height = usize::from(screen_height);
+    if height >= full_height {
         lines.push(Line::default());
         lines.push(Line::from("In a prompt".bold()));
         lines.extend(PROMPT_KEYS.iter().map(row));
-    } else {
-        let mut spans = vec!["Prompt:".bold()];
-        for (i, &(key, desc)) in PROMPT_KEYS.iter().enumerate() {
-            spans.push(if i == 0 { " " } else { " · " }.into());
-            spans.push(Span::styled(key, accent));
-            spans.push(format!(" {desc}").into());
-        }
-        lines.push(Line::from(spans));
+        lines.push(Line::default());
+        lines.push(Line::from("In the Claude pane".bold()));
+        lines.extend(PANE_KEYS.iter().map(row));
+    } else if height >= KEYS.len() + 2 + 4 {
+        lines.push(squeezed("Prompt:", PROMPT_KEYS));
+        lines.push(squeezed("Pane:", PANE_KEYS));
     }
     lines
 }
 
+/// A session at `path` is running (so removing it would stop Claude).
+fn running_at(app: &App, path: &Path) -> bool {
+    app.sessions.get(path).is_some_and(PaneSession::is_running)
+}
+
+/// One cell showing a session's state, after the git icon.
+fn badge(app: &App, s: Option<&PaneSession>) -> Span<'static> {
+    let Some(s) = s else {
+        return Span::raw(" ");
+    };
+    match &s.state {
+        State::Running if s.working() => Span::styled(
+            SPINNER[app.spinner_frame() % SPINNER.len()],
+            Style::new().fg(ACCENT),
+        ),
+        _ if s.attention => Span::styled("!", Style::new().yellow().bold()),
+        State::Running => Span::styled("◉", Style::new().green()),
+        State::Stopping => Span::styled("◌", Style::new().dim()),
+        State::Exited(info) if info.success => Span::styled("✓", Style::new().dim()),
+        State::Exited(_) => Span::styled("✗", Style::new().red()),
+    }
+}
+
 fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
+    let compact = area.width < 24;
+    // Borders and the highlight symbol.
+    let room = usize::from(area.width).saturating_sub(3);
     let items: Vec<ListItem> = app
         .rows
         .iter()
         .map(|row| match *row {
             Row::Repo(r) => {
                 let repo = &app.repos[r];
+                let count = format!(" ({})", repo.worktrees.len());
+                let count = if compact { String::new() } else { count };
+                let flag = if repo.error.is_some() { 2 } else { 0 };
+                let name_room = room.saturating_sub(count.chars().count() + flag);
                 let mut spans = vec![
-                    Span::styled(repo.name(), Style::new().fg(ACCENT).bold()),
-                    Span::styled(format!(" ({})", repo.worktrees.len()), Style::new().dim()),
+                    Span::styled(
+                        ellipsize_end(&repo.name(), name_room),
+                        Style::new().fg(ACCENT).bold(),
+                    ),
+                    Span::styled(count, Style::new().dim()),
                 ];
                 if repo.error.is_some() {
                     spans.push(Span::styled(" !", Style::new().red().bold()));
@@ -213,22 +310,34 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     wt.name()
                 };
-                let mut spans = vec![
+                let plus = match wt.changed.filter(|_| dirty && !compact) {
+                    Some(n) => format!(" +{n}"),
+                    None => String::new(),
+                };
+                // "  " icon badge " " label plus
+                let label_room = room.saturating_sub(5 + plus.chars().count());
+                let spans = vec![
                     Span::raw("  "),
-                    Span::styled(format!("{icon} "), style),
-                    Span::raw(label),
+                    Span::styled(icon, style),
+                    badge(app, app.sessions.get(&wt.path)),
+                    Span::raw(" "),
+                    Span::raw(ellipsize_end(&label, label_room)),
+                    Span::styled(plus, Style::new().dim()),
                 ];
-                if let Some(n) = wt.changed.filter(|_| dirty) {
-                    spans.push(Span::styled(format!(" +{n}"), Style::new().dim()));
-                }
                 ListItem::new(Line::from(spans))
             }
         })
         .collect();
 
+    let focused = app.focus == Focus::Sidebar;
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
+        .border_style(if focused {
+            Style::new().fg(ACCENT)
+        } else {
+            Style::new().dim()
+        })
         .title(" Worktrees ".bold());
 
     if items.is_empty() {
@@ -244,11 +353,126 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         return;
     }
 
+    // While the pane has the keys, the selection stays visible but quiet.
+    let (highlight, symbol) = if focused {
+        (Modifier::REVERSED | Modifier::BOLD, Span::raw("▌"))
+    } else {
+        (Modifier::BOLD, Span::styled("▌", Style::new().dim()))
+    };
     let list = List::new(items)
         .block(block)
-        .highlight_style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD))
-        .highlight_symbol("▌");
+        .highlight_style(Style::new().add_modifier(highlight))
+        .highlight_symbol(symbol);
     f.render_stateful_widget(list, area, &mut app.list);
+}
+
+/// The shown Claude session in a bordered terminal.
+fn draw_session(f: &mut Frame, app: &App, area: Rect) {
+    let Some(s) = app.shown_session() else {
+        return;
+    };
+    let focused = app.focus == Focus::Pane;
+    let key = app.focus_key.label();
+    let wt = app
+        .repos
+        .iter()
+        .flat_map(|r| &r.worktrees)
+        .find(|w| w.path == s.path);
+    let parser = s.lock();
+    let screen = parser.screen();
+
+    let mut title = format!("Claude · {}", crate::app::path_name(&s.path));
+    if let Some(wt) = wt {
+        if let Some(b) = &wt.branch
+            && b != &wt.name()
+        {
+            title.push_str(&format!(" · {b}"));
+        }
+        if let Some(n) = wt.changed.filter(|&n| n > 0) {
+            title.push_str(&format!(" +{n}"));
+        }
+    }
+    if let Some(t) = parser
+        .callbacks()
+        .title
+        .as_deref()
+        .filter(|t| !t.is_empty())
+    {
+        title.push_str(&format!(" — {t}"));
+    }
+    let state = match &s.state {
+        State::Running if s.working() => "working".to_string(),
+        State::Running => "running".into(),
+        State::Stopping => "stopping…".into(),
+        State::Exited(info) => info.describe(),
+    };
+    let width = usize::from(area.width);
+    // The state label gives way first when the title needs the room.
+    let mut state = format!(" {state} ");
+    let mut title_room = width.saturating_sub(state.chars().count() + 4);
+    if title_room < 12 {
+        state.clear();
+        title_room = width.saturating_sub(3);
+    }
+    let hint = match (&s.state, focused) {
+        (_, true) => format!(" {key} sidebar "),
+        (State::Running, false) => format!(" ⏎/{key} focus · x stop "),
+        (_, false) => format!(" ⏎ restart · {key} focus · x close "),
+    };
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(if focused {
+            Style::new().fg(ACCENT)
+        } else {
+            Style::new()
+        })
+        .title(Span::styled(
+            ellipsize_end(&format!(" {title} "), title_room),
+            Style::new().bold(),
+        ))
+        .title_top(Line::from(state).right_aligned().dim())
+        .title_bottom(Line::from(ellipsize_end(&hint, width.saturating_sub(2))).dim());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    if !fits(&inner) {
+        let note = Paragraph::new("Too narrow for Claude — widen the window".dim())
+            .wrap(Wrap { trim: true });
+        f.render_widget(note, inner);
+        return;
+    }
+    f.render_widget(
+        PseudoTerminal::new(screen).cursor(Cursor::default().visibility(false)),
+        inner,
+    );
+    if focused && s.is_running() && !screen.hide_cursor() {
+        let (row, col) = screen.cursor_position();
+        if row < inner.height && col < inner.width {
+            f.set_cursor_position((inner.x + col, inner.y + row));
+        }
+    }
+    if let State::Exited(info) = &s.state {
+        let banner = format!(
+            " Claude {} — ⏎ restart · x close · {key} sidebar ",
+            info.describe()
+        );
+        let last = Rect {
+            y: inner.y + inner.height - 1,
+            height: 1,
+            ..inner
+        };
+        let style = if info.success {
+            Style::new().reversed()
+        } else {
+            Style::new().on_red().white()
+        };
+        f.render_widget(Clear, last);
+        f.render_widget(
+            Paragraph::new(ellipsize_end(&banner, usize::from(inner.width))).style(style),
+            last,
+        );
+    }
 }
 
 fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
@@ -335,7 +559,15 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             lines.push(Line::default());
-            lines.push(Line::from("⏎ open Claude here".dim()));
+            lines.push(Line::from(
+                if app.open_in_window {
+                    "⏎ start Claude in a new Ghostty window"
+                } else {
+                    "⏎ start Claude in this pane"
+                }
+                .dim(),
+            ));
+            lines.push(Line::from("o open in a Ghostty window".dim()));
         }
     }
 
@@ -367,7 +599,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     left.push_span(Span::styled(ellipsize_end(&text, room), style));
 
     // The hint makes way for messages that need the room.
-    let right = Line::from(format!(" claude: {mode} · ? help ")).dim();
+    let hint = if app.focus == Focus::Pane {
+        format!(" {} sidebar ", app.focus_key.label())
+    } else {
+        format!(" claude: {mode} · ? help ")
+    };
+    let right = Line::from(hint).dim();
     let fits = left.width() + right.width() <= usize::from(area.width);
     f.render_widget(left, area);
     if fits {
@@ -511,5 +748,123 @@ mod tests {
             "…trees/fix"
         );
         assert_eq!(ellipsize_start("~/code", 0), "");
+    }
+
+    use crate::app::Repo;
+    use crate::git::Worktree;
+    use crate::pane::PaneSession;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    fn rect(w: u16, h: u16) -> Rect {
+        Rect::new(0, 0, w, h)
+    }
+
+    #[test]
+    fn layout_widths() {
+        for (w, side) in [
+            (12, 12),
+            (30, 16),
+            (50, 16),
+            (60, 18),
+            (79, 23),
+            (80, 24),
+            (120, 30),
+            (200, 34),
+        ] {
+            let a = layout(rect(w, 20));
+            assert_eq!(a.sidebar.width, side, "width {w}");
+            assert_eq!(a.right.is_none(), w == 12, "width {w}");
+            assert_eq!(a.status.height, 1);
+        }
+    }
+
+    #[test]
+    fn pane_fits_threshold() {
+        assert!(!fits(&rect(19, 10)));
+        assert!(fits(&rect(20, 10)));
+        assert!(!fits(&rect(40, 2)));
+    }
+
+    const WT: &str = "/nonexistent/repo.worktrees/a-rather-long-worktree-name";
+
+    fn app_with_session(text: &[u8]) -> App {
+        let wt = |path: &str, is_main| Worktree {
+            path: PathBuf::from(path),
+            branch: Some(path.rsplit('/').next().unwrap().into()),
+            head: String::new(),
+            is_main,
+            locked: false,
+            prunable: false,
+            changed: Some(0),
+        };
+        let mut app = App::with_repos(vec![Repo {
+            root: PathBuf::from("/nonexistent/repo"),
+            worktrees: vec![wt("/nonexistent/repo", true), wt(WT, false)],
+            error: None,
+        }]);
+        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from(WT));
+        s.lock().process(text);
+        s.last_output = Instant::now() - Duration::from_secs(5);
+        app.sessions.insert(PathBuf::from(WT), s);
+        app.list.select(Some(2));
+        app
+    }
+
+    fn render(app: &mut App, w: u16, h: u16) -> Vec<String> {
+        let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+        t.draw(|f| draw(f, app)).unwrap();
+        let buf = t.backend().buffer();
+        (0..h)
+            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn render_session_and_sidebar() {
+        let mut app = app_with_session(b"hello");
+        let rows = render(&mut app, 100, 20);
+        let inner = pane_inner(rect(100, 20)).unwrap();
+        let first = &rows[usize::from(inner.y)];
+        let right: String = first.chars().skip(usize::from(inner.x)).collect();
+        assert!(right.starts_with("hello"), "{right:?}");
+        assert!(rows[0].contains("Worktrees"));
+        assert!(rows[0].contains("Claude · a-rather-long-worktree-name"));
+    }
+
+    #[test]
+    fn render_narrow_keeps_sidebar() {
+        let mut app = app_with_session(b"hello");
+        let rows = render(&mut app, 30, 12);
+        assert!(rows[0].starts_with("╭ Worktrees"), "{:?}", rows[0]);
+        let all = rows.join("\n");
+        assert!(all.contains("Too narrow"), "{all}");
+        assert!(!all.contains("hello"));
+    }
+
+    #[test]
+    fn badge_visible_in_compact_sidebar() {
+        let mut app = app_with_session(b"");
+        let rows = render(&mut app, 30, 12);
+        let row = rows.iter().find(|r| r.contains('◉')).expect("badge shown");
+        assert!(
+            row.contains('…'),
+            "long name is cut, not the badge: {row:?}"
+        );
+    }
+
+    #[test]
+    fn help_fits_short_screen() {
+        assert!(help_lines(16, "⌃\\").len() + 4 <= 16);
+        assert!(help_lines(18, "⌃\\").len() + 4 <= 18);
+        let full: Vec<String> = help_lines(40, "⌃\\")
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(full.iter().any(|l| l == "In the Claude pane"));
+        assert!(full.iter().any(|l| l.starts_with("⌃\\")), "{full:?}");
+        assert!(full.len() + 4 <= 40);
     }
 }
