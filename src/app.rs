@@ -1300,19 +1300,34 @@ fn repo_root(path: &Path) -> Result<PathBuf, String> {
 /// Runs on a background thread: name the task, then `git worktree add`.
 fn create_worktree(root: &Path, prompt: &str) -> anyhow::Result<PathBuf> {
     let base = naming::generate(prompt, root);
-    let mut name = base.clone();
+    create_named(root, prompt, &base, |name| {
+        config::worktree_path(root, name)
+    })
+}
+
+/// Add a worktree named `base` (or `base-2`, … if taken) at `path_for(name)`.
+/// Returns its canonical path, as git lists it: sessions are keyed by the
+/// path rows show, and `MEAT_PROXY_WORKTREE_DIR` may be relative or go
+/// through a symlink.
+fn create_named(
+    root: &Path,
+    prompt: &str,
+    base: &str,
+    path_for: impl Fn(&str) -> PathBuf,
+) -> anyhow::Result<PathBuf> {
+    let mut name = base.to_string();
     let mut n = 2;
-    while git::branch_exists(root, &name) || config::worktree_path(root, &name).exists() {
+    while git::branch_exists(root, &name) || path_for(&name).exists() {
         name = format!("{base}-{n}");
         n += 1;
     }
-    let path = config::worktree_path(root, &name);
+    let path = path_for(&name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     git::add_worktree(root, &name, &path)?;
     git::set_branch_description(root, &name, prompt)?;
-    Ok(path)
+    Ok(std::fs::canonicalize(&path)?)
 }
 
 #[cfg(test)]
@@ -2075,5 +2090,45 @@ mod tests {
         assert_eq!(app.focus, Focus::Sidebar);
         burst(&mut app, "G");
         assert_eq!(app.list.selected(), Some(3), "next key not swallowed");
+    }
+
+    // --- Creation ---
+
+    #[cfg(unix)]
+    #[test]
+    fn created_path_matches_git_through_symlink() {
+        let tmp = TempDir::new("symlink");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        std::fs::create_dir(tmp.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
+        let link = tmp.path().join("link");
+        let path = create_named(&root, "zap it", "zap", |n| link.join(n)).unwrap();
+        assert_eq!(path, tmp.path().join("real/zap"));
+        let listed = git::list_worktrees(&root).unwrap();
+        assert!(listed.iter().any(|w| w.path == path), "{listed:?}");
+
+        // So the new row is found and its session shown and focused.
+        let (mut app, _rx) = git_app(&root);
+        fake_spawns(&mut app);
+        app.create_origin = Some(app.selected_target().unwrap());
+        app.pending = Some({
+            let (tx, rx) = mpsc::channel();
+            tx.send(CreateResult {
+                prompt: "zap it".into(),
+                result: Ok(path.clone()),
+                loaded: Some(load_all(vec![root.clone()])),
+            })
+            .unwrap();
+            rx
+        });
+        let action = app.poll();
+        app.apply(action);
+        assert_eq!(app.selected_target().unwrap(), Some(path));
+        assert!(app.shown_session().is_some());
+        assert_eq!(app.focus, Focus::Pane);
+
+        // A taken name gets a suffix.
+        let again = create_named(&root, "zap", "zap", |n| link.join(n)).unwrap();
+        assert_eq!(again, tmp.path().join("real/zap-2"));
     }
 }
