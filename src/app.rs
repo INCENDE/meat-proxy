@@ -93,8 +93,12 @@ pub struct Details {
 pub enum Action {
     None,
     Quit,
-    /// Suspend the TUI and run Claude in this terminal.
-    RunInline(PathBuf, Session),
+    /// Start Claude in the pane; `focus` moves the keyboard to it.
+    StartPane {
+        path: PathBuf,
+        session: Session,
+        focus: bool,
+    },
     /// Open Claude in a new Ghostty window.
     OpenWindow(PathBuf, Session),
 }
@@ -286,7 +290,11 @@ impl App {
         if self.open_in_window {
             Action::OpenWindow(path, session)
         } else {
-            Action::RunInline(path, session)
+            Action::StartPane {
+                path,
+                session,
+                focus: true,
+            }
         }
     }
 

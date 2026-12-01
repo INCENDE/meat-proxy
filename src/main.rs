@@ -13,21 +13,23 @@ mod ui;
 
 use anyhow::Result;
 use app::{Action, App};
+use event::AppEvent;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self as term_event, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind,
-    KeyModifiers, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self as term_event, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
     supports_keyboard_enhancement,
 };
 use ratatui::crossterm::{cursor, execute};
-use std::io::{Stdout, Write, stdout};
+use std::io::{Stdout, stdout};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
+use std::thread;
 use std::time::Duration;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
@@ -104,73 +106,81 @@ fn main() -> Result<()> {
 }
 
 fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
+    let (tx, rx) = mpsc::channel::<AppEvent>();
+    // The only reader of terminal input from here on: nothing else may call
+    // crossterm's `event::poll`/`read`, `supports_keyboard_enhancement` or
+    // `cursor::position`, which share its global event source.
+    {
+        let tx = tx.clone();
+        thread::spawn(move || {
+            loop {
+                match term_event::read() {
+                    Ok(ev) => {
+                        if tx.send(AppEvent::Term(ev)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(AppEvent::InputError(e.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+    }
+
     loop {
         terminal.draw(|f| ui::draw(f, app))?;
 
-        let mut action = app.poll();
-        if matches!(action, Action::None) && term_event::poll(Duration::from_millis(100))? {
-            match term_event::read()? {
-                Event::Key(key) if key.kind == KeyEventKind::Press => action = app.on_key(key),
-                Event::Paste(text) => app.on_paste(&text),
-                _ => {}
-            }
+        // Wait for something to happen, then take the whole burst so it
+        // costs one frame.
+        let mut events = vec![];
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+            events.push(ev);
         }
+        events.extend(rx.try_iter());
 
-        match action {
-            Action::None => {}
-            Action::Quit => return Ok(()),
-            Action::RunInline(path, session) => {
-                leave();
-                // Clear the main screen so Claude starts on a clean slate.
-                print!("\x1b[2J\x1b[H");
-                stdout().flush()?;
-                let failure = match claude::run_inline(&path, &session) {
-                    Ok(status) if status.success() => None,
-                    Ok(status) => Some(match status.code() {
-                        Some(code) => format!("Claude exited with code {code}"),
-                        None => "Claude was stopped by a signal".into(),
-                    }),
-                    Err(e) => Some(format!("{e:#}")),
-                };
-                // Keep Claude's output on screen until the user has read it.
-                if let Some(msg) = &failure {
-                    println!("\n{msg} — press Enter to return");
-                    wait_for_return();
+        let mut actions = vec![];
+        for ev in events {
+            match ev {
+                AppEvent::Term(Event::Key(key))
+                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+                {
+                    actions.push(app.on_key(key))
                 }
-                enter()?;
-                terminal.clear()?;
-                app.refresh();
-                match failure {
-                    None => app.info(format!("Back from Claude · {}", name(&path))),
-                    Some(msg) => app.error(format!("{msg} · {}", name(&path))),
-                }
-            }
-            Action::OpenWindow(path, session) => {
-                match claude::open_ghostty_window(&path, &session) {
-                    Ok(()) => app.info(format!("Opened Ghostty window · {}", name(&path))),
-                    Err(e) => app.error(format!("{e:#} · {}", name(&path))),
-                }
+                AppEvent::Term(Event::Paste(text)) => app.on_paste(&text),
+                // Resizes need nothing: the next frame uses the new size.
+                AppEvent::Term(_) => {}
+                AppEvent::Pty(_) => {}
+                AppEvent::InputError(e) => anyhow::bail!("terminal input failed: {e}"),
             }
         }
-    }
-}
+        actions.push(app.poll());
 
-/// Wait for Enter, Esc or Ctrl-C, read in raw mode so Ctrl-C doesn't kill
-/// the app.
-fn wait_for_return() {
-    if enable_raw_mode().is_err() {
-        return;
-    }
-    while let Ok(ev) = term_event::read() {
-        if let Event::Key(key) = ev
-            && key.kind == KeyEventKind::Press
-            && (matches!(key.code, KeyCode::Enter | KeyCode::Esc)
-                || key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
-        {
-            break;
+        for action in actions {
+            match action {
+                Action::None => {}
+                Action::Quit => return Ok(()),
+                Action::StartPane {
+                    path,
+                    session,
+                    focus,
+                } => {
+                    let _ = (session, focus); // TODO(step 4): App::start_pane
+                    app.info(format!(
+                        "The Claude pane isn't wired up yet · {}",
+                        name(&path)
+                    ))
+                }
+                Action::OpenWindow(path, session) => {
+                    match claude::open_ghostty_window(&path, &session) {
+                        Ok(()) => app.info(format!("Opened Ghostty window · {}", name(&path))),
+                        Err(e) => app.error(format!("{e:#} · {}", name(&path))),
+                    }
+                }
+            }
         }
     }
-    let _ = disable_raw_mode();
 }
 
 fn name(path: &Path) -> String {

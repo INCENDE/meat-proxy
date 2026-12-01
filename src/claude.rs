@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, ensure};
 use portable_pty::CommandBuilder;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus};
+use std::process::Command;
 
 /// What to start in a worktree.
 #[derive(Debug, Clone)]
@@ -54,17 +54,6 @@ fn has_conversation(cwd: &Path) -> bool {
                 .any(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
         })
         .unwrap_or(false)
-}
-
-/// Run Claude in the foreground of the current terminal. The caller must
-/// have released the terminal (left raw mode / alternate screen) first.
-pub fn run_inline(cwd: &Path, session: &Session) -> Result<ExitStatus> {
-    ensure_dir(cwd)?;
-    Command::new(claude_bin())
-        .args(session.args(cwd))
-        .current_dir(cwd)
-        .status()
-        .with_context(|| format!("failed to start `{}`", claude_bin()))
 }
 
 /// The command for a Claude session in the pane. The child sees a plain
