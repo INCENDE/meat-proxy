@@ -32,7 +32,7 @@ fn ask_claude(prompt: &str, repo: &Path) -> Option<String> {
         "Generate a short git branch name (2-4 words, lowercase, kebab-case, no prefix) \
          summarising the following coding task. Reply with ONLY the branch name.\n\nTask:\n{prompt}"
     );
-    let mut child = Command::new("claude")
+    let mut child = Command::new(crate::claude::claude_bin())
         .args(["-p", "--model", "haiku", &instruction])
         .current_dir(repo)
         .stdin(Stdio::null())

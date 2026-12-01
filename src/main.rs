@@ -15,7 +15,7 @@ use ratatui::crossterm::terminal::{
 };
 use ratatui::crossterm::{cursor, execute};
 use std::io::{Stdout, stdout};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
@@ -90,17 +90,24 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 enter()?;
                 terminal.clear()?;
                 app.refresh();
-                app.status = match result {
-                    Ok(()) => format!("Back from Claude ({})", path.display()),
-                    Err(e) => format!("Error: {e:#}"),
-                };
+                match result {
+                    Ok(()) => app.info(format!("Back from Claude · {}", name(&path))),
+                    Err(e) => app.error(format!("{e:#}")),
+                }
             }
             Action::OpenWindow(path, session) => {
-                app.status = match claude::open_ghostty_window(&path, &session) {
-                    Ok(()) => format!("Opened Ghostty window in {}", path.display()),
-                    Err(e) => format!("Error: {e:#}"),
-                };
+                match claude::open_ghostty_window(&path, &session) {
+                    Ok(()) => app.info(format!("Opened Ghostty window · {}", name(&path))),
+                    Err(e) => app.error(format!("{e:#}")),
+                }
             }
         }
     }
+}
+
+fn name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }

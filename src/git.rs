@@ -14,6 +14,8 @@ pub struct Worktree {
     pub is_main: bool,
     pub locked: bool,
     pub prunable: bool,
+    /// Number of changed files, filled in by the caller (`None` if unknown).
+    pub changed: Option<usize>,
 }
 
 impl Worktree {
@@ -34,7 +36,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .context("failed to run git (is it installed?)")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        bail!("git {}: {}", args.join(" "), err.trim());
+        let err = err.trim();
+        bail!("{}", err.strip_prefix("fatal: ").unwrap_or(err));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
@@ -71,6 +74,7 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>> {
                         is_main: result.is_empty(),
                         locked: false,
                         prunable: false,
+                        changed: None,
                     })
                 }
                 "HEAD" => {

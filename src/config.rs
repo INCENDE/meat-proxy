@@ -1,7 +1,7 @@
 //! Persisted list of tracked repositories (one absolute path per line).
 
 use anyhow::Result;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 fn config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME")
@@ -36,7 +36,7 @@ pub fn save_repos(repos: &[PathBuf]) -> Result<()> {
 
 /// Where new worktrees go: `$MEAT_PROXY_WORKTREE_DIR/<repo>/<name>` if set,
 /// otherwise a sibling directory `<repo>.worktrees/<name>` next to the repo.
-pub fn worktree_path(repo_root: &std::path::Path, name: &str) -> PathBuf {
+pub fn worktree_path(repo_root: &Path, name: &str) -> PathBuf {
     let repo_name = repo_root
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -48,5 +48,26 @@ pub fn worktree_path(repo_root: &std::path::Path, name: &str) -> PathBuf {
             .unwrap_or(repo_root)
             .join(format!("{repo_name}.worktrees"))
             .join(name),
+    }
+}
+
+/// Display a path with the home directory abbreviated to `~`.
+pub fn tilde(path: &Path) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
+}
+
+/// Expand a leading `~` in user input to the home directory.
+pub fn expand_tilde(input: &str) -> PathBuf {
+    match input.strip_prefix('~') {
+        Some(rest) => {
+            let home = std::env::var("HOME").unwrap_or_default();
+            PathBuf::from(format!("{home}{rest}"))
+        }
+        None => PathBuf::from(input),
     }
 }

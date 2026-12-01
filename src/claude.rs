@@ -23,7 +23,7 @@ impl Session {
     }
 }
 
-fn claude_bin() -> String {
+pub fn claude_bin() -> String {
     std::env::var("MEAT_PROXY_CLAUDE").unwrap_or_else(|_| "claude".into())
 }
 

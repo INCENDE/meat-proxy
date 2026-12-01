@@ -5,11 +5,11 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 
 ```
 ╭ Worktrees ─────────────────╮╭ Details ──────────────────────────────────╮
-│ ▾ my-app 3                 ││add-dark-mode                              │
+│ ▾ my-app (3)               ││add-dark-mode                              │
 │    ◆ main                  ││                                           │
 │▌   ● add-dark-mode         ││branch    add-dark-mode                    │
-│    ● fix-login-redirect    ││path      ~/code/my-app.worktrees/add-dar… │
-│ ▾ api-server 1             ││status    2 changed file(s)                │
+│    ○ fix-login-redirect    ││path      ~/code/my-app.worktrees/add-dar… │
+│ ▾ api-server (1)           ││status    2 changed file(s)                │
 │    ◆ main                  ││                                           │
 │                            ││Prompt                                     │
 │                            ││Add a dark mode toggle to settings         │
@@ -24,6 +24,8 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 - **Enter** on a worktree reopens Claude there (`claude --continue` if it has a
   previous conversation).
 - The prompt is saved as the git branch description, so it shows in the details pane.
+- Icons: `●` (yellow) has uncommitted changes, `○` is clean, `◆` is the main
+  worktree, `✗` is prunable (its directory is gone).
 
 ## Install
 
@@ -45,16 +47,20 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | Key            | Action                                                   |
 | -------------- | -------------------------------------------------------- |
 | `j`/`k`, ↑/↓   | move                                                     |
-| `Tab`/`S-Tab`  | next / previous repository                               |
+| `J`/`K`, `Tab`/`S-Tab` | next / previous repository                       |
+| `g`/`G`        | first / last row                                         |
 | `n`            | new worktree from a prompt (in the selected repo)        |
 | `Enter`        | run Claude in the selected worktree                      |
 | `o`            | open Claude in a new Ghostty window                      |
 | `w`            | toggle default: Claude inline vs. new Ghostty window     |
-| `d`            | remove worktree (branch is kept); on a repo: untrack it  |
+| `d`            | remove worktree (asks first; `y` remove, `f` force — discards changes; branch is kept); on a repo: stop tracking it (asks first, nothing deleted) |
 | `a`            | add a repository by path                                 |
 | `r`            | refresh                                                  |
 | `?`            | help                                                     |
-| `q`            | quit                                                     |
+| `q`, `Ctrl-C`  | quit (while a worktree is being created, press `q` twice) |
+
+In the prompt and path inputs: `Alt-Enter` newline, `Ctrl-U` clear,
+`Ctrl-W` / `Alt-Backspace` delete word, `Esc` cancel.
 
 By default Claude runs **inline**: the TUI steps aside, Claude takes over the
 terminal, and when you exit Claude you're back in the sidebar.
@@ -66,4 +72,4 @@ terminal, and when you exit Claude you're back in the sidebar.
 | `MEAT_PROXY_LAUNCH=ghostty` | open Claude in a new Ghostty window by default (`open -na Ghostty`)  |
 | `MEAT_PROXY_NAMER=slug`   | skip the `claude -p` call; name worktrees with a local heuristic       |
 | `MEAT_PROXY_WORKTREE_DIR` | put worktrees in `$DIR/<repo>/<name>` (default `<repo>/../<repo>.worktrees/<name>`) |
-| `MEAT_PROXY_CLAUDE`       | path to the `claude` binary                                            |
+| `MEAT_PROXY_CLAUDE`       | path to the `claude` binary (also used for naming)                     |

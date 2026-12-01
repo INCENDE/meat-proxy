@@ -1,12 +1,14 @@
 //! Application state and key handling.
 
 use crate::claude::Session;
+use crate::config::{expand_tilde, tilde};
 use crate::{config, git, naming};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
 
 pub struct Repo {
     pub root: PathBuf,
@@ -22,13 +24,19 @@ impl Repo {
             .unwrap_or_else(|| self.root.display().to_string())
     }
 
+    /// List the repo's worktrees and how many changed files each has.
     fn load(root: PathBuf) -> Self {
         match git::list_worktrees(&root) {
-            Ok(worktrees) => Repo {
-                root,
-                worktrees,
-                error: None,
-            },
+            Ok(mut worktrees) => {
+                for wt in worktrees.iter_mut().filter(|wt| !wt.prunable) {
+                    wt.changed = git::changed_files(&wt.path).ok();
+                }
+                Repo {
+                    root,
+                    worktrees,
+                    error: None,
+                }
+            }
             Err(e) => Repo {
                 root,
                 worktrees: vec![],
@@ -47,15 +55,33 @@ pub enum Row {
 
 pub enum Mode {
     Normal,
-    NewWorktree { repo: usize, input: String },
-    AddRepo { input: String },
-    ConfirmRemove { repo: usize, wt: usize },
+    NewWorktree {
+        repo: usize,
+        input: String,
+    },
+    AddRepo {
+        input: String,
+    },
+    /// `error` holds the reason a previous removal attempt failed.
+    ConfirmRemove {
+        repo: usize,
+        wt: usize,
+        error: Option<String>,
+    },
+    ConfirmUntrack {
+        repo: usize,
+    },
     Help,
+}
+
+/// The message on the status line.
+pub struct Status {
+    pub text: String,
+    pub is_error: bool,
 }
 
 /// Lazily computed info for the details pane.
 pub struct Details {
-    pub changed: Option<usize>,
     pub last_commit: Option<String>,
     pub prompt: Option<String>,
 }
@@ -79,23 +105,28 @@ pub struct App {
     pub rows: Vec<Row>,
     pub list: ListState,
     pub mode: Mode,
-    pub status: String,
+    pub status: Status,
     pub busy: Option<String>,
     pub tick: usize,
     pub open_in_window: bool,
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
+    /// A freshly created worktree (path, prompt, when), launched once its
+    /// "Created …" status has been on screen for a moment.
+    created: Option<(PathBuf, String, Instant)>,
+    /// `q` was pressed while a worktree was being created.
+    quit_armed: bool,
 }
 
 impl App {
     pub fn new(extra: Vec<PathBuf>) -> Self {
         let mut roots: Vec<PathBuf> = config::load_repos();
-        let mut status = String::from("Press ? for help");
+        let mut error = None;
         for p in extra {
-            match git::repo_root(&p) {
+            match repo_root(&p) {
                 Ok(root) if !roots.contains(&root) => roots.push(root),
                 Ok(_) => {}
-                Err(e) if p != Path::new(".") => status = format!("{}: {e}", p.display()),
+                Err(e) if p != Path::new(".") => error = Some(e),
                 Err(_) => {}
             }
         }
@@ -105,16 +136,38 @@ impl App {
             rows: vec![],
             list: ListState::default(),
             mode: Mode::Normal,
-            status,
+            status: Status {
+                text: "Press ? for help".into(),
+                is_error: false,
+            },
             busy: None,
             tick: 0,
             open_in_window: std::env::var("MEAT_PROXY_LAUNCH").is_ok_and(|v| v == "ghostty"),
             details: HashMap::new(),
             pending: None,
+            created: None,
+            quit_armed: false,
         };
         app.rebuild_rows();
         app.list.select((!app.rows.is_empty()).then_some(0));
+        if let Some(e) = error {
+            app.error(e);
+        }
         app
+    }
+
+    pub fn info(&mut self, text: impl Into<String>) {
+        self.status = Status {
+            text: text.into(),
+            is_error: false,
+        };
+    }
+
+    pub fn error(&mut self, text: impl Into<String>) {
+        self.status = Status {
+            text: text.into(),
+            is_error: true,
+        };
     }
 
     fn rebuild_rows(&mut self) {
@@ -178,7 +231,6 @@ impl App {
         self.details
             .entry(w.path.clone())
             .or_insert_with(|| Details {
-                changed: git::changed_files(&w.path).ok(),
                 last_commit: git::last_commit(&w.path),
                 prompt: w
                     .branch
@@ -225,9 +277,19 @@ impl App {
         }
     }
 
-    /// Poll the background worktree-creation job.
+    /// Poll the background worktree-creation job. Results are only acted on
+    /// in Normal mode, so a finished job never interrupts an open popup.
     pub fn poll(&mut self) -> Action {
         self.tick = self.tick.wrapping_add(1);
+        if !matches!(self.mode, Mode::Normal) {
+            return Action::None;
+        }
+        if let Some((_, _, at)) = &self.created
+            && at.elapsed() >= Duration::from_millis(600)
+            && let Some((path, prompt, _)) = self.created.take()
+        {
+            return self.launch(path, Session::New(prompt));
+        }
         let Some(rx) = &self.pending else {
             return Action::None;
         };
@@ -241,14 +303,16 @@ impl App {
                 self.refresh();
                 self.select_path(&path);
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                self.status = format!("Created worktree {name}");
-                self.launch(path, Session::New(done.prompt))
+                self.info(format!("Created {name} — starting Claude…"));
+                self.created = Some((path, done.prompt, Instant::now()));
             }
-            Err(e) => {
-                self.status = format!("Error: {e:#}");
-                Action::None
-            }
+            Err(e) => self.error(format!("Couldn't create worktree: {e:#}")),
         }
+        Action::None
+    }
+
+    fn is_creating(&self) -> bool {
+        self.pending.is_some() || self.created.is_some()
     }
 
     fn start_create(&mut self, repo: usize, prompt: String) {
@@ -256,6 +320,7 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.busy = Some("Naming worktree & creating it".into());
+        self.info("");
         std::thread::spawn(move || {
             let result = create_worktree(&root, &prompt);
             let _ = tx.send(CreateResult { prompt, result });
@@ -267,112 +332,144 @@ impl App {
             return Action::Quit;
         }
         match &mut self.mode {
-            Mode::Normal => self.on_key_normal(key),
-            Mode::Help => {
-                self.mode = Mode::Normal;
-                Action::None
-            }
-            Mode::ConfirmRemove { repo, wt } => {
+            Mode::Normal => return self.on_key_normal(key),
+            Mode::Help => self.mode = Mode::Normal,
+            Mode::ConfirmRemove { repo, wt, .. } => {
                 let (r, w) = (*repo, *wt);
-                self.mode = Mode::Normal;
-                let force = match key.code {
-                    KeyCode::Char('y') => false,
-                    KeyCode::Char('Y') => true,
-                    _ => {
-                        self.status = "Cancelled".into();
-                        return Action::None;
-                    }
-                };
-                let root = self.repos[r].root.clone();
-                let wt = self.repos[r].worktrees[w].clone();
-                match git::remove_worktree(&root, &wt.path, force) {
-                    Ok(()) => {
-                        self.status = format!(
-                            "Removed worktree {} (branch {} kept)",
-                            wt.name(),
-                            wt.branch.as_deref().unwrap_or("-")
-                        );
-                        self.refresh();
-                    }
-                    Err(e) => self.status = format!("{e:#} — press Y to force"),
-                }
-                Action::None
-            }
-            Mode::NewWorktree { input, .. } | Mode::AddRepo { input } => {
                 match key.code {
-                    KeyCode::Esc => self.mode = Mode::Normal,
-                    KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => input.push('\n'),
-                    KeyCode::Enter => return self.submit_input(),
-                    KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
-                        let trimmed = input.trim_end_matches(|c: char| !c.is_whitespace());
-                        let keep = trimmed.trim_end().len();
-                        input.truncate(if keep == input.len() { 0 } else { keep });
+                    KeyCode::Char('y') => self.remove_worktree(r, w, false),
+                    KeyCode::Char('f') => self.remove_worktree(r, w, true),
+                    _ => {
+                        self.mode = Mode::Normal;
+                        self.info("Cancelled");
                     }
-                    KeyCode::Backspace => {
-                        input.pop();
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        input.clear()
-                    }
-                    KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        let keep = input
-                            .trim_end()
-                            .rfind(char::is_whitespace)
-                            .map_or(0, |i| i + 1);
-                        input.truncate(keep);
-                    }
-                    KeyCode::Char(c) => input.push(c),
-                    _ => {}
                 }
-                Action::None
             }
-        }
-    }
-
-    fn submit_input(&mut self) -> Action {
-        match std::mem::replace(&mut self.mode, Mode::Normal) {
-            Mode::NewWorktree { repo, input } => {
-                let prompt = input.trim().to_string();
-                if prompt.is_empty() {
-                    self.status = "Prompt is empty".into();
+            Mode::ConfirmUntrack { repo } => {
+                let r = *repo;
+                self.mode = Mode::Normal;
+                if key.code == KeyCode::Char('y') {
+                    let repo = self.repos.remove(r);
+                    self.rebuild_rows();
+                    self.info(format!(
+                        "Stopped tracking {} (nothing deleted)",
+                        repo.name()
+                    ));
+                    self.save();
                 } else {
-                    self.start_create(repo, prompt);
+                    self.info("Cancelled");
                 }
             }
-            Mode::AddRepo { input } => self.add_repo(input.trim()),
-            other => self.mode = other,
+            Mode::NewWorktree { input, .. } | Mode::AddRepo { input } => match key.code {
+                KeyCode::Esc => self.mode = Mode::Normal,
+                KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => input.push('\n'),
+                KeyCode::Enter => self.submit_input(),
+                KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
+                    let trimmed = input.trim_end_matches(|c: char| !c.is_whitespace());
+                    let keep = trimmed.trim_end().len();
+                    input.truncate(if keep == input.len() { 0 } else { keep });
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    input.clear()
+                }
+                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    let keep = input
+                        .trim_end()
+                        .rfind(char::is_whitespace)
+                        .map_or(0, |i| i + 1);
+                    input.truncate(keep);
+                }
+                KeyCode::Char(c) => input.push(c),
+                _ => {}
+            },
         }
         Action::None
     }
 
-    fn add_repo(&mut self, input: &str) {
-        let path = expand_tilde(input);
-        match git::repo_root(&path) {
-            Ok(root) => {
-                if self.repos.iter().any(|r| r.root == root) {
-                    self.status = format!("{} is already tracked", root.display());
-                } else {
-                    self.repos.push(Repo::load(root.clone()));
-                    self.save();
-                    self.rebuild_rows();
-                    self.status = format!("Added {}", root.display());
-                }
-                self.select_path(&root);
+    /// Remove a worktree. On failure the confirm popup stays open showing
+    /// the reason, so the user can force it with `f`.
+    fn remove_worktree(&mut self, r: usize, w: usize, force: bool) {
+        let root = self.repos[r].root.clone();
+        let wt = self.repos[r].worktrees[w].clone();
+        match git::remove_worktree(&root, &wt.path, force) {
+            Ok(()) => {
+                self.mode = Mode::Normal;
+                self.info(format!(
+                    "Removed worktree {} (branch {} kept)",
+                    wt.name(),
+                    wt.branch.as_deref().unwrap_or("-")
+                ));
+                self.refresh();
             }
-            Err(e) => self.status = format!("Error: {e:#}"),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                let error = if msg.contains("contains modified or untracked files") {
+                    "Git refused: it has uncommitted changes. Press f to force.".into()
+                } else {
+                    msg.replace(&*wt.path.to_string_lossy(), &wt.name())
+                };
+                self.mode = Mode::ConfirmRemove {
+                    repo: r,
+                    wt: w,
+                    error: Some(error),
+                }
+            }
         }
+    }
+
+    fn submit_input(&mut self) {
+        match std::mem::replace(&mut self.mode, Mode::Normal) {
+            Mode::NewWorktree { repo, input } => {
+                let prompt = input.trim().to_string();
+                if prompt.is_empty() {
+                    self.error("Prompt is empty");
+                } else {
+                    self.start_create(repo, prompt);
+                }
+            }
+            Mode::AddRepo { input } => {
+                // Keep the dialog open on error so the path can be fixed.
+                if let Err(e) = self.add_repo(input.trim()) {
+                    self.error(e);
+                    self.mode = Mode::AddRepo { input };
+                }
+            }
+            other => self.mode = other,
+        }
+    }
+
+    fn add_repo(&mut self, input: &str) -> Result<(), String> {
+        let root = repo_root(&expand_tilde(input))?;
+        if self.repos.iter().any(|r| r.root == root) {
+            self.info(format!("{} is already tracked", tilde(&root)));
+        } else {
+            self.repos.push(Repo::load(root.clone()));
+            self.rebuild_rows();
+            self.info(format!("Added {}", tilde(&root)));
+            self.save();
+        }
+        self.select_path(&root);
+        Ok(())
     }
 
     fn save(&mut self) {
         let roots: Vec<PathBuf> = self.repos.iter().map(|r| r.root.clone()).collect();
         if let Err(e) = config::save_repos(&roots) {
-            self.status = format!("Could not save repo list: {e}");
+            self.error(format!("Could not save repo list: {e}"));
         }
     }
 
     fn on_key_normal(&mut self, key: KeyEvent) -> Action {
+        let quit_armed = std::mem::take(&mut self.quit_armed);
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => return Action::Quit,
+            KeyCode::Char('q') if quit_armed || !self.is_creating() => return Action::Quit,
+            KeyCode::Char('q') => {
+                self.quit_armed = true;
+                self.info("Creating a worktree — press q again to quit");
+            }
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
             KeyCode::Char('J') | KeyCode::Tab => self.jump_repo(true),
@@ -384,7 +481,7 @@ impl App {
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('r') => {
                 self.refresh();
-                self.status = "Refreshed".into();
+                self.info("Refreshed");
             }
             KeyCode::Char('a') => {
                 self.mode = Mode::AddRepo {
@@ -393,22 +490,22 @@ impl App {
             }
             KeyCode::Char('w') => {
                 self.open_in_window = !self.open_in_window;
-                self.status = if self.open_in_window {
-                    "Claude will open in a new Ghostty window".into()
+                self.info(if self.open_in_window {
+                    "Claude will open in a new Ghostty window"
                 } else {
-                    "Claude will run inside this terminal".into()
-                };
+                    "Claude will run inside this terminal"
+                });
             }
             KeyCode::Char('n') => {
-                if self.pending.is_some() {
-                    self.status = "Still creating the previous worktree…".into();
+                if self.is_creating() {
+                    self.info("Still creating the previous worktree…");
                 } else if let Some(repo) = self.selected_repo() {
                     self.mode = Mode::NewWorktree {
                         repo,
                         input: String::new(),
                     };
                 } else {
-                    self.status = "Add a repository first (a)".into();
+                    self.info("Add a repository first (a)");
                 }
             }
             KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('l') => {
@@ -424,15 +521,16 @@ impl App {
             }
             KeyCode::Char('d') => match self.selected_row() {
                 Some(Row::Worktree(r, w)) if self.repos[r].worktrees[w].is_main => {
-                    self.status = "Can't remove the main worktree".into()
+                    self.info("Can't remove the main worktree")
                 }
-                Some(Row::Worktree(r, w)) => self.mode = Mode::ConfirmRemove { repo: r, wt: w },
-                Some(Row::Repo(r)) => {
-                    let repo = self.repos.remove(r);
-                    self.save();
-                    self.rebuild_rows();
-                    self.status = format!("Stopped tracking {} (nothing deleted)", repo.name());
+                Some(Row::Worktree(r, w)) => {
+                    self.mode = Mode::ConfirmRemove {
+                        repo: r,
+                        wt: w,
+                        error: None,
+                    }
                 }
+                Some(Row::Repo(r)) => self.mode = Mode::ConfirmUntrack { repo: r },
                 None => {}
             },
             _ => {}
@@ -441,14 +539,16 @@ impl App {
     }
 }
 
-fn expand_tilde(input: &str) -> PathBuf {
-    match input.strip_prefix('~') {
-        Some(rest) => {
-            let home = std::env::var("HOME").unwrap_or_default();
-            PathBuf::from(format!("{home}{rest}"))
+/// `git::repo_root` with a plain-language error for paths that aren't repos.
+fn repo_root(path: &Path) -> Result<PathBuf, String> {
+    git::repo_root(path).map_err(|e| {
+        let msg = format!("{e:#}");
+        if msg.contains("not a git repository") || msg.contains("cannot change to") {
+            format!("Not a git repository: {}", tilde(path))
+        } else {
+            msg
         }
-        None => PathBuf::from(input),
-    }
+    })
 }
 
 /// Runs on a background thread: name the task, then `git worktree add`.
