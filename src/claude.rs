@@ -1,6 +1,5 @@
 //! Launching Claude Code in a worktree.
 
-use crate::config::tilde;
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -68,7 +67,7 @@ pub fn run_inline(cwd: &Path, session: &Session) -> Result<ExitStatus> {
 }
 
 fn ensure_dir(cwd: &Path) -> Result<()> {
-    ensure!(cwd.is_dir(), "Folder is missing: {}", tilde(cwd));
+    ensure!(cwd.is_dir(), "Folder is missing");
     Ok(())
 }
 

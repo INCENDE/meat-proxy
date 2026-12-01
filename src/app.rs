@@ -55,9 +55,11 @@ pub enum Row {
 
 pub enum Mode {
     Normal,
+    /// `error` holds why the last submit was refused.
     NewWorktree {
         repo: usize,
         input: String,
+        error: Option<String>,
     },
     /// `error` holds why the last path couldn't be added.
     AddRepo {
@@ -314,7 +316,7 @@ impl App {
                 self.refresh();
                 self.select_path(&path);
                 let name = path.file_name().unwrap_or_default().to_string_lossy();
-                self.info(format!("Created {name} — starting Claude…"));
+                self.info(format!("Created {name} · starting Claude…"));
                 self.draft.clear();
                 self.created = Some((path, done.prompt, Instant::now()));
             }
@@ -349,9 +351,10 @@ impl App {
         if key.code == KeyCode::Esc && self.status.is_error {
             self.info("");
         }
-        if let Mode::AddRepo { error, .. } = &mut self.mode {
+        if let Mode::NewWorktree { error, .. } | Mode::AddRepo { error, .. } = &mut self.mode {
             *error = None;
         }
+        let multiline = matches!(self.mode, Mode::NewWorktree { .. });
         match &mut self.mode {
             Mode::Normal => return self.on_key_normal(key),
             Mode::Help => self.mode = Mode::Normal,
@@ -363,7 +366,14 @@ impl App {
                 let dirty = self.repos[r].worktrees[w].is_dirty();
                 let failed = error.is_some();
                 match key.code {
-                    KeyCode::Char('y') if !dirty => self.remove_worktree(r, w, false),
+                    // `y` is the reflex key: explain rather than cancel.
+                    KeyCode::Char('y') if dirty => {
+                        *error = Some(
+                            "It has uncommitted changes. Press f to discard them and remove it."
+                                .into(),
+                        )
+                    }
+                    KeyCode::Char('y') => self.remove_worktree(r, w, false),
                     KeyCode::Char('f') if dirty || failed => self.remove_worktree(r, w, true),
                     _ => {
                         self.mode = Mode::Normal;
@@ -394,7 +404,22 @@ impl App {
                         self.draft = input;
                     }
                 }
-                KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => input.push('\n'),
+                // Only the prompt is multi-line. ⇧⏎ needs the kitty keyboard
+                // protocol and ⌥⏎ needs Option-as-Alt, so a trailing `\`
+                // before ⏎ also makes a newline (as in Claude Code).
+                KeyCode::Enter if multiline => {
+                    if key
+                        .modifiers
+                        .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
+                    {
+                        input.push('\n');
+                    } else if input.ends_with('\\') {
+                        input.pop();
+                        input.push('\n');
+                    } else {
+                        self.submit_input();
+                    }
+                }
                 KeyCode::Enter => self.submit_input(),
                 KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
                     let trimmed = input.trim_end_matches(|c: char| !c.is_whitespace());
@@ -414,7 +439,15 @@ impl App {
                         .map_or(0, |i| i + 1);
                     input.truncate(keep);
                 }
-                KeyCode::Char(c) => input.push(c),
+                // Unbound ⌃/⌥ combos must not type their letter. (macOS
+                // Option-composed characters arrive without ALT.)
+                KeyCode::Char(c)
+                    if !key
+                        .modifiers
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+                {
+                    input.push(c)
+                }
                 _ => {}
             },
         }
@@ -426,7 +459,10 @@ impl App {
     pub fn on_paste(&mut self, text: &str) {
         let text = normalize_newlines(text);
         match &mut self.mode {
-            Mode::NewWorktree { input, .. } => input.push_str(&text),
+            Mode::NewWorktree { input, error, .. } => {
+                input.push_str(&text);
+                *error = None;
+            }
             Mode::AddRepo { input, error } => {
                 input.extend(text.chars().filter(|&c| c != '\n'));
                 *error = None;
@@ -443,11 +479,7 @@ impl App {
         match git::remove_worktree(&root, &wt.path, force) {
             Ok(()) => {
                 self.mode = Mode::Normal;
-                self.info(format!(
-                    "Removed worktree {} (branch {} kept)",
-                    wt.name(),
-                    wt.branch.as_deref().unwrap_or("-")
-                ));
+                self.info(format!("Removed {} · branch kept", wt.name()));
                 self.refresh();
             }
             Err(e) => {
@@ -468,10 +500,14 @@ impl App {
 
     fn submit_input(&mut self) {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
-            Mode::NewWorktree { repo, input } => {
+            Mode::NewWorktree { repo, input, .. } => {
                 let prompt = input.trim().to_string();
                 if prompt.is_empty() {
-                    self.mode = Mode::NewWorktree { repo, input };
+                    self.mode = Mode::NewWorktree {
+                        repo,
+                        input,
+                        error: Some("Type what Claude should work on".into()),
+                    };
                 } else {
                     self.start_create(repo, prompt);
                 }
@@ -491,12 +527,13 @@ impl App {
 
     fn add_repo(&mut self, input: &str) -> Result<(), String> {
         let root = repo_root(&expand_tilde(input))?;
-        if self.repos.iter().any(|r| r.root == root) {
-            self.info(format!("{} is already tracked", tilde(&root)));
+        if let Some(repo) = self.repos.iter().find(|r| r.root == root) {
+            self.info(format!("{} is already tracked", repo.name()));
         } else {
-            self.repos.push(Repo::load(root.clone()));
+            let repo = Repo::load(root.clone());
+            self.info(format!("Added {}", repo.name()));
+            self.repos.push(repo);
             self.rebuild_rows();
-            self.info(format!("Added {}", tilde(&root)));
             self.save();
         }
         self.select_path(&root);
@@ -556,6 +593,7 @@ impl App {
                     self.mode = Mode::NewWorktree {
                         repo,
                         input: std::mem::take(&mut self.draft),
+                        error: None,
                     };
                 } else {
                     self.info("Add a repository first (a)");
@@ -603,6 +641,9 @@ fn normalize_newlines(text: &str) -> String {
 
 /// `git::repo_root` with a plain-language error for paths that aren't repos.
 fn repo_root(path: &Path) -> Result<PathBuf, String> {
+    if !path.exists() {
+        return Err(format!("No such folder: {}", tilde(path)));
+    }
     git::repo_root(path).map_err(|e| {
         let msg = format!("{e:#}");
         if msg.contains("not a git repository") || msg.contains("cannot change to") {
@@ -683,6 +724,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('n')));
         app.on_key(key(KeyCode::Enter));
         assert_eq!(input(&app), "", "empty Enter keeps the box open");
+        assert!(matches!(app.mode, Mode::NewWorktree { error: Some(_), .. }));
 
         app.on_key(key(KeyCode::Char('h')));
         app.on_key(key(KeyCode::Char('i')));
@@ -691,5 +733,69 @@ mod tests {
 
         app.on_key(key(KeyCode::Char('n')));
         assert_eq!(input(&app), "hi");
+        assert!(matches!(app.mode, Mode::NewWorktree { error: None, .. }));
+    }
+
+    #[test]
+    fn newlines_only_in_prompt() {
+        let mut app = app();
+        app.on_key(key(KeyCode::Char('n')));
+        app.on_key(key(KeyCode::Char('a')));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        app.on_key(key(KeyCode::Char('b')));
+        app.on_key(key(KeyCode::Char('\\')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(input(&app), "a\n\nb\n");
+
+        app.mode = Mode::AddRepo {
+            input: "/nonexistent/x".into(),
+            error: None,
+        };
+        app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
+        assert_eq!(input(&app), "/nonexistent/x", "path input stays one line");
+        assert!(matches!(
+            &app.mode,
+            Mode::AddRepo { error: Some(e), .. } if e == "No such folder: /nonexistent/x"
+        ));
+    }
+
+    #[test]
+    fn modifier_combos_do_not_type() {
+        let mut app = app();
+        app.on_key(key(KeyCode::Char('n')));
+        app.on_key(key(KeyCode::Char('é')));
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL));
+        app.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT));
+        app.on_key(KeyEvent::new(KeyCode::Char('X'), KeyModifiers::SHIFT));
+        assert_eq!(input(&app), "éX");
+        app.on_key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(input(&app), "");
+    }
+
+    #[test]
+    fn y_on_dirty_worktree_explains() {
+        let mut app = app();
+        app.repos[0].worktrees.push(git::Worktree {
+            path: PathBuf::from("/nonexistent/repo.worktrees/x"),
+            branch: Some("x".into()),
+            head: String::new(),
+            is_main: false,
+            locked: false,
+            prunable: false,
+            changed: Some(2),
+        });
+        app.mode = Mode::ConfirmRemove {
+            repo: 0,
+            wt: 0,
+            error: None,
+        };
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmRemove { error: Some(_), .. }
+        ));
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
     }
 }

@@ -5,14 +5,14 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 
 ```
 ╭ Worktrees ─────────────────╮╭ Details ──────────────────────────────────╮
-│ my-app (3)                 ││add-dark-mode                              │
+│ my-app (3)                 ││ add-dark-mode                             │
 │   ◆ main                   ││                                           │
-│▌  ● add-dark-mode +2       ││branch    add-dark-mode                    │
-│   ○ fix-login-redirect     ││path      ~/code/my-app.worktrees/add-dar… │
-│ api-server (1)             ││status    2 changed file(s)                │
+│▌  ● add-dark-mode +2       ││ branch    add-dark-mode                   │
+│   ○ fix-login-redirect     ││ path      …p.worktrees/add-dark-mode      │
+│ api-server (1)             ││ status    2 changed file(s)               │
 │   ◆ main                   ││                                           │
-│                            ││Prompt                                     │
-│                            ││Add a dark mode toggle to settings         │
+│                            ││ Prompt                                    │
+│                            ││ Add a dark mode toggle to settings        │
 ╰────────────────────────────╯╰───────────────────────────────────────────╯
 ```
 
@@ -22,7 +22,7 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   with a local fallback), a branch + worktree of that name is created off the
   repo's current `HEAD`, and Claude Code starts in it with your prompt.
 - **Enter** on a worktree reopens Claude there (`claude --continue` if it has a
-  previous conversation).
+  previous conversation); on a repository it opens Claude in its main worktree.
 - The prompt is saved as the git branch description, so it shows in the details pane.
 - Icons: `●` (yellow) has uncommitted changes, `○` is clean, `◆` is the main
   worktree, `✗` is prunable (its directory is gone; press `d` to clean it up).
@@ -51,7 +51,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `J`/`K`, `Tab`/`S-Tab` | next / previous repository                       |
 | `g`/`G`        | first / last row                                         |
 | `n`            | new worktree from a prompt (in the selected repo)        |
-| `Enter`        | run Claude in the selected worktree                      |
+| `Enter`        | run Claude in the selected worktree (or a repo's main worktree) |
 | `o`            | open Claude in a new Ghostty window                      |
 | `w`            | toggle default: Claude inline vs. new Ghostty window     |
 | `d`            | remove worktree (asks first; branch is kept — `y` remove, or `f` discard & remove if it has changes); on a repo: stop tracking it (asks first, nothing deleted) |
@@ -60,14 +60,16 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `?`            | help                                                     |
 | `q`, `Ctrl-C`  | quit (while a worktree is being created, press `q` twice) |
 
-In the prompt and path inputs: `Alt-Enter` newline, `Ctrl-U` clear,
-`Ctrl-W` / `Alt-Backspace` delete word, `Esc` cancel. Pasting is safe (pasted
-newlines stay in the prompt), and a cancelled or failed prompt is kept as a
-draft for the next `n`.
+In the prompt and path inputs: `Ctrl-U` clear, `Ctrl-W` / `Alt-Backspace`
+delete word, `Esc` cancel. In the prompt, `Shift-Enter` adds a newline (in
+terminals with the kitty keyboard protocol, like Ghostty), as does `Alt-Enter`
+(with Ghostty's `macos-option-as-alt`) or ending the line with `\` before
+pressing Enter. Pasting is safe (pasted newlines stay in the prompt), and a
+cancelled or failed prompt is kept as a draft for the next `n`.
 
 By default Claude runs **inline**: the TUI steps aside, Claude takes over the
 terminal, and when you exit Claude you're back in the sidebar. If Claude exits
-with an error, its output stays on screen until you press Enter.
+with an error, its output stays on screen until you press Enter (or Esc).
 
 ## Configuration (env vars)
 

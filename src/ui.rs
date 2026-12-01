@@ -9,6 +9,7 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap,
 };
+use std::path::Path;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ACCENT: Color = Color::Cyan;
@@ -28,15 +29,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, app, status);
 
     match &app.mode {
-        Mode::NewWorktree { repo, input } => {
+        Mode::NewWorktree { repo, input, error } => {
             let title = format!(" New worktree in {} ", app.repos[*repo].name());
-            let hint = "⏎ create · ⌥⏎ newline · ⌃U clear · esc cancel";
+            let hint = "⏎ create · ⇧⏎ newline · ⌃U clear · esc cancel";
             draw_input(
                 f,
                 &title,
                 "What should Claude work on?",
                 input,
-                None,
+                error.as_deref(),
                 hint,
                 8,
             );
@@ -119,7 +120,7 @@ const KEYS: &[(&str, &str)] = &[
 ];
 
 const PROMPT_KEYS: &[(&str, &str)] = &[
-    ("⌥⏎", "newline"),
+    ("⇧⏎  \\⏎", "newline"),
     ("⌃U", "clear"),
     ("⌃W  ⌥⌫", "delete word"),
 ];
@@ -210,12 +211,14 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .title(" Worktrees ".bold());
 
     if items.is_empty() {
-        let p = Paragraph::new(
-            "No repositories yet.\n\nPress `a` to add one,\nor launch from inside a repo.",
-        )
+        let p = Paragraph::new(vec![
+            Line::from("No repositories yet."),
+            Line::default(),
+            Line::from(vec!["Press ".into(), "a".fg(ACCENT), " to add one,".into()]),
+            Line::from("or launch from inside a repo."),
+        ])
         .block(block)
-        .wrap(Wrap { trim: false })
-        .dim();
+        .wrap(Wrap { trim: false });
         f.render_widget(p, area);
         return;
     }
@@ -231,21 +234,30 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .title(" Details ".bold());
+        .title(" Details ".bold())
+        .padding(Padding::horizontal(1));
 
-    let label = |s: &'static str| Span::styled(format!("{s:<10}"), Style::new().dim());
+    const LABEL: usize = 10;
+    let label = |s: &'static str| Span::styled(format!("{s:<LABEL$}"), Style::new().dim());
+    // Paths stay on one line next to their label, losing their start first.
+    let path_width = usize::from(block.inner(area).width).saturating_sub(LABEL);
+    let path = |p: &Path| Span::raw(ellipsize_start(&tilde(p), path_width));
     let mut lines: Vec<Line> = vec![];
 
     match app.selected_row() {
+        None if app.repos.is_empty() => lines.push(Line::from(vec![
+            "Add a repository with ".into(),
+            "a".fg(ACCENT),
+            ", then press ".into(),
+            "n".fg(ACCENT),
+            " to start a task.".into(),
+        ])),
         None => {}
         Some(Row::Repo(r)) => {
             let repo = &app.repos[r];
             lines.push(Line::from(repo.name().bold().fg(ACCENT)));
             lines.push(Line::default());
-            lines.push(Line::from(vec![
-                label("path"),
-                Span::raw(tilde(&repo.root)),
-            ]));
+            lines.push(Line::from(vec![label("path"), path(&repo.root)]));
             lines.push(Line::from(vec![
                 label("worktrees"),
                 Span::raw(repo.worktrees.len().to_string()),
@@ -255,9 +267,8 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 lines.push(Line::from(e.clone().red()));
             }
             lines.push(Line::default());
-            lines.push(Line::from(
-                "Press n to start a new task in this repository.".dim(),
-            ));
+            lines.push(Line::from("n start a new task in this repository".dim()));
+            lines.push(Line::from("⏎ open Claude in its main worktree".dim()));
         }
         Some(Row::Worktree(r, w)) => {
             let wt = app.repos[r].worktrees[w].clone();
@@ -268,7 +279,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 label("branch"),
                 Span::raw(wt.branch.clone().unwrap_or_else(|| "(detached)".into())),
             ]));
-            lines.push(Line::from(vec![label("path"), Span::raw(tilde(&wt.path))]));
+            lines.push(Line::from(vec![label("path"), path(&wt.path)]));
             lines.push(Line::from(vec![label("HEAD"), Span::raw(wt.head.clone())]));
             if let Some(c) = &d.last_commit {
                 lines.push(Line::from(vec![label("commit"), Span::raw(c.clone())]));
@@ -303,7 +314,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             lines.push(Line::default());
-            lines.push(Line::from("Enter: open Claude here".dim()));
+            lines.push(Line::from("⏎ open Claude here".dim()));
         }
     }
 
@@ -321,35 +332,60 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     } else {
         "inline"
     };
-    // The hint makes way for messages that need the room.
-    let right = if app.busy.is_some() || app.status.is_error {
-        Line::default()
-    } else {
-        Line::from(format!(" claude: {mode} · ? help ")).dim()
-    };
-    let [left_area, right_area] =
-        Layout::horizontal([Constraint::Min(0), Constraint::Length(right.width() as u16)])
-            .areas(area);
-
-    let mut left = vec![Span::raw(" ")];
+    let mut left = Line::from(" ");
     if let Some(msg) = &app.busy {
-        left.push(Span::styled(
+        left.push_span(Span::styled(
             SPINNER[app.tick % SPINNER.len()],
             Style::new().fg(ACCENT),
         ));
-        left.push(Span::raw(format!(" {msg}… ")));
+        left.push_span(format!(" {msg}… "));
     }
     let status = &app.status;
-    if status.is_error {
-        left.push(Span::styled(
-            format!("✗ {}", status.text),
-            Style::new().red(),
-        ));
+    let (text, style) = if status.is_error {
+        (format!("✗ {}", status.text), Style::new().red())
     } else {
-        left.push(Span::raw(status.text.as_str()));
+        (status.text.clone(), Style::new())
+    };
+    let room = usize::from(area.width).saturating_sub(left.width());
+    left.push_span(Span::styled(ellipsize_end(&text, room), style));
+
+    // The hint makes way for messages that need the room.
+    let right = Line::from(format!(" claude: {mode} · ? help ")).dim();
+    let fits = left.width() + right.width() <= usize::from(area.width);
+    f.render_widget(left, area);
+    if fits {
+        let [_, right_area] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(right.width() as u16)])
+                .areas(area);
+        f.render_widget(right, right_area);
     }
-    f.render_widget(Line::from(left), left_area);
-    f.render_widget(right, right_area);
+}
+
+/// Cut `s` to at most `max` characters, ending with "…" if shortened.
+fn ellipsize_end(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    if max > 0 {
+        out.push('…');
+    }
+    out
+}
+
+/// Cut `s` to at most `max` characters, keeping its end and starting with
+/// "…" if shortened. Used for paths, whose last part is the useful one.
+fn ellipsize_start(s: &str, max: usize) -> String {
+    let len = s.chars().count();
+    if len <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let mut out = String::from("…");
+    out.extend(s.chars().skip(len - (max - 1)));
+    out
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -414,7 +450,8 @@ fn draw_input(
     let error = error.map(|e| Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }));
 
     let screen = f.area();
-    let inner_width = 70.min(screen.width.saturating_sub(2)).saturating_sub(2);
+    // Borders plus one column of padding on each side.
+    let inner_width = 70.min(screen.width.saturating_sub(2)).saturating_sub(4);
     let text_height = text.line_count(inner_width) as u16;
     let error_height = error
         .as_ref()
@@ -424,7 +461,7 @@ fn draw_input(
 
     let area = centered(screen, 70, height);
     f.render_widget(Clear, area);
-    let block = popup_block(title, hint);
+    let block = popup_block(title, hint).padding(Padding::horizontal(1));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -439,5 +476,23 @@ fn draw_input(
     f.render_widget(text.scroll((scroll, 0)), input_area);
     if let Some(e) = error {
         f.render_widget(e, error_area);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ellipsizes() {
+        assert_eq!(ellipsize_end("hello", 5), "hello");
+        assert_eq!(ellipsize_end("hello world", 6), "hello…");
+        assert_eq!(ellipsize_end("hello", 0), "");
+        assert_eq!(ellipsize_start("~/code/app", 10), "~/code/app");
+        assert_eq!(
+            ellipsize_start("~/code/app.worktrees/fix", 10),
+            "…trees/fix"
+        );
+        assert_eq!(ellipsize_start("~/code", 0), "");
     }
 }

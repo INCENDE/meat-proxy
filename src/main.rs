@@ -10,17 +10,23 @@ use app::{Action, App};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
+    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+    supports_keyboard_enhancement,
 };
 use ratatui::crossterm::{cursor, execute};
 use std::io::{Stdout, Write, stdout};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 type Term = Terminal<CrosstermBackend<Stdout>>;
+
+/// Whether `enter` pushed keyboard enhancement flags that `leave` must pop.
+static ENHANCED_KEYS: AtomicBool = AtomicBool::new(false);
 
 fn enter() -> Result<()> {
     enable_raw_mode()?;
@@ -30,10 +36,22 @@ fn enter() -> Result<()> {
         EnableBracketedPaste,
         cursor::Hide
     )?;
+    // The kitty keyboard protocol (Ghostty has it) tells ⇧⏎ apart from ⏎.
+    // Only presses are reported, as no REPORT_EVENT_TYPES flag is set.
+    if supports_keyboard_enhancement().unwrap_or(false) {
+        execute!(
+            stdout(),
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )?;
+        ENHANCED_KEYS.store(true, Ordering::SeqCst);
+    }
     Ok(())
 }
 
 fn leave() {
+    if ENHANCED_KEYS.swap(false, Ordering::SeqCst) {
+        let _ = execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = disable_raw_mode();
     let _ = execute!(
         stdout(),
@@ -110,7 +128,7 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 // Keep Claude's output on screen until the user has read it.
                 if let Some(msg) = &failure {
                     println!("\n{msg} — press Enter to return");
-                    let _ = std::io::stdin().read_line(&mut String::new());
+                    wait_for_return();
                 }
                 enter()?;
                 terminal.clear()?;
@@ -123,11 +141,29 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
             Action::OpenWindow(path, session) => {
                 match claude::open_ghostty_window(&path, &session) {
                     Ok(()) => app.info(format!("Opened Ghostty window · {}", name(&path))),
-                    Err(e) => app.error(format!("{e:#}")),
+                    Err(e) => app.error(format!("{e:#} · {}", name(&path))),
                 }
             }
         }
     }
+}
+
+/// Wait for Enter, Esc or Ctrl-C, read in raw mode so Ctrl-C doesn't kill
+/// the app.
+fn wait_for_return() {
+    if enable_raw_mode().is_err() {
+        return;
+    }
+    while let Ok(ev) = event::read() {
+        if let Event::Key(key) = ev
+            && key.kind == KeyEventKind::Press
+            && (matches!(key.code, KeyCode::Enter | KeyCode::Esc)
+                || key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c'))
+        {
+            break;
+        }
+    }
+    let _ = disable_raw_mode();
 }
 
 fn name(path: &Path) -> String {
