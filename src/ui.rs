@@ -42,7 +42,6 @@ pub fn layout(area: Rect) -> Areas {
 }
 
 /// The terminal area inside the right side's border.
-#[allow(dead_code)] // TODO: used by the main loop (next step)
 pub fn pane_inner(area: Rect) -> Option<Rect> {
     layout(area).right.map(|r| Block::bordered().inner(r))
 }

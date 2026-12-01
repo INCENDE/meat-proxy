@@ -260,13 +260,14 @@ impl App {
             return;
         }
         let selected = self.selected_path();
+        let repo_row = matches!(self.selected_row(), Some(Row::Repo(_)));
         for repo in &mut self.repos {
             *repo = Repo::load(repo.root.clone());
         }
         self.details.clear();
         self.rebuild_rows();
         if let Some(p) = selected {
-            self.select_path(&p);
+            self.select_path_as(&p, repo_row);
         }
     }
 
@@ -347,14 +348,12 @@ impl App {
     }
 
     /// Something on screen moves: a creation or a session printing.
-    #[allow(dead_code)] // TODO: used from the UI / main loop steps
     pub fn animating(&self) -> bool {
         self.busy.is_some() || self.sessions.values().any(PaneSession::working)
     }
 
     /// The shown session is mid-frame (synchronized output) and began it
     /// less than `cap` ago, so drawing now would show a half-drawn frame.
-    #[allow(dead_code)] // TODO: used from the UI / main loop steps
     pub fn sync_gated(&self, cap: Duration) -> bool {
         self.shown_session()
             .and_then(|s| s.lock().callbacks().sync_since)
@@ -378,11 +377,20 @@ impl App {
         }
     }
 
+    /// Select the worktree row for `path`, else a repository row.
     fn select_path(&mut self, path: &Path) {
-        let idx = self.rows.iter().position(|row| match *row {
-            Row::Worktree(r, w) => self.repos[r].worktrees[w].path == path,
-            Row::Repo(r) => self.repos[r].root == path,
-        });
+        self.select_path_as(path, false);
+    }
+
+    /// Select the row for `path`, preferring a repository row if
+    /// `repo_row` (a repo's root and its main worktree share a path).
+    fn select_path_as(&mut self, path: &Path, repo_row: bool) {
+        let matches = |row: &Row, want_repo: bool| match *row {
+            Row::Worktree(r, w) => !want_repo && self.repos[r].worktrees[w].path == path,
+            Row::Repo(r) => want_repo && self.repos[r].root == path,
+        };
+        let idx = (self.rows.iter().position(|row| matches(row, repo_row)))
+            .or_else(|| self.rows.iter().position(|row| matches(row, !repo_row)));
         if let Some(i) = idx {
             self.list.select(Some(i));
         }
@@ -959,7 +967,7 @@ impl App {
             self.rebuild_rows();
             self.save();
         }
-        self.select_path(&root);
+        self.select_path_as(&root, true);
         Ok(())
     }
 
@@ -1630,5 +1638,22 @@ mod tests {
             app.on_pty(PtyEvent::Output(id));
         }
         assert!(app.spinner_frame() - before <= 1);
+    }
+
+    /// A repo's root and its main worktree share a path; reselecting keeps
+    /// the kind of row that was selected.
+    #[test]
+    fn select_path_keeps_row_kind() {
+        let mut app = pane_app();
+        app.select_path(Path::new(ROOT));
+        assert_eq!(app.list.selected(), Some(1));
+        app.select_path_as(Path::new(ROOT), true);
+        assert_eq!(app.list.selected(), Some(0));
+        app.select_path_as(&wt_a(), true);
+        assert_eq!(
+            app.list.selected(),
+            Some(2),
+            "falls back to the worktree row"
+        );
     }
 }
