@@ -151,7 +151,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             lines.push(Line::default());
             lines.push(Line::from(vec![
                 label("path"),
-                Span::raw(repo.root.display().to_string()),
+                Span::raw(tilde(&repo.root)),
             ]));
             lines.push(Line::from(vec![
                 label("worktrees"),
@@ -175,10 +175,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 label("branch"),
                 Span::raw(wt.branch.clone().unwrap_or_else(|| "(detached)".into())),
             ]));
-            lines.push(Line::from(vec![
-                label("path"),
-                Span::raw(wt.path.display().to_string()),
-            ]));
+            lines.push(Line::from(vec![label("path"), Span::raw(tilde(&wt.path))]));
             lines.push(Line::from(vec![label("HEAD"), Span::raw(wt.head.clone())]));
             if let Some(c) = &d.last_commit {
                 lines.push(Line::from(vec![label("commit"), Span::raw(c.clone())]));
@@ -299,4 +296,14 @@ fn draw_input(f: &mut Frame, title: &str, label: &str, input: &str, hint: &str, 
         last.push_span(Span::styled("█", Style::new().fg(ACCENT)));
     }
     f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), input_area);
+}
+
+/// Display a path with the home directory abbreviated to `~`.
+fn tilde(path: &std::path::Path) -> String {
+    if let Ok(home) = std::env::var("HOME")
+        && let Ok(rest) = path.strip_prefix(&home)
+    {
+        return format!("~/{}", rest.display());
+    }
+    path.display().to_string()
 }
