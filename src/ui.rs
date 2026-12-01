@@ -201,6 +201,7 @@ const PANE_KEYS: &[(&str, &str)] = &[
     ("{key}", "back to the sidebar"),
     ("⇧⏎ ⌥⏎ \\⏎", "newline (⌃⏎ arrives as ⏎)"),
     ("⏎  x", "once exited: restart · close"),
+    ("esc  ⌃C", "once exited: back to the sidebar"),
     ("⌃Z", "disabled"),
 ];
 

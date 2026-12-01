@@ -62,7 +62,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
 | `d`                    | remove worktree (asks first; branch is kept — `y` remove, or `f` discard & remove if it has changes; its Claude is stopped); on a repo: stop tracking it (asks first, nothing deleted) |
 | `a`                    | add a repository by path                                 |
-| `r`                    | refresh                                                  |
+| `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
 | `?`                    | help                                                     |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created) |
 
@@ -71,21 +71,22 @@ delete word, `Esc` cancel. In the prompt, `Shift-Enter` adds a newline (in
 terminals with the kitty keyboard protocol, like Ghostty), as does `Alt-Enter`
 (with Ghostty's `macos-option-as-alt`) or ending the line with `\` before
 pressing Enter. Pasting is safe (pasted newlines stay in the prompt), and a
-cancelled or failed prompt (or one open when you quit) is kept as a draft for
-the next `n`.
+cancelled or failed prompt (or one open when you start to quit, then cancel)
+is kept as a draft for the next `n`. Drafts live in memory only, so quitting
+loses them.
 
 ### In the Claude pane
 
 Every key goes to Claude (including `Ctrl-C`, `Esc`, `Shift-Tab`, `Ctrl-R`,
 `Ctrl-O`, `Ctrl-]` and the `Ctrl-X` chords), except:
 
-| Key        | Action                                                          |
-| ---------- | --------------------------------------------------------------- |
-| `Ctrl-\`   | back to the sidebar (Claude keeps running)                      |
-| `Ctrl-Z`   | disabled (nothing in the pane could resume a suspended Claude)  |
-| `Enter`    | once Claude has exited: restart it (`--continue`)               |
-| `x`        | once Claude has exited: close the session                       |
-| `Esc`      | once Claude has exited: back to the sidebar                     |
+| Key             | Action                                                          |
+| --------------- | --------------------------------------------------------------- |
+| `Ctrl-\`        | back to the sidebar (Claude keeps running)                      |
+| `Ctrl-Z`        | disabled (nothing in the pane could resume a suspended Claude)  |
+| `Enter`         | once Claude has exited: restart it (`--continue`)               |
+| `x`             | once Claude has exited: close the session                       |
+| `Esc`, `Ctrl-C` | once Claude has exited: back to the sidebar                     |
 
 `Ctrl-\` is free because Claude Code reserves it (it's the terminal's quit
 signal); set `MEAT_PROXY_FOCUS_KEY` to use another key. `Shift-Enter` and
