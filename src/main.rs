@@ -2,6 +2,8 @@ mod app;
 mod claude;
 mod config;
 mod git;
+#[allow(dead_code)] // wired up with the pane
+mod keys;
 mod naming;
 mod ui;
 
