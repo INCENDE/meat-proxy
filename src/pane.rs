@@ -155,8 +155,11 @@ pub struct PaneSession {
     pub id: SessionId,
     pub path: PathBuf,
     pub parser: Arc<Mutex<Parser>>,
-    /// To the writer thread. `None` once closed.
+    /// To the writer thread. An empty message closes it (see `Drop`).
     input: Option<mpsc::Sender<Vec<u8>>>,
+    /// The writer thread has ended and closed its fd.
+    #[cfg_attr(not(test), allow(dead_code))]
+    writer_done: Arc<AtomicBool>,
     /// An `Output` event is in flight.
     wake: Arc<AtomicBool>,
     /// The wait thread has reaped the child.
@@ -217,17 +220,27 @@ impl PaneSession {
         // whose drop types "\n" + EOF into the child.
         let mut writer = dup_master(&*pair.master)?;
         let (in_tx, in_rx) = mpsc::channel::<Vec<u8>>();
-        thread::spawn(move || {
-            while let Ok(bytes) = in_rx.recv() {
-                if writer
-                    .write_all(&bytes)
-                    .and_then(|_| writer.flush())
-                    .is_err()
-                {
-                    break;
+        let writer_done = Arc::new(AtomicBool::new(false));
+        {
+            let done = writer_done.clone();
+            thread::spawn(move || {
+                // The reader thread holds a sender too (for replies), so
+                // the channel never closes by itself: an empty message
+                // from `Drop` ends this thread.
+                while let Ok(bytes) = in_rx.recv() {
+                    if bytes.is_empty()
+                        || writer
+                            .write_all(&bytes)
+                            .and_then(|_| writer.flush())
+                            .is_err()
+                    {
+                        break;
+                    }
                 }
-            }
-        });
+                drop(writer);
+                done.store(true, SeqCst);
+            });
+        }
 
         let mut reader = pair.master.try_clone_reader()?;
         {
@@ -281,6 +294,7 @@ impl PaneSession {
             path,
             parser,
             input: Some(in_tx),
+            writer_done,
             wake,
             reaped,
             pty: Some(PtyHandles {
@@ -320,6 +334,7 @@ impl PaneSession {
                 Hooks::default(),
             ))),
             input: Some(tx),
+            writer_done: Arc::new(AtomicBool::new(false)),
             wake: Arc::new(AtomicBool::new(false)),
             reaped: Arc::new(AtomicBool::new(false)),
             pty: None,
@@ -339,6 +354,7 @@ impl PaneSession {
     /// Queue bytes for the child. Does nothing unless it's running.
     pub fn send(&self, bytes: Vec<u8>) {
         if self.is_running()
+            && !bytes.is_empty()
             && let Some(input) = &self.input
         {
             let _ = input.send(bytes);
@@ -386,6 +402,16 @@ impl PaneSession {
 
     pub fn clear_wake(&self) {
         self.wake.store(false, SeqCst);
+    }
+}
+
+/// Ends the writer thread, closing its fd (a plain `close`, which types
+/// nothing). The child keeps running until hung up.
+impl Drop for PaneSession {
+    fn drop(&mut self) {
+        if let Some(input) = self.input.take() {
+            let _ = input.send(Vec::new());
+        }
     }
 }
 
@@ -681,8 +707,15 @@ mod pty_tests {
         assert!(wait_until(|| text(&s.parser).contains("ready")));
         s.send(b"ab".to_vec());
         let parser = s.parser.clone();
+        let done = s.writer_done.clone();
         let mut killer = s.pty.as_ref().unwrap().killer.clone_killer();
         drop(s);
+        // Its writer must really be gone: `take_writer()`'s would type
+        // "\n" + EOF on drop, completing the child's four bytes.
+        assert!(
+            wait_until(|| done.load(SeqCst)),
+            "writer thread still running"
+        );
         std::thread::sleep(Duration::from_millis(500));
         assert!(!text(&parser).contains("004"), "{:?}", text(&parser));
         killer.kill().unwrap();
