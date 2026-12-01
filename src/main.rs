@@ -9,12 +9,14 @@ use anyhow::Result;
 use app::{Action, App};
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
+};
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::crossterm::{cursor, execute};
-use std::io::{Stdout, stdout};
+use std::io::{Stdout, Write, stdout};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -22,13 +24,23 @@ type Term = Terminal<CrosstermBackend<Stdout>>;
 
 fn enter() -> Result<()> {
     enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen, cursor::Hide)?;
+    execute!(
+        stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        cursor::Hide
+    )?;
     Ok(())
 }
 
 fn leave() {
     let _ = disable_raw_mode();
-    let _ = execute!(stdout(), LeaveAlternateScreen, cursor::Show);
+    let _ = execute!(
+        stdout(),
+        DisableBracketedPaste,
+        LeaveAlternateScreen,
+        cursor::Show
+    );
 }
 
 fn main() -> Result<()> {
@@ -71,12 +83,12 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
         terminal.draw(|f| ui::draw(f, app))?;
 
         let mut action = app.poll();
-        if matches!(action, Action::None)
-            && event::poll(Duration::from_millis(100))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            action = app.on_key(key);
+        if matches!(action, Action::None) && event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => action = app.on_key(key),
+                Event::Paste(text) => app.on_paste(&text),
+                _ => {}
+            }
         }
 
         match action {
@@ -86,13 +98,26 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 leave();
                 // Clear the main screen so Claude starts on a clean slate.
                 print!("\x1b[2J\x1b[H");
-                let result = claude::run_inline(&path, &session);
+                stdout().flush()?;
+                let failure = match claude::run_inline(&path, &session) {
+                    Ok(status) if status.success() => None,
+                    Ok(status) => Some(match status.code() {
+                        Some(code) => format!("Claude exited with code {code}"),
+                        None => "Claude was stopped by a signal".into(),
+                    }),
+                    Err(e) => Some(format!("{e:#}")),
+                };
+                // Keep Claude's output on screen until the user has read it.
+                if let Some(msg) = &failure {
+                    println!("\n{msg} — press Enter to return");
+                    let _ = std::io::stdin().read_line(&mut String::new());
+                }
                 enter()?;
                 terminal.clear()?;
                 app.refresh();
-                match result {
-                    Ok(()) => app.info(format!("Back from Claude · {}", name(&path))),
-                    Err(e) => app.error(format!("{e:#}")),
+                match failure {
+                    None => app.info(format!("Back from Claude · {}", name(&path))),
+                    Some(msg) => app.error(format!("{msg} · {}", name(&path))),
                 }
             }
             Action::OpenWindow(path, session) => {

@@ -1,8 +1,9 @@
 //! Launching Claude Code in a worktree.
 
-use anyhow::{Context, Result};
+use crate::config::tilde;
+use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, ExitStatus};
 
 /// What to start in a worktree.
 #[derive(Debug, Clone)]
@@ -57,18 +58,24 @@ fn has_conversation(cwd: &Path) -> bool {
 
 /// Run Claude in the foreground of the current terminal. The caller must
 /// have released the terminal (left raw mode / alternate screen) first.
-pub fn run_inline(cwd: &Path, session: &Session) -> Result<()> {
+pub fn run_inline(cwd: &Path, session: &Session) -> Result<ExitStatus> {
+    ensure_dir(cwd)?;
     Command::new(claude_bin())
         .args(session.args(cwd))
         .current_dir(cwd)
         .status()
-        .with_context(|| format!("failed to start `{}`", claude_bin()))?;
+        .with_context(|| format!("failed to start `{}`", claude_bin()))
+}
+
+fn ensure_dir(cwd: &Path) -> Result<()> {
+    ensure!(cwd.is_dir(), "Folder is missing: {}", tilde(cwd));
     Ok(())
 }
 
 /// Open a new Ghostty window (macOS) running Claude in `cwd`. When Claude
 /// exits the window drops into a login shell in the same directory.
 pub fn open_ghostty_window(cwd: &Path, session: &Session) -> Result<()> {
+    ensure_dir(cwd)?;
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
     let mut cmd = shell_quote(&claude_bin());
     for arg in session.args(cwd) {

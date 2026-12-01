@@ -30,26 +30,42 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     match &app.mode {
         Mode::NewWorktree { repo, input } => {
             let title = format!(" New worktree in {} ", app.repos[*repo].name());
-            let hint = "⏎ create · ⌥⏎ newline · esc cancel";
-            draw_input(f, &title, "What should Claude work on?", input, hint, 10);
+            let hint = "⏎ create · ⌥⏎ newline · ⌃U clear · esc cancel";
+            draw_input(
+                f,
+                &title,
+                "What should Claude work on?",
+                input,
+                None,
+                hint,
+                8,
+            );
         }
-        Mode::AddRepo { input } => {
+        Mode::AddRepo { input, error } => {
             let hint = "⏎ add · esc cancel";
             let label = "Path to a git repository:";
-            draw_input(f, " Add repository ", label, input, hint, 7);
+            draw_input(
+                f,
+                " Add repository ",
+                label,
+                input,
+                error.as_deref(),
+                hint,
+                7,
+            );
         }
         Mode::ConfirmRemove { repo, wt, error } => {
             let w = &app.repos[*repo].worktrees[*wt];
             let branch = w.branch.as_deref().unwrap_or("(detached)");
             let mut lines = vec![
                 Line::from(vec!["Remove worktree ".into(), w.name().bold(), "?".into()]),
-                Line::from(tilde(&w.path).dark_gray()),
+                Line::from(tilde(&w.path).dim()),
                 Line::default(),
                 Line::from(format!("Branch {branch} is kept.")),
             ];
             if let Some(n) = w.changed.filter(|&n| n > 0) {
                 lines.push(
-                    format!("⚠ {n} changed file(s): y will refuse, f discards them.")
+                    format!("⚠ {n} changed file(s) will be discarded.")
                         .yellow()
                         .into(),
                 );
@@ -58,7 +74,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 lines.push(Line::default());
                 lines.push(format!("✗ {e}").red().into());
             }
-            let hint = "y remove · f force · esc cancel";
+            // Must match the keys accepted in `App::on_key`.
+            let hint = if w.is_dirty() {
+                "f discard changes & remove · esc cancel"
+            } else if error.is_some() {
+                "y remove · f discard & remove · esc cancel"
+            } else {
+                "y remove · esc cancel"
+            };
             draw_popup(f, " Remove worktree ", lines, hint);
         }
         Mode::ConfirmUntrack { repo } => {
@@ -72,13 +95,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             ];
             draw_popup(f, " Stop tracking ", lines, "y stop tracking · esc cancel");
         }
-        Mode::Help => draw_popup(f, " Keys ", help_lines(), "any key to close"),
+        Mode::Help => {
+            let lines = help_lines(f.area().height);
+            draw_popup(f, " Keys ", lines, "any key to close");
+        }
         Mode::Normal => {}
     }
 }
 
-/// Key, description. An empty key starts a section heading.
-const HELP: &[(&str, &str)] = &[
+/// Key, description.
+const KEYS: &[(&str, &str)] = &[
     ("j k  ↑ ↓", "move"),
     ("J K  ⇥ ⇧⇥", "next / previous repo"),
     ("g G", "first / last"),
@@ -90,24 +116,39 @@ const HELP: &[(&str, &str)] = &[
     ("a", "add a repository"),
     ("r", "refresh"),
     ("q", "quit"),
-    ("", "In a prompt"),
+];
+
+const PROMPT_KEYS: &[(&str, &str)] = &[
     ("⌥⏎", "newline"),
     ("⌃U", "clear"),
     ("⌃W  ⌥⌫", "delete word"),
 ];
 
-fn help_lines() -> Vec<Line<'static>> {
-    let mut lines = vec![];
-    for &(key, desc) in HELP {
-        if key.is_empty() {
-            lines.push(Line::default());
-            lines.push(Line::from(desc.bold()));
-        } else {
-            lines.push(Line::from(vec![
-                Span::styled(format!("{key:<11}"), Style::new().fg(ACCENT)),
-                Span::raw(desc),
-            ]));
+/// The help text, with the prompt keys squeezed onto one line when the
+/// screen is too short for the full layout.
+fn help_lines(screen_height: u16) -> Vec<Line<'static>> {
+    let accent = Style::new().fg(ACCENT);
+    let row = |&(key, desc): &(&str, &'static str)| {
+        Line::from(vec![
+            Span::styled(format!("{key:<11}"), accent),
+            Span::raw(desc),
+        ])
+    };
+    let mut lines: Vec<Line> = KEYS.iter().map(row).collect();
+    // Blank line and heading, then borders and a margin row above and below.
+    let full_height = KEYS.len() + 2 + PROMPT_KEYS.len() + 4;
+    if usize::from(screen_height) >= full_height {
+        lines.push(Line::default());
+        lines.push(Line::from("In a prompt".bold()));
+        lines.extend(PROMPT_KEYS.iter().map(row));
+    } else {
+        let mut spans = vec!["Prompt:".bold()];
+        for (i, &(key, desc)) in PROMPT_KEYS.iter().enumerate() {
+            spans.push(if i == 0 { " " } else { " · " }.into());
+            spans.push(Span::styled(key, accent));
+            spans.push(format!(" {desc}").into());
         }
+        lines.push(Line::from(spans));
     }
     lines
 }
@@ -120,12 +161,8 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
             Row::Repo(r) => {
                 let repo = &app.repos[r];
                 let mut spans = vec![
-                    Span::styled("▾ ", Style::new().fg(ACCENT)),
                     Span::styled(repo.name(), Style::new().fg(ACCENT).bold()),
-                    Span::styled(
-                        format!(" ({})", repo.worktrees.len()),
-                        Style::new().dark_gray(),
-                    ),
+                    Span::styled(format!(" ({})", repo.worktrees.len()), Style::new().dim()),
                 ];
                 if repo.error.is_some() {
                     spans.push(Span::styled(" !", Style::new().red().bold()));
@@ -134,11 +171,11 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
             }
             Row::Worktree(r, w) => {
                 let wt = &app.repos[r].worktrees[w];
-                let dirty = wt.changed.is_some_and(|n| n > 0);
+                let dirty = wt.is_dirty();
                 let shade = if dirty {
                     Style::new().yellow()
                 } else {
-                    Style::new().dark_gray()
+                    Style::new().dim()
                 };
                 let (icon, style) = if wt.prunable {
                     ("✗", Style::new().red())
@@ -154,11 +191,15 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     wt.name()
                 };
-                ListItem::new(Line::from(vec![
-                    Span::raw("   "),
+                let mut spans = vec![
+                    Span::raw("  "),
                     Span::styled(format!("{icon} "), style),
                     Span::raw(label),
-                ]))
+                ];
+                if let Some(n) = wt.changed.filter(|_| dirty) {
+                    spans.push(Span::styled(format!(" +{n}"), Style::new().dim()));
+                }
+                ListItem::new(Line::from(spans))
             }
         })
         .collect();
@@ -174,18 +215,14 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         )
         .block(block)
         .wrap(Wrap { trim: false })
-        .dark_gray();
+        .dim();
         f.render_widget(p, area);
         return;
     }
 
     let list = List::new(items)
         .block(block)
-        .highlight_style(
-            Style::new()
-                .bg(Color::Indexed(237))
-                .add_modifier(Modifier::BOLD),
-        )
+        .highlight_style(Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD))
         .highlight_symbol("▌");
     f.render_stateful_widget(list, area, &mut app.list);
 }
@@ -196,7 +233,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
         .border_type(BorderType::Rounded)
         .title(" Details ".bold());
 
-    let label = |s: &'static str| Span::styled(format!("{s:<10}"), Style::new().dark_gray());
+    let label = |s: &'static str| Span::styled(format!("{s:<10}"), Style::new().dim());
     let mut lines: Vec<Line> = vec![];
 
     match app.selected_row() {
@@ -219,7 +256,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             }
             lines.push(Line::default());
             lines.push(Line::from(
-                "Press n to start a new task in this repository.".dark_gray(),
+                "Press n to start a new task in this repository.".dim(),
             ));
         }
         Some(Row::Worktree(r, w)) => {
@@ -266,7 +303,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             lines.push(Line::default());
-            lines.push(Line::from("Enter: open Claude here".dark_gray()));
+            lines.push(Line::from("Enter: open Claude here".dim()));
         }
     }
 
@@ -284,7 +321,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     } else {
         "inline"
     };
-    let right = Line::from(format!(" claude: {mode} · ? help ")).dark_gray();
+    // The hint makes way for messages that need the room.
+    let right = if app.busy.is_some() || app.status.is_error {
+        Line::default()
+    } else {
+        Line::from(format!(" claude: {mode} · ? help ")).dim()
+    };
     let [left_area, right_area] =
         Layout::horizontal([Constraint::Min(0), Constraint::Length(right.width() as u16)])
             .areas(area);
@@ -312,7 +354,8 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
     let w = width.min(area.width.saturating_sub(2));
-    let h = height.min(area.height.saturating_sub(2));
+    // Use the margin rather than cut off content on short screens.
+    let h = height.min(area.height);
     Rect {
         x: area.x + (area.width - w) / 2,
         y: area.y + (area.height - h) / 2,
@@ -326,7 +369,7 @@ fn popup_block<'a>(title: &'a str, hint: &'a str) -> Block<'a> {
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .title(title.bold())
-        .title_bottom(Line::from(format!(" {hint} ")).dark_gray())
+        .title_bottom(Line::from(format!(" {hint} ")).dim())
 }
 
 /// A popup sized to fit its content (wrapping on narrow screens), with key
@@ -346,17 +389,18 @@ fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, hint: &str) {
     f.render_widget(text.block(block), area);
 }
 
-fn draw_input(f: &mut Frame, title: &str, label: &str, input: &str, hint: &str, h: u16) {
-    let area = centered(f.area(), 70, h);
-    f.render_widget(Clear, area);
-    let block = popup_block(title, hint);
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let [label_area, input_area] =
-        Layout::vertical([Constraint::Length(2), Constraint::Min(1)]).areas(inner);
-    f.render_widget(Paragraph::new(label.dark_gray()), label_area);
-
+/// A text input box that grows with its content up to 60% of the screen
+/// height, scrolled so the cursor (at the end) stays visible. `error` is shown
+/// in red under the input.
+fn draw_input(
+    f: &mut Frame,
+    title: &str,
+    label: &str,
+    input: &str,
+    error: Option<&str>,
+    hint: &str,
+    min_height: u16,
+) {
     let mut text = Text::from(
         input
             .split('\n')
@@ -366,5 +410,34 @@ fn draw_input(f: &mut Frame, title: &str, label: &str, input: &str, hint: &str, 
     if let Some(last) = text.lines.last_mut() {
         last.push_span(Span::styled("█", Style::new().fg(ACCENT)));
     }
-    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: false }), input_area);
+    let text = Paragraph::new(text).wrap(Wrap { trim: false });
+    let error = error.map(|e| Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }));
+
+    let screen = f.area();
+    let inner_width = 70.min(screen.width.saturating_sub(2)).saturating_sub(2);
+    let text_height = text.line_count(inner_width) as u16;
+    let error_height = error
+        .as_ref()
+        .map_or(0, |e| e.line_count(inner_width) as u16);
+    let max_height = (screen.height * 3 / 5).max(min_height);
+    let height = (text_height + error_height + 4).clamp(min_height, max_height);
+
+    let area = centered(screen, 70, height);
+    f.render_widget(Clear, area);
+    let block = popup_block(title, hint);
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let [label_area, input_area, error_area] = Layout::vertical([
+        Constraint::Length(2),
+        Constraint::Min(1),
+        Constraint::Length(error_height),
+    ])
+    .areas(inner);
+    f.render_widget(Paragraph::new(label.dim()), label_area);
+    let scroll = text_height.saturating_sub(input_area.height);
+    f.render_widget(text.scroll((scroll, 0)), input_area);
+    if let Some(e) = error {
+        f.render_widget(e, error_area);
+    }
 }

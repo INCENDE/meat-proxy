@@ -25,6 +25,11 @@ impl Worktree {
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| self.path.display().to_string())
     }
+
+    /// Has uncommitted changes (as of the last refresh).
+    pub fn is_dirty(&self) -> bool {
+        self.changed.is_some_and(|n| n > 0)
+    }
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
