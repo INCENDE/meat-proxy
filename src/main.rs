@@ -11,13 +11,13 @@ mod testutil;
 mod ui;
 
 use anyhow::Result;
-use app::{Action, App, path_name};
+use app::App;
 use event::AppEvent;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self as term_event, DisableBracketedPaste, EnableBracketedPaste, Event, KeyEventKind,
-    KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self as term_event, DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -183,48 +183,14 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
         }
         events.extend(rx.try_iter());
 
-        let mut actions = vec![];
         for ev in events {
-            match ev {
-                AppEvent::Term(Event::Key(key))
-                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
-                {
-                    actions.push(app.on_key(key))
-                }
-                AppEvent::Term(Event::Paste(text)) => app.on_paste(&text),
-                // Resizes need nothing: the next frame uses the new size.
-                AppEvent::Term(_) => {}
-                AppEvent::Pty(ev) => app.on_pty(ev),
-                AppEvent::Reload(loaded) => app.on_reload(loaded),
-                AppEvent::InputError(e) => anyhow::bail!("terminal input failed: {e}"),
+            if app.handle(ev)? {
+                return shutdown(terminal, app, &rx);
             }
         }
-        actions.push(app.poll());
-
-        for action in actions {
-            match action {
-                Action::None => {}
-                Action::Quit => {
-                    shutdown(terminal, app, &rx)?;
-                    return Ok(());
-                }
-                Action::StartPane {
-                    path,
-                    session,
-                    focus,
-                } => app.start_pane(path, session, focus, tx.clone()),
-                Action::OpenWindow(path, session) => {
-                    let name = path_name(&path);
-                    let also = app.sessions.get(&path).is_some_and(|s| s.is_running());
-                    match claude::open_ghostty_window(&path, &session) {
-                        Ok(()) if also => app.info(format!(
-                            "Opened Ghostty window · {name} · a pane session is also running here"
-                        )),
-                        Ok(()) => app.info(format!("Opened Ghostty window · {name}")),
-                        Err(e) => app.error(format!("{e:#} · {name}")),
-                    }
-                }
-            }
+        let action = app.poll();
+        if app.apply(action) {
+            return shutdown(terminal, app, &rx);
         }
     }
 }

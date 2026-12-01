@@ -5,7 +5,7 @@ use crate::config::{FocusKey, expand_tilde, tilde};
 use crate::event::AppEvent;
 use crate::pane::{PaneSession, PtyEvent, SessionId, State};
 use crate::{config, git, keys, naming};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -140,6 +140,22 @@ pub enum Action {
     OpenWindow(PathBuf, Session),
 }
 
+/// Starts a session's process: Claude in a PTY, or a fake in tests.
+type Spawner = Box<
+    dyn Fn(SessionId, &Path, &Session, (u16, u16), Sender<AppEvent>) -> anyhow::Result<PaneSession>,
+>;
+
+fn spawn_claude(
+    id: SessionId,
+    path: &Path,
+    session: &Session,
+    size: (u16, u16),
+    tx: Sender<AppEvent>,
+) -> anyhow::Result<PaneSession> {
+    let cmd = claude::pane_command(path, session)?;
+    PaneSession::spawn(id, path.to_path_buf(), cmd, size, tx)
+}
+
 struct CreateResult {
     prompt: String,
     result: anyhow::Result<PathBuf>,
@@ -188,6 +204,7 @@ pub struct App {
     loaded_at: Option<Instant>,
     /// Where background threads (reloads, sessions) send their events.
     pub events: Sender<AppEvent>,
+    spawner: Spawner,
 }
 
 impl App {
@@ -248,6 +265,7 @@ impl App {
             reload_again: false,
             loaded_at: Some(Instant::now()),
             events: mpsc::channel().0,
+            spawner: Box::new(spawn_claude),
         };
         app.rebuild_rows();
         app.list.select((!app.rows.is_empty()).then_some(0));
@@ -549,16 +567,64 @@ impl App {
         }
     }
 
-    /// Start Claude in the pane for `path` (main calls this for
-    /// `Action::StartPane`). Without `focus` it starts in the background
-    /// with the attention badge.
-    pub fn start_pane(
-        &mut self,
-        path: PathBuf,
-        session: Session,
-        focus: bool,
-        tx: Sender<AppEvent>,
-    ) {
+    /// Handle one event, then apply the action it led to, before the next
+    /// event: keys typed right after an Enter that starts Claude go to
+    /// Claude. True to quit.
+    pub fn handle(&mut self, ev: AppEvent) -> anyhow::Result<bool> {
+        let action = match ev {
+            AppEvent::Term(Event::Key(key))
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                self.on_key(key)
+            }
+            AppEvent::Term(Event::Paste(text)) => {
+                self.on_paste(&text);
+                Action::None
+            }
+            // Resizes need nothing: the next frame uses the new size.
+            AppEvent::Term(_) => Action::None,
+            AppEvent::Pty(ev) => {
+                self.on_pty(ev);
+                Action::None
+            }
+            AppEvent::Reload(loaded) => {
+                self.on_reload(loaded);
+                Action::None
+            }
+            AppEvent::InputError(e) => anyhow::bail!("terminal input failed: {e}"),
+        };
+        Ok(self.apply(action))
+    }
+
+    /// Carry out an action. True to quit.
+    pub fn apply(&mut self, action: Action) -> bool {
+        match action {
+            Action::None => {}
+            Action::Quit => return true,
+            Action::StartPane {
+                path,
+                session,
+                focus,
+            } => self.start_pane(path, session, focus),
+            Action::OpenWindow(path, session) => {
+                let name = path_name(&path);
+                let also = self.sessions.get(&path).is_some_and(|s| s.is_running());
+                match claude::open_ghostty_window(&path, &session) {
+                    Ok(()) if also => self.info(format!(
+                        "Opened Ghostty window · {name} · a pane session is also running here"
+                    )),
+                    Ok(()) => self.info(format!("Opened Ghostty window · {name}")),
+                    Err(e) => self.error(format!("{e:#} · {name}")),
+                }
+            }
+        }
+        false
+    }
+
+    /// Start Claude in the pane for `path` (for `Action::StartPane`).
+    /// Without `focus` it starts in the background with the attention
+    /// badge.
+    pub fn start_pane(&mut self, path: PathBuf, session: Session, focus: bool) {
         let name = path_name(&path);
         if self
             .sessions
@@ -570,8 +636,7 @@ impl App {
         let size = self.pane_size.unwrap_or((24, 80));
         let id = self.next_session_id;
         self.next_session_id += 1;
-        let spawned = claude::pane_command(&path, &session)
-            .and_then(|cmd| PaneSession::spawn(id, path.clone(), cmd, size, tx));
+        let spawned = (self.spawner)(id, &path, &session, size, self.events.clone());
         match spawned {
             Ok(mut s) => {
                 s.attention = !focus;
@@ -586,6 +651,9 @@ impl App {
             }
             Err(e) => self.error(format!("{e:#} · {name}")),
         }
+        // The new session may not be the one shown (no row has its path),
+        // or a popup may be open.
+        self.ensure_focus_valid();
     }
 
     /// Output or exit from a session's threads.
@@ -1932,5 +2000,80 @@ mod tests {
         app.on_key(key(KeyCode::Char('y')));
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.status.text, "b was removed meanwhile");
+    }
+
+    // --- Actions applied per key ---
+
+    type Spawned = std::sync::Arc<std::sync::Mutex<Vec<(PathBuf, Receiver<Vec<u8>>)>>>;
+
+    /// Make `start_pane` start fakes; what each is sent arrives on the
+    /// receiver recorded with its path.
+    fn fake_spawns(app: &mut App) -> Spawned {
+        let spawned = Spawned::default();
+        let record = spawned.clone();
+        app.spawner = Box::new(move |id, path, _, _, _| {
+            let (s, rx) = PaneSession::fake(id, path.to_path_buf());
+            record.lock().unwrap().push((path.to_path_buf(), rx));
+            Ok(s)
+        });
+        spawned
+    }
+
+    /// Feed `text` as one burst of key events, as main does.
+    fn burst(app: &mut App, text: &str) -> bool {
+        text.chars().any(|c| {
+            let code = if c == '\r' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(c)
+            };
+            app.handle(AppEvent::Term(Event::Key(key(code)))).unwrap()
+        })
+    }
+
+    #[test]
+    fn keys_after_starting_enter_go_to_claude() {
+        let mut app = pane_app();
+        let spawned = fake_spawns(&mut app);
+        app.list.select(Some(2));
+        assert!(!burst(&mut app, "\rhello"));
+        assert_eq!(app.focus, Focus::Pane);
+        assert_eq!(app.list.selected(), Some(2), "no sidebar navigation");
+        let spawned = spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 1, "one Claude, no Ghostty window");
+        assert_eq!(spawned[0].0, wt_a());
+        assert_eq!(sent(&spawned[0].1), b"hello");
+    }
+
+    #[test]
+    fn q_after_starting_enter_does_not_quit() {
+        let mut app = pane_app();
+        let spawned = fake_spawns(&mut app);
+        app.list.select(Some(3));
+        assert!(!burst(&mut app, "\rqd"), "q went to Claude");
+        assert!(matches!(app.mode, Mode::Normal), "d opened no popup");
+        assert_eq!(sent(&spawned.lock().unwrap()[0].1), b"qd");
+    }
+
+    #[test]
+    fn start_pane_keeps_focus_valid() {
+        // A popup is open.
+        let mut app = pane_app();
+        fake_spawns(&mut app);
+        app.list.select(Some(2));
+        app.mode = Mode::Help;
+        app.start_pane(wt_a(), Session::Resume, true);
+        assert_eq!(app.focus, Focus::Sidebar);
+
+        // No row has the session's path (a path spelled differently from
+        // git's): it runs, but the keyboard stays on the sidebar.
+        let mut app = pane_app();
+        fake_spawns(&mut app);
+        app.list.select(Some(0));
+        app.start_pane(PathBuf::from("/elsewhere/x"), Session::Resume, true);
+        assert!(app.sessions.contains_key(Path::new("/elsewhere/x")));
+        assert_eq!(app.focus, Focus::Sidebar);
+        burst(&mut app, "G");
+        assert_eq!(app.list.selected(), Some(3), "next key not swallowed");
     }
 }
