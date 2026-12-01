@@ -59,7 +59,6 @@ fn has_conversation(cwd: &Path) -> bool {
 /// The command for a Claude session in the pane. The child sees a plain
 /// xterm: variables naming the outer terminal are removed, or Claude might
 /// use features the pane's emulator lacks.
-#[allow(dead_code)] // TODO(step 4): used by App::start_pane
 pub fn pane_command(cwd: &Path, session: &Session) -> Result<CommandBuilder> {
     ensure_dir(cwd)?;
     let mut cmd = CommandBuilder::new(claude_bin());

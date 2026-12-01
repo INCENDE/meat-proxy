@@ -1,18 +1,15 @@
 mod app;
 mod claude;
 mod config;
-#[allow(dead_code)] // TODO(step 4): wired up with the pane
 mod event;
 mod git;
-#[allow(dead_code)] // wired up with the pane
 mod keys;
 mod naming;
-#[allow(dead_code)] // TODO(step 4): wired up with the pane
 mod pane;
 mod ui;
 
 use anyhow::Result;
-use app::{Action, App};
+use app::{Action, App, path_name};
 use event::AppEvent;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -26,7 +23,7 @@ use ratatui::crossterm::terminal::{
 };
 use ratatui::crossterm::{cursor, execute};
 use std::io::{Stdout, stdout};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -151,7 +148,7 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 AppEvent::Term(Event::Paste(text)) => app.on_paste(&text),
                 // Resizes need nothing: the next frame uses the new size.
                 AppEvent::Term(_) => {}
-                AppEvent::Pty(_) => {}
+                AppEvent::Pty(ev) => app.on_pty(ev),
                 AppEvent::InputError(e) => anyhow::bail!("terminal input failed: {e}"),
             }
         }
@@ -165,27 +162,19 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                     path,
                     session,
                     focus,
-                } => {
-                    let _ = (session, focus); // TODO(step 4): App::start_pane
-                    app.info(format!(
-                        "The Claude pane isn't wired up yet · {}",
-                        name(&path)
-                    ))
-                }
+                } => app.start_pane(path, session, focus, tx.clone()),
                 Action::OpenWindow(path, session) => {
+                    let name = path_name(&path);
+                    let also = app.sessions.get(&path).is_some_and(|s| s.is_running());
                     match claude::open_ghostty_window(&path, &session) {
-                        Ok(()) => app.info(format!("Opened Ghostty window · {}", name(&path))),
-                        Err(e) => app.error(format!("{e:#} · {}", name(&path))),
+                        Ok(()) if also => app.info(format!(
+                            "Opened Ghostty window · {name} · a pane session is also running here"
+                        )),
+                        Ok(()) => app.info(format!("Opened Ghostty window · {name}")),
+                        Err(e) => app.error(format!("{e:#} · {name}")),
                     }
                 }
             }
         }
     }
-}
-
-fn name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or(path.as_os_str())
-        .to_string_lossy()
-        .into_owned()
 }

@@ -167,12 +167,14 @@ pub struct PaneSession {
     /// Remove the session from the app once its `Exited` event arrives.
     pub close_on_exit: bool,
     /// Rows, cols last applied.
+    #[allow(dead_code)] // TODO: used from the UI / main loop steps
     pub size: (u16, u16),
     pub last_output: Instant,
     /// Wants the user's attention (rang the bell, or started unseen).
     pub attention: bool,
 }
 
+#[allow(dead_code)] // TODO: used from the UI / main loop steps
 struct PtyHandles {
     master: Box<dyn portable_pty::MasterPty + Send>,
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
@@ -350,6 +352,7 @@ impl PaneSession {
         self.send(keys::paste_bytes(text, bracketed));
     }
 
+    #[allow(dead_code)] // TODO: used from the UI / main loop steps
     pub fn resize(&mut self, rows: u16, cols: u16) {
         if let Some(pty) = &self.pty {
             let _ = pty.master.resize(portable_pty::PtySize {
@@ -380,6 +383,7 @@ impl PaneSession {
     }
 
     /// Running and printed something in the last 700 ms.
+    #[allow(dead_code)] // TODO: used from the UI / main loop steps
     pub fn working(&self) -> bool {
         self.is_running() && self.last_output.elapsed() < Duration::from_millis(700)
     }

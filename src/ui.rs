@@ -96,6 +96,27 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             ];
             draw_popup(f, " Stop tracking ", lines, "y stop tracking · esc cancel");
         }
+        Mode::ConfirmQuit { running, creating } => {
+            let mut text = format!("{running} Claude session(s) running");
+            if *creating {
+                text = if *running == 0 {
+                    "A worktree is being created".into()
+                } else {
+                    format!("{text} · a worktree is being created")
+                };
+            }
+            let lines = vec![Line::from(text), Line::from("Quit and stop them?")];
+            draw_popup(f, " Quit ", lines, "y quit · esc cancel");
+        }
+        Mode::ConfirmStop { path } => {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            let lines = vec![Line::from(vec![
+                "Stop Claude in ".into(),
+                name.into_owned().bold(),
+                "?".into(),
+            ])];
+            draw_popup(f, " Stop Claude ", lines, "y stop · esc cancel");
+        }
         Mode::Help => {
             let lines = help_lines(f.area().height);
             draw_popup(f, " Keys ", lines, "any key to close");
@@ -327,15 +348,11 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let mode = if app.open_in_window {
-        "window"
-    } else {
-        "inline"
-    };
+    let mode = if app.open_in_window { "window" } else { "pane" };
     let mut left = Line::from(" ");
     if let Some(msg) = &app.busy {
         left.push_span(Span::styled(
-            SPINNER[app.tick % SPINNER.len()],
+            SPINNER[app.spinner_frame() % SPINNER.len()],
             Style::new().fg(ACCENT),
         ));
         left.push_span(format!(" {msg}… "));

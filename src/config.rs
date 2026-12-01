@@ -75,7 +75,6 @@ pub fn expand_tilde(input: &str) -> PathBuf {
 
 /// The key that moves focus between the sidebar and the Claude pane
 /// (`MEAT_PROXY_FOCUS_KEY`). Only keys Claude Code doesn't use are offered.
-#[allow(dead_code)] // TODO(step 4): wired up with the pane
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum FocusKey {
     /// Ctrl plus `\`, `]` or `^`.
@@ -84,7 +83,6 @@ pub enum FocusKey {
     F(u8),
 }
 
-#[allow(dead_code)] // TODO(step 4): wired up with the pane
 impl FocusKey {
     /// Ctrl-\ is SIGQUIT in a cooked terminal, so Claude Code refuses to
     /// bind it; our terminal is raw, so it reaches us as a key.
@@ -109,6 +107,7 @@ impl FocusKey {
         }
     }
 
+    #[allow(dead_code)] // TODO: used from the UI / main loop steps
     pub fn label(&self) -> &'static str {
         const F: [&str; 12] = [
             "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12",
@@ -125,7 +124,6 @@ impl FocusKey {
 /// Parse `ctrl-\`, `C-]`, `^^`, `ctrl+6`, `f12`, … (case-insensitive). Keys
 /// Claude Code uses are refused, as are Ctrl-letters (Ctrl-I/M/H are
 /// Tab/CR/Backspace). Returns the key and an optional warning.
-#[allow(dead_code)] // TODO(step 4): wired up with the pane
 pub fn parse_focus_key(s: &str) -> Result<(FocusKey, Option<String>), String> {
     let lower = s.trim().to_lowercase();
     let bad = || {
@@ -157,16 +155,13 @@ pub fn parse_focus_key(s: &str) -> Result<(FocusKey, Option<String>), String> {
     }
 }
 
-/// The focus key from the environment, plus a message for the status line
-/// if the variable was invalid or the key has a cost.
-#[allow(dead_code)] // TODO(step 4): wired up with the pane
-pub fn focus_key_from_env() -> (FocusKey, Option<String>) {
+/// The focus key from `MEAT_PROXY_FOCUS_KEY` (the default if unset), with
+/// an optional note for the status line. `Err` means the value was invalid
+/// and the default is used.
+pub fn focus_key_from_env() -> Result<(FocusKey, Option<String>), String> {
     match std::env::var("MEAT_PROXY_FOCUS_KEY") {
-        Ok(v) if !v.trim().is_empty() => match parse_focus_key(&v) {
-            Ok(r) => r,
-            Err(e) => (FocusKey::DEFAULT, Some(e)),
-        },
-        _ => (FocusKey::DEFAULT, None),
+        Ok(v) if !v.trim().is_empty() => parse_focus_key(&v),
+        _ => Ok((FocusKey::DEFAULT, None)),
     }
 }
 
