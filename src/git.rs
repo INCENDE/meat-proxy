@@ -1,0 +1,167 @@
+//! Thin wrappers around the `git` CLI.
+
+use anyhow::{Context, Result, bail};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+#[derive(Debug, Clone)]
+pub struct Worktree {
+    pub path: PathBuf,
+    /// Short branch name (`main`), or `None` when detached.
+    pub branch: Option<String>,
+    pub head: String,
+    /// The main worktree (the original clone).
+    pub is_main: bool,
+    pub locked: bool,
+    pub prunable: bool,
+    /// Number of changed files, filled in by the caller (`None` if unknown).
+    pub changed: Option<usize>,
+}
+
+impl Worktree {
+    pub fn name(&self) -> String {
+        self.path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+
+    /// Has uncommitted changes (as of the last refresh).
+    pub fn is_dirty(&self) -> bool {
+        self.changed.is_some_and(|n| n > 0)
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .context("failed to run git (is it installed?)")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let err = err.trim();
+        bail!("{}", err.strip_prefix("fatal: ").unwrap_or(err));
+    }
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// Resolve any path inside a repository (or one of its worktrees) to the
+/// root of the main worktree, so all worktrees group under one repository.
+pub fn repo_root(path: &Path) -> Result<PathBuf> {
+    let common = git(
+        path,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    )?;
+    let common = PathBuf::from(common.trim());
+    if common.file_name().is_some_and(|n| n == ".git") {
+        Ok(common.parent().unwrap_or(&common).to_path_buf())
+    } else {
+        bail!("{} is a bare repository (not supported)", common.display())
+    }
+}
+
+pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>> {
+    let out = git(repo, &["worktree", "list", "--porcelain"])?;
+    let mut result = Vec::new();
+    for block in out.split("\n\n") {
+        let mut wt: Option<Worktree> = None;
+        let mut bare = false;
+        for line in block.lines() {
+            let (key, value) = line.split_once(' ').unwrap_or((line, ""));
+            match key {
+                "worktree" => {
+                    wt = Some(Worktree {
+                        path: PathBuf::from(value),
+                        branch: None,
+                        head: String::new(),
+                        is_main: result.is_empty(),
+                        locked: false,
+                        prunable: false,
+                        changed: None,
+                    })
+                }
+                "HEAD" => {
+                    if let Some(w) = wt.as_mut() {
+                        w.head = value.chars().take(8).collect();
+                    }
+                }
+                "branch" => {
+                    if let Some(w) = wt.as_mut() {
+                        w.branch = Some(value.trim_start_matches("refs/heads/").to_string());
+                    }
+                }
+                "locked" => wt.iter_mut().for_each(|w| w.locked = true),
+                "prunable" => wt.iter_mut().for_each(|w| w.prunable = true),
+                "bare" => bare = true,
+                _ => {}
+            }
+        }
+        if let Some(w) = wt
+            && !bare
+        {
+            result.push(w);
+        }
+    }
+    Ok(result)
+}
+
+pub fn branch_exists(repo: &Path, branch: &str) -> bool {
+    git(
+        repo,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )
+    .is_ok()
+}
+
+/// Create a new branch `branch` off the main worktree's HEAD, checked out at `path`.
+pub fn add_worktree(repo: &Path, branch: &str, path: &Path) -> Result<()> {
+    let path = path.to_string_lossy();
+    git(repo, &["worktree", "add", "-b", branch, &path, "HEAD"])?;
+    Ok(())
+}
+
+pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    let path = path.to_string_lossy();
+    let mut args = vec!["worktree", "remove"];
+    if force {
+        args.push("--force");
+    }
+    args.push(&path);
+    git(repo, &args)?;
+    Ok(())
+}
+
+/// Number of changed/untracked files in a worktree.
+pub fn changed_files(path: &Path) -> Result<usize> {
+    Ok(git(path, &["status", "--porcelain"])?.lines().count())
+}
+
+/// The prompt a worktree was created with is stored as the git branch
+/// description, so it lives with the repo and survives restarts.
+pub fn branch_description(repo: &Path, branch: &str) -> Option<String> {
+    git(repo, &["config", &format!("branch.{branch}.description")])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+pub fn set_branch_description(repo: &Path, branch: &str, desc: &str) -> Result<()> {
+    git(
+        repo,
+        &["config", &format!("branch.{branch}.description"), desc],
+    )?;
+    Ok(())
+}
+
+pub fn last_commit(path: &Path) -> Option<String> {
+    git(path, &["log", "-1", "--format=%s (%cr)"])
+        .ok()
+        .map(|s| s.trim().to_string())
+}
