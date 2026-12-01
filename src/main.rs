@@ -6,6 +6,8 @@ mod git;
 mod keys;
 mod naming;
 mod pane;
+#[cfg(test)]
+mod testutil;
 mod ui;
 
 use anyhow::Result;
@@ -112,6 +114,7 @@ fn main() -> Result<()> {
 
 fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
     let (tx, rx) = mpsc::channel::<AppEvent>();
+    app.events = tx.clone();
     // The only reader of terminal input from here on: nothing else may call
     // crossterm's `event::poll`/`read`, `supports_keyboard_enhancement` or
     // `cursor::position`, which share its global event source.
@@ -192,6 +195,7 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
                 // Resizes need nothing: the next frame uses the new size.
                 AppEvent::Term(_) => {}
                 AppEvent::Pty(ev) => app.on_pty(ev),
+                AppEvent::Reload(loaded) => app.on_reload(loaded),
                 AppEvent::InputError(e) => anyhow::bail!("terminal input failed: {e}"),
             }
         }

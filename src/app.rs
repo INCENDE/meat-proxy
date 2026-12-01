@@ -48,6 +48,22 @@ impl Repo {
     }
 }
 
+/// Repos as read from git, by a background thread.
+pub struct Loaded {
+    /// When the read started: anything shown that is newer wins.
+    at: Instant,
+    repos: Vec<Repo>,
+}
+
+/// Read every repo in `roots` from git (slow: one `git status` per worktree).
+fn load_all(roots: Vec<PathBuf>) -> Loaded {
+    let at = Instant::now();
+    Loaded {
+        at,
+        repos: roots.into_iter().map(Repo::load).collect(),
+    }
+}
+
 /// A line in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Row {
@@ -125,6 +141,8 @@ pub enum Action {
 struct CreateResult {
     prompt: String,
     result: anyhow::Result<PathBuf>,
+    /// The repos as read after a successful creation.
+    loaded: Option<Loaded>,
 }
 
 pub struct App {
@@ -156,9 +174,18 @@ pub struct App {
     /// An unsent prompt (cancelled, or whose creation failed), restored on
     /// the next `n`.
     draft: String,
-    /// `refresh` re-reads the repos from git. Off in tests, whose repos
-    /// exist only in memory.
+    /// `request_reload` re-reads the repos from git. Off in tests, whose
+    /// repos exist only in memory.
     reload: bool,
+    /// A background reload is running; `reload_again` asks for another
+    /// once it's in, as something may have changed after it started.
+    reloading: bool,
+    reload_again: bool,
+    /// When the repos shown were read (or last changed here). Reloads that
+    /// started earlier are stale and dropped.
+    loaded_at: Option<Instant>,
+    /// Where background threads (reloads, sessions) send their events.
+    pub events: Sender<AppEvent>,
 }
 
 impl App {
@@ -215,6 +242,10 @@ impl App {
             next_session_id: 1,
             draft: String::new(),
             reload: false,
+            reloading: false,
+            reload_again: false,
+            loaded_at: Some(Instant::now()),
+            events: mpsc::channel().0,
         };
         app.rebuild_rows();
         app.list.select((!app.rows.is_empty()).then_some(0));
@@ -250,25 +281,57 @@ impl App {
         }
     }
 
-    pub fn refresh(&mut self) {
-        self.reload_repos();
-        self.ensure_focus_valid();
-    }
-
-    fn reload_repos(&mut self) {
+    /// Re-read the repos from git on a background thread; the result
+    /// arrives as `AppEvent::Reload`. At most one runs at a time.
+    pub fn request_reload(&mut self) {
         if !self.reload {
             return;
         }
+        if self.reloading {
+            self.reload_again = true;
+            return;
+        }
+        self.reloading = true;
+        let roots = self.repos.iter().map(|r| r.root.clone()).collect();
+        let tx = self.events.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(AppEvent::Reload(load_all(roots)));
+        });
+    }
+
+    /// A background reload finished.
+    pub fn on_reload(&mut self, loaded: Loaded) {
+        self.reloading = false;
+        self.apply_loaded(loaded);
+        if self.status.text == "Refreshing…" {
+            self.info("Refreshed");
+        }
+        if std::mem::take(&mut self.reload_again) {
+            self.request_reload();
+        }
+    }
+
+    /// Show freshly read repos, keeping the selection on the same path.
+    /// Repos untracked meanwhile stay untracked; ones added meanwhile are
+    /// kept as they are.
+    fn apply_loaded(&mut self, loaded: Loaded) {
+        if self.loaded_at.is_some_and(|t| loaded.at < t) {
+            return;
+        }
+        self.loaded_at = Some(loaded.at);
         let selected = self.selected_path();
         let repo_row = matches!(self.selected_row(), Some(Row::Repo(_)));
-        for repo in &mut self.repos {
-            *repo = Repo::load(repo.root.clone());
+        for new in loaded.repos {
+            if let Some(repo) = self.repos.iter_mut().find(|r| r.root == new.root) {
+                *repo = new;
+            }
         }
         self.details.clear();
         self.rebuild_rows();
         if let Some(p) = selected {
             self.select_path_as(&p, repo_row);
         }
+        self.ensure_focus_valid();
     }
 
     /// The path whose session the right side shows: the selected worktree,
@@ -307,7 +370,7 @@ impl App {
 
     /// Every focus change goes through here: it tells Claude (if it asked
     /// for focus reports), clears the attention badge on entry, and
-    /// refreshes git counts on the way out.
+    /// refreshes git counts (in the background) on the way out.
     pub fn set_focus(&mut self, focus: Focus) {
         if self.focus == focus {
             return;
@@ -327,7 +390,7 @@ impl App {
             }
         }
         if focus == Focus::Sidebar {
-            self.reload_repos();
+            self.request_reload();
         }
     }
 
@@ -561,7 +624,7 @@ impl App {
                 self.ensure_focus_valid();
                 // Moving focus to the sidebar has already reloaded.
                 if self.focus == was {
-                    self.reload_repos();
+                    self.request_reload();
                 }
             }
         }
@@ -589,7 +652,9 @@ impl App {
             Ok(path) => {
                 let unmoved =
                     self.focus == Focus::Sidebar && self.selected_target().ok().flatten() == origin;
-                self.refresh();
+                if let Some(loaded) = done.loaded {
+                    self.apply_loaded(loaded);
+                }
                 self.draft.clear();
                 let name = path_name(&path);
                 let session = Session::New(done.prompt);
@@ -625,6 +690,8 @@ impl App {
 
     fn start_create(&mut self, repo: usize, prompt: String) {
         let root = self.repos[repo].root.clone();
+        let roots: Vec<PathBuf> = self.repos.iter().map(|r| r.root.clone()).collect();
+        let reload = self.reload;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.create_origin = Some(self.selected_target().ok().flatten());
@@ -632,7 +699,13 @@ impl App {
         self.info("");
         std::thread::spawn(move || {
             let result = create_worktree(&root, &prompt);
-            let _ = tx.send(CreateResult { prompt, result });
+            // Read git here too, so the new row is there when it's shown.
+            let loaded = (reload && result.is_ok()).then(|| load_all(roots));
+            let _ = tx.send(CreateResult {
+                prompt,
+                result,
+                loaded,
+            });
         });
     }
 
@@ -911,7 +984,13 @@ impl App {
                     ""
                 };
                 self.info(format!("Removed {} · branch kept{stopped}", wt.name()));
-                self.refresh();
+                // Drop the row now; git is re-read in the background.
+                self.repos[r].worktrees.remove(w);
+                self.details.remove(&wt.path);
+                self.rebuild_rows();
+                self.loaded_at = Some(Instant::now());
+                self.request_reload();
+                self.ensure_focus_valid();
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -1003,8 +1082,10 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => self.list.select(self.rows.len().checked_sub(1)),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('r') => {
-                self.refresh();
-                self.info("Refreshed");
+                if self.reload {
+                    self.info("Refreshing…");
+                    self.request_reload();
+                }
             }
             KeyCode::Char('a') => {
                 self.mode = Mode::AddRepo {
@@ -1562,6 +1643,7 @@ mod tests {
         tx.send(CreateResult {
             prompt: "do it".into(),
             result: Ok(PathBuf::from(path)),
+            loaded: None,
         })
         .unwrap();
         app.pending = Some(rx);
@@ -1655,5 +1737,96 @@ mod tests {
             Some(2),
             "falls back to the worktree row"
         );
+    }
+
+    // --- Background reloads ---
+
+    use crate::testutil::{TempDir, git as run_git, repo_with_worktrees};
+
+    /// An app over a real repository, reloading through `rx`.
+    fn git_app(root: &Path) -> (App, Receiver<AppEvent>) {
+        let mut app = App::with_repos(vec![Repo::load(root.to_path_buf())]);
+        app.open_in_window = false;
+        app.reload = true;
+        let (tx, rx) = mpsc::channel();
+        app.events = tx;
+        (app, rx)
+    }
+
+    fn next_reload(rx: &Receiver<AppEvent>) -> Loaded {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(AppEvent::Reload(l)) => return l,
+                Ok(_) => {}
+                Err(_) => panic!("no reload arrived"),
+            }
+        }
+    }
+
+    fn names(app: &App) -> Vec<String> {
+        app.repos[0].worktrees.iter().map(|w| w.name()).collect()
+    }
+
+    #[test]
+    fn reload_runs_in_background_and_coalesces() {
+        let tmp = TempDir::new("reload");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let (mut app, rx) = git_app(&root);
+        app.request_reload();
+        app.request_reload();
+        assert!(app.reloading && app.reload_again, "one at a time");
+        // Changed after the first reload started: the second one sees it.
+        let late = tmp.path().join("wts/late");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "late",
+                late.to_str().unwrap(),
+            ],
+        );
+        app.on_reload(next_reload(&rx));
+        assert!(app.reloading, "the queued reload started");
+        app.on_reload(next_reload(&rx));
+        assert!(!app.reloading && !app.reload_again);
+        assert_eq!(names(&app), ["repo", "a", "late"]);
+        assert_eq!(app.rows.len(), 4);
+    }
+
+    #[test]
+    fn stale_reload_is_dropped() {
+        let tmp = TempDir::new("stale");
+        let root = repo_with_worktrees(tmp.path(), &["a", "b"]);
+        let (mut app, _rx) = git_app(&root);
+        let stale = load_all(vec![root.clone()]);
+        // Removed here after that read started.
+        app.list.select(Some(3));
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(names(&app), ["repo", "a"]);
+        app.apply_loaded(stale);
+        assert_eq!(names(&app), ["repo", "a"], "stale read ignored");
+    }
+
+    #[test]
+    fn focus_out_does_not_run_git_inline() {
+        let tmp = TempDir::new("focusout");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let (mut app, rx) = git_app(&root);
+        let (_, _in) = add_fake(&mut app, &root);
+        app.list.select(Some(1));
+        app.set_focus(Focus::Pane);
+        let wt = tmp.path().join("wts/new");
+        run_git(
+            &root,
+            &["worktree", "add", "-q", "-b", "new", wt.to_str().unwrap()],
+        );
+        app.set_focus(Focus::Sidebar);
+        assert_eq!(names(&app), ["repo"], "not reloaded inline");
+        app.on_reload(next_reload(&rx));
+        assert_eq!(names(&app), ["repo", "new"]);
     }
 }
