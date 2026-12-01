@@ -187,7 +187,7 @@ pub struct App {
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
     /// What was selected when the pending creation was submitted.
-    create_origin: Option<Option<PathBuf>>,
+    create_origin: Option<PathBuf>,
     next_session_id: SessionId,
     /// An unsent prompt (cancelled, or whose creation failed), restored on
     /// the next `n`.
@@ -737,7 +737,7 @@ impl App {
         };
         self.pending = None;
         self.busy = None;
-        let origin = self.create_origin.take().flatten();
+        let origin = self.create_origin.take();
         match done.result {
             Ok(path) => {
                 let unmoved =
@@ -784,7 +784,7 @@ impl App {
         let reload = self.reload;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        self.create_origin = Some(self.selected_target().ok().flatten());
+        self.create_origin = self.selected_target().ok().flatten();
         self.busy = Some("Creating".into());
         self.info("");
         std::thread::spawn(move || {
@@ -1786,7 +1786,7 @@ mod tests {
         // Unmoved: focus the new session.
         let mut app = pane_app();
         app.list.select(Some(0));
-        app.create_origin = Some(app.selected_target().unwrap());
+        app.create_origin = app.selected_target().unwrap();
         finish_creation(&mut app, NEW);
         assert!(matches!(app.poll(), Action::StartPane { focus: true, .. }));
         assert_eq!(app.selected_target().unwrap().unwrap(), PathBuf::from(NEW));
@@ -1794,7 +1794,7 @@ mod tests {
         // Moved the selection: start in the background.
         let mut app = pane_app();
         app.list.select(Some(0));
-        app.create_origin = Some(app.selected_target().unwrap());
+        app.create_origin = app.selected_target().unwrap();
         app.list.select(Some(3));
         finish_creation(&mut app, NEW);
         assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
@@ -1802,7 +1802,7 @@ mod tests {
 
         // Typing in another pane: same.
         let (mut app, _, _rx) = focused_app();
-        app.create_origin = Some(app.selected_target().unwrap());
+        app.create_origin = app.selected_target().unwrap();
         finish_creation(&mut app, NEW);
         assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
         assert_eq!(app.focus, Focus::Pane);
@@ -1810,7 +1810,7 @@ mod tests {
     }
 
     #[test]
-    fn ensure_focus_valid_after_untrack() {
+    fn untrack_leaves_no_pane_to_focus() {
         let (mut app, _, _rx) = focused_app();
         app.on_key(ctrl('\\'));
         app.list.select(Some(0));
@@ -1819,9 +1819,11 @@ mod tests {
         app.on_key(key(KeyCode::Char('y')));
         assert!(app.repos.is_empty());
         assert_eq!(app.sessions[&wt_a()].state, State::Stopping);
-        app.focus = Focus::Pane; // force the invariant off
-        app.ensure_focus_valid();
+        assert!(app.shown_session().is_none());
+        // The focus key finds nothing to focus.
+        app.on_key(ctrl('\\'));
         assert_eq!(app.focus, Focus::Sidebar);
+        assert!(app.status.text.contains("No Claude session here"));
     }
 
     #[test]
@@ -1843,28 +1845,30 @@ mod tests {
     #[test]
     fn spinner_frame_is_time_based() {
         let (mut app, id, _rx) = focused_app();
-        let before = app.spinner_frame();
+        app.started = Instant::now() - Duration::from_millis(1050);
         for _ in 0..50 {
             app.on_pty(PtyEvent::Output(id));
         }
-        assert!(app.spinner_frame() - before <= 1);
+        assert_eq!(app.spinner_frame(), 10, "10 frames a second, events or not");
     }
 
-    /// A repo's root and its main worktree share a path; reselecting keeps
+    /// A repo's root and its main worktree share a path; a reload keeps
     /// the kind of row that was selected.
     #[test]
-    fn select_path_keeps_row_kind() {
-        let mut app = pane_app();
-        app.select_path(Path::new(ROOT));
+    fn reload_keeps_row_kind() {
+        let tmp = TempDir::new("rowkind");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let (mut app, _rx) = git_app(&root);
+        for row in [0, 1, 2] {
+            app.list.select(Some(row));
+            app.apply_loaded(load_all(vec![root.clone()]));
+            assert_eq!(app.list.selected(), Some(row));
+        }
+        // Row 2 (`a`) gone: the selection stays in range.
+        let a = tmp.path().join("wts/a");
+        run_git(&root, &["worktree", "remove", a.to_str().unwrap()]);
+        app.apply_loaded(load_all(vec![root.clone()]));
         assert_eq!(app.list.selected(), Some(1));
-        app.select_path_as(Path::new(ROOT), true);
-        assert_eq!(app.list.selected(), Some(0));
-        app.select_path_as(&wt_a(), true);
-        assert_eq!(
-            app.list.selected(),
-            Some(2),
-            "falls back to the worktree row"
-        );
     }
 
     // --- Background reloads ---
@@ -2118,7 +2122,7 @@ mod tests {
         // So the new row is found and its session shown and focused.
         let (mut app, _rx) = git_app(&root);
         fake_spawns(&mut app);
-        app.create_origin = Some(app.selected_target().unwrap());
+        app.create_origin = app.selected_target().unwrap();
         app.pending = Some({
             let (tx, rx) = mpsc::channel();
             tx.send(CreateResult {
