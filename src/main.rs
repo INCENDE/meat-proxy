@@ -79,8 +79,12 @@ fn main() -> Result<()> {
              Usage: meat-proxy [REPO_PATH...]\n\n\
              Tracks the git repository you launch it from plus any paths given.\n\
              Repos are remembered in ~/.config/meat-proxy/repos.\n\n\
+             Claude runs in the right pane, one session per worktree. Ctrl-\\ moves\n\
+             the keyboard between the sidebar and Claude; ? lists the keys.\n\n\
              Env:\n  \
-             MEAT_PROXY_LAUNCH=ghostty     open Claude in a new Ghostty window by default\n  \
+             MEAT_PROXY_LAUNCH=ghostty     Enter opens a Ghostty window instead of the pane\n  \
+             MEAT_PROXY_FOCUS_KEY=KEY      sidebar/pane switch: ctrl-\\ (default), ctrl-], ctrl-^,\n                                \
+             f1-f12\n  \
              MEAT_PROXY_NAMER=slug         name worktrees locally instead of via `claude -p`\n  \
              MEAT_PROXY_WORKTREE_DIR=DIR   put worktrees in DIR/<repo>/<name>\n                                \
              (default: <repo>/../<repo>.worktrees/<name>)\n  \
