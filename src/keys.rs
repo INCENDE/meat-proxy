@@ -71,8 +71,12 @@ pub fn encode(key: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
 
 /// The C0 byte for Ctrl+`c`. crossterm reports legacy 0x1C–0x1F as
 /// Ctrl+'4'..'7' and 0x00 as Ctrl+' ', so both spellings are accepted.
+/// The kitty protocol reports keys as typed (Ctrl+'/', Ctrl+'1'), so those
+/// get what xterm sends: Ctrl-/ is 0x1F, and digits with no control
+/// code stay digits.
 fn ctrl_byte(c: char) -> Option<u8> {
     Some(match c {
+        '1' | '9' | '0' => c as u8,
         'a'..='z' => c as u8 - b'a' + 1,
         'A'..='Z' => c as u8 - b'A' + 1,
         ' ' | '@' | '2' => 0x00,
@@ -80,7 +84,7 @@ fn ctrl_byte(c: char) -> Option<u8> {
         '\\' | '4' => 0x1c,
         ']' | '5' => 0x1d,
         '^' | '6' => 0x1e,
-        '_' | '-' | '7' => 0x1f,
+        '_' | '-' | '/' | '7' => 0x1f,
         '?' | '8' => 0x7f,
         _ => return None,
     })
@@ -147,7 +151,7 @@ mod tests {
             (&['\\', '4'][..], 0x1c),
             (&[']', '5'], 0x1d),
             (&['^', '6'], 0x1e),
-            (&['_', '7'], 0x1f),
+            (&['_', '7', '/'], 0x1f),
             (&[' '], 0x00),
             (&['['], 0x1b),
             (&['?'], 0x7f),
@@ -155,6 +159,19 @@ mod tests {
             for &c in chars {
                 assert_eq!(enc_b(KeyCode::Char(c), C), [byte], "ctrl+{c}");
             }
+        }
+    }
+
+    #[test]
+    fn encode_ctrl_digits_like_xterm() {
+        for (c, bytes) in [
+            ('1', b"1"),
+            ('9', b"9"),
+            ('0', b"0"),
+            ('2', b"\0"),
+            ('8', b"\x7f"),
+        ] {
+            assert_eq!(enc_b(KeyCode::Char(c), C), bytes, "ctrl+{c}");
         }
     }
 
@@ -212,7 +229,7 @@ mod tests {
         assert_eq!(enc_b(KeyCode::Backspace, N), b"\x7f");
         assert_eq!(enc_b(KeyCode::Backspace, C), [0x08]);
         assert_eq!(enc(KeyCode::CapsLock, N), None);
-        assert_eq!(enc(KeyCode::Char('1'), C), None);
+        assert_eq!(enc(KeyCode::Char('.'), C), None);
     }
 
     #[test]
