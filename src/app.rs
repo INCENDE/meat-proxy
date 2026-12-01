@@ -920,11 +920,19 @@ impl App {
             Mode::ConfirmStop { path } => {
                 let path = path.clone();
                 self.mode = Mode::Normal;
-                if key.code == KeyCode::Char('y') && self.stop_session(&path) {
-                    self.info("Stopping Claude…");
-                } else {
+                if key.code != KeyCode::Char('y') {
                     self.info("Cancelled");
+                    return Action::None;
                 }
+                // It may have exited while we asked.
+                let msg = match self.sessions.get(&path).map(|s| &s.state) {
+                    Some(State::Running) => "Stopping Claude…",
+                    Some(State::Stopping) => "Still stopping Claude…",
+                    Some(State::Exited(_)) => "Claude had exited · closed",
+                    None => "Claude had already stopped",
+                };
+                self.stop_session(&path);
+                self.info(msg);
             }
             Mode::ConfirmRemove { path, error } => {
                 let path = path.clone();
@@ -2130,5 +2138,18 @@ mod tests {
         // A taken name gets a suffix.
         let again = create_named(&root, "zap", "zap", |n| link.join(n)).unwrap();
         assert_eq!(again, tmp.path().join("real/zap-2"));
+    }
+
+    #[test]
+    fn stop_confirm_after_exit_says_closed() {
+        let mut app = pane_app();
+        let (id, _rx) = add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('x')));
+        app.on_pty(PtyEvent::Exited(id, exit(0, None)));
+        assert!(matches!(app.mode, Mode::ConfirmStop { .. }));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.status.text, "Claude had exited · closed");
+        assert!(app.sessions.is_empty());
     }
 }

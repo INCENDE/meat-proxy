@@ -258,11 +258,12 @@ fn badge(app: &App, s: Option<&PaneSession>) -> Span<'static> {
             SPINNER[app.spinner_frame() % SPINNER.len()],
             Style::new().fg(ACCENT),
         ),
+        // How it ended matters more than an old bell or unseen start.
+        State::Exited(info) if info.success => Span::styled("✓", Style::new().dim()),
+        State::Exited(_) => Span::styled("✗", Style::new().red()),
         _ if s.attention => Span::styled("!", Style::new().yellow().bold()),
         State::Running => Span::styled("◉", Style::new().green()),
         State::Stopping => Span::styled("◌", Style::new().dim()),
-        State::Exited(info) if info.success => Span::styled("✓", Style::new().dim()),
-        State::Exited(_) => Span::styled("✗", Style::new().red()),
     }
 }
 
@@ -421,7 +422,8 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
     let hint = match (&s.state, focused) {
         (_, true) => format!(" {key} sidebar "),
         (State::Running, false) => format!(" ⏎/{key} focus · x stop "),
-        (_, false) => format!(" ⏎ restart · {key} focus · x close "),
+        (State::Stopping, false) => format!(" {key} focus "),
+        (State::Exited(_), false) => format!(" ⏎ restart · {key} focus · x close "),
     };
     let block = Block::new()
         .borders(Borders::ALL)
@@ -870,5 +872,34 @@ mod tests {
         assert!(full.iter().any(|l| l == "In the Claude pane"));
         assert!(full.iter().any(|l| l.starts_with("⌃\\")), "{full:?}");
         assert!(full.len() + 4 <= 40);
+    }
+
+    #[test]
+    fn exit_state_beats_attention_badge() {
+        use crate::pane::ExitInfo;
+        let mut app = app_with_session(b"");
+        let s = app.sessions.get_mut(Path::new(WT)).unwrap();
+        s.attention = true;
+        assert_eq!(badge(&app, app.sessions.get(Path::new(WT))).content, "!");
+        let s = app.sessions.get_mut(Path::new(WT)).unwrap();
+        s.state = State::Exited(ExitInfo {
+            code: 1,
+            signal: None,
+            success: false,
+        });
+        assert_eq!(badge(&app, app.sessions.get(Path::new(WT))).content, "✗");
+    }
+
+    #[test]
+    fn stopping_pane_hint_offers_only_focus() {
+        let mut app = app_with_session(b"");
+        app.sessions.get_mut(Path::new(WT)).unwrap().state = State::Stopping;
+        let rows = render(&mut app, 100, 20);
+        let bottom = &rows[18];
+        assert!(bottom.contains("⌃\\ focus"), "{bottom}");
+        assert!(
+            !bottom.contains("restart") && !bottom.contains("close"),
+            "{bottom}"
+        );
     }
 }
