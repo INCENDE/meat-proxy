@@ -91,8 +91,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 7,
             );
         }
-        Mode::ConfirmRemove { repo, wt, error } => {
-            let w = &app.repos[*repo].worktrees[*wt];
+        // `App::apply_loaded` closes the popup if the worktree has gone.
+        Mode::ConfirmRemove { path, error } => {
+            let Some((r, wi)) = app.find_worktree(path) else {
+                return;
+            };
+            let w = &app.repos[r].worktrees[wi];
             let branch = w.branch.as_deref().unwrap_or("(detached)");
             let mut lines = vec![
                 Line::from(vec!["Remove worktree ".into(), w.name().bold(), "?".into()]),
@@ -124,17 +128,18 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             };
             draw_popup(f, " Remove worktree ", lines, hint);
         }
-        Mode::ConfirmUntrack { repo } => {
-            let lines = vec![
+        Mode::ConfirmUntrack { root } => {
+            let Some(repo) = app.repos.iter().find(|r| &r.root == root) else {
+                return;
+            };
+            let mut lines = vec![
                 Line::from(vec![
                     "Stop tracking ".into(),
-                    app.repos[*repo].name().bold(),
+                    repo.name().bold(),
                     "?".into(),
                 ]),
                 Line::from("Nothing on disk is deleted."),
             ];
-            let repo = &app.repos[*repo];
-            let mut lines = lines;
             if running_at(app, &repo.root)
                 || repo.worktrees.iter().any(|w| running_at(app, &w.path))
             {

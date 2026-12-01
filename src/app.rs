@@ -84,14 +84,16 @@ pub enum Mode {
         input: String,
         error: Option<String>,
     },
-    /// `error` holds the reason a previous removal attempt failed.
+    /// Remove the worktree at `path`? Held by path, not index, as git is
+    /// re-read while it's open. `error` holds the reason a previous
+    /// removal attempt failed.
     ConfirmRemove {
-        repo: usize,
-        wt: usize,
+        path: PathBuf,
         error: Option<String>,
     },
+    /// Stop tracking the repo at `root`?
     ConfirmUntrack {
-        repo: usize,
+        root: PathBuf,
     },
     /// Quitting would stop `running` Claude sessions (or a creation).
     ConfirmQuit {
@@ -331,7 +333,27 @@ impl App {
         if let Some(p) = selected {
             self.select_path_as(&p, repo_row);
         }
+        // The worktree being confirmed may have gone meanwhile.
+        if let Mode::ConfirmRemove { path, .. } = &self.mode
+            && self.find_worktree(path).is_none()
+        {
+            let name = path_name(path);
+            self.mode = Mode::Normal;
+            self.info(format!("{name} was removed meanwhile"));
+        }
         self.ensure_focus_valid();
+    }
+
+    /// The (repo, worktree) indices of the worktree at `path`.
+    pub fn find_worktree(&self, path: &Path) -> Option<(usize, usize)> {
+        self.repos.iter().enumerate().find_map(|(r, repo)| {
+            let w = repo.worktrees.iter().position(|w| w.path == path)?;
+            Some((r, w))
+        })
+    }
+
+    fn find_repo(&self, root: &Path) -> Option<usize> {
+        self.repos.iter().position(|r| r.root == root)
     }
 
     /// The path whose session the right side shows: the selected worktree,
@@ -836,33 +858,42 @@ impl App {
                     self.info("Cancelled");
                 }
             }
-            Mode::ConfirmRemove { repo, wt, error } => {
-                let (r, w) = (*repo, *wt);
+            Mode::ConfirmRemove { path, error } => {
+                let path = path.clone();
+                let failed = error.is_some();
+                let Some((r, w)) = self.find_worktree(&path) else {
+                    self.mode = Mode::Normal;
+                    self.info(format!("{} was removed meanwhile", path_name(&path)));
+                    return Action::None;
+                };
                 // With uncommitted changes only `f` (discard & remove) is
                 // offered; on a clean worktree `f` is a fallback after a
                 // failed `y`.
                 let dirty = self.repos[r].worktrees[w].is_dirty();
-                let failed = error.is_some();
                 match key.code {
                     // `y` is the reflex key: explain rather than cancel.
-                    KeyCode::Char('y') if dirty => {
-                        *error = Some(
+                    KeyCode::Char('y') if dirty => self.mode = Mode::ConfirmRemove {
+                        path,
+                        error: Some(
                             "It has uncommitted changes. Press f to discard them and remove it."
                                 .into(),
-                        )
-                    }
-                    KeyCode::Char('y') => self.remove_worktree(r, w, false),
-                    KeyCode::Char('f') if dirty || failed => self.remove_worktree(r, w, true),
+                        ),
+                    },
+                    KeyCode::Char('y') => self.remove_worktree(&path, false),
+                    KeyCode::Char('f') if dirty || failed => self.remove_worktree(&path, true),
                     _ => {
                         self.mode = Mode::Normal;
                         self.info("Cancelled");
                     }
                 }
             }
-            Mode::ConfirmUntrack { repo } => {
-                let r = *repo;
+            Mode::ConfirmUntrack { root } => {
+                let root = root.clone();
+                let r = self.find_repo(&root);
                 self.mode = Mode::Normal;
-                if key.code == KeyCode::Char('y') {
+                if key.code == KeyCode::Char('y')
+                    && let Some(r) = r
+                {
                     let mut paths = vec![self.repos[r].root.clone()];
                     paths.extend(self.repos[r].worktrees.iter().map(|w| w.path.clone()));
                     for p in &paths {
@@ -962,18 +993,23 @@ impl App {
         }
     }
 
-    /// Remove a worktree. On failure the confirm popup stays open showing
-    /// the reason, so the user can force it with `f`.
-    fn remove_worktree(&mut self, r: usize, w: usize, force: bool) {
-        let root = self.repos[r].root.clone();
-        let wt = self.repos[r].worktrees[w].clone();
-        let result = git::remove_worktree(&root, &wt.path, force);
-        self.after_remove(r, w, result);
+    /// Remove the worktree at `path`. On failure the confirm popup stays
+    /// open showing the reason, so the user can force it with `f`.
+    fn remove_worktree(&mut self, path: &Path, force: bool) {
+        let Some((r, _)) = self.find_worktree(path) else {
+            return;
+        };
+        let result = git::remove_worktree(&self.repos[r].root, path, force);
+        self.after_remove(path, result);
     }
 
     /// The part of `remove_worktree` after git: a session there is stopped
     /// only once git has removed the worktree.
-    fn after_remove(&mut self, r: usize, w: usize, result: anyhow::Result<()>) {
+    fn after_remove(&mut self, path: &Path, result: anyhow::Result<()>) {
+        let Some((r, w)) = self.find_worktree(path) else {
+            self.mode = Mode::Normal;
+            return;
+        };
         let wt = self.repos[r].worktrees[w].clone();
         match result {
             Ok(()) => {
@@ -1000,8 +1036,7 @@ impl App {
                     msg.replace(&*wt.path.to_string_lossy(), &wt.name())
                 };
                 self.mode = Mode::ConfirmRemove {
-                    repo: r,
-                    wt: w,
+                    path: wt.path,
                     error: Some(error),
                 }
             }
@@ -1149,12 +1184,15 @@ impl App {
                 }
                 Some(Row::Worktree(r, w)) => {
                     self.mode = Mode::ConfirmRemove {
-                        repo: r,
-                        wt: w,
+                        path: self.repos[r].worktrees[w].path.clone(),
                         error: None,
                     }
                 }
-                Some(Row::Repo(r)) => self.mode = Mode::ConfirmUntrack { repo: r },
+                Some(Row::Repo(r)) => {
+                    self.mode = Mode::ConfirmUntrack {
+                        root: self.repos[r].root.clone(),
+                    }
+                }
                 None => {}
             },
             _ => {}
@@ -1323,8 +1361,7 @@ mod tests {
             changed: Some(2),
         });
         app.mode = Mode::ConfirmRemove {
-            repo: 0,
-            wt: 0,
+            path: PathBuf::from("/nonexistent/repo.worktrees/x"),
             error: None,
         };
         app.on_key(key(KeyCode::Char('y')));
@@ -1625,13 +1662,13 @@ mod tests {
     fn remove_failure_keeps_session() {
         let mut app = pane_app();
         add_fake(&mut app, &wt_a());
-        app.after_remove(0, 1, Err(anyhow::anyhow!("locked")));
+        app.after_remove(&wt_a(), Err(anyhow::anyhow!("locked")));
         assert_eq!(app.sessions[&wt_a()].state, State::Running);
         assert!(matches!(
             app.mode,
             Mode::ConfirmRemove { error: Some(_), .. }
         ));
-        app.after_remove(0, 1, Ok(()));
+        app.after_remove(&wt_a(), Ok(()));
         let s = &app.sessions[&wt_a()];
         assert_eq!(s.state, State::Stopping);
         assert!(s.close_on_exit);
@@ -1828,5 +1865,72 @@ mod tests {
         assert_eq!(names(&app), ["repo"], "not reloaded inline");
         app.on_reload(next_reload(&rx));
         assert_eq!(names(&app), ["repo", "new"]);
+    }
+
+    // --- The remove popup across reloads ---
+
+    fn screen(app: &mut App) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        t.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = t.backend().buffer();
+        (0..24)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    /// Rows: 0 repo, 1 main, 2 a, 3 b, 4 c. Opens the remove popup on
+    /// `row`, then removes `a` behind the app's back and reloads.
+    fn popup_then_external_remove(row: usize) -> (TempDir, App) {
+        let tmp = TempDir::new("popup");
+        let root = repo_with_worktrees(tmp.path(), &["a", "b", "c"]);
+        let (mut app, _rx) = git_app(&root);
+        app.list.select(Some(row));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.mode, Mode::ConfirmRemove { .. }));
+        let a = tmp.path().join("wts/a");
+        run_git(&root, &["worktree", "remove", a.to_str().unwrap()]);
+        app.apply_loaded(load_all(vec![root]));
+        assert_eq!(names(&app), ["repo", "b", "c"]);
+        (tmp, app)
+    }
+
+    #[test]
+    fn remove_popup_keeps_its_target_across_reload() {
+        let (tmp, mut app) = popup_then_external_remove(3);
+        assert!(screen(&mut app).contains("Remove worktree b?"));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.status.text, "Removed b · branch kept");
+        assert!(!tmp.path().join("wts/b").exists());
+        assert!(tmp.path().join("wts/c").exists(), "c untouched");
+        assert_eq!(names(&app), ["repo", "c"]);
+    }
+
+    #[test]
+    fn remove_popup_on_last_row_survives_reload() {
+        let (tmp, mut app) = popup_then_external_remove(4);
+        assert!(screen(&mut app).contains("Remove worktree c?"), "no panic");
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.status.text, "Removed c · branch kept");
+        assert!(tmp.path().join("wts/b").exists(), "b untouched");
+    }
+
+    #[test]
+    fn remove_popup_closes_when_target_goes() {
+        let (_tmp, mut app) = popup_then_external_remove(2);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.status.text, "a was removed meanwhile");
+        screen(&mut app);
+
+        // Gone without a reload in between: the key cancels, nothing else.
+        let mut app = pane_app();
+        app.list.select(Some(3));
+        app.on_key(key(KeyCode::Char('d')));
+        app.repos[0].worktrees.remove(2);
+        app.rebuild_rows();
+        screen(&mut app);
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.status.text, "b was removed meanwhile");
     }
 }
