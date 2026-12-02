@@ -291,11 +291,41 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// Without `force`, refuses (with [`Unkept`]) to lose commits only the
-/// worktree has, checked now: its Claude may have committed since the
-/// last read.
-pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
-    if !force {
+/// Refuses to lose commits only the worktree has ([`Unkept`]), or with
+/// `force` changes ([`NewChanges`]), unless `force` says they may go.
+/// What a forced removal was agreed to lose.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Losing {
+    pub changes: bool,
+    pub commits: bool,
+}
+
+impl Losing {
+    #[cfg(test)]
+    pub const ALL: Losing = Losing {
+        changes: true,
+        commits: true,
+    };
+}
+
+/// A forced removal refused for uncommitted changes it wasn't agreed to
+/// lose (made after its popup opened, say).
+#[derive(Debug)]
+pub struct NewChanges;
+
+impl std::fmt::Display for NewChanges {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("it has new uncommitted changes")
+    }
+}
+
+impl std::error::Error for NewChanges {}
+
+pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Result<()> {
+    // Forced or not, it loses only what was agreed to, as of now: its
+    // Claude may have committed or changed files since the last read.
+    let losing = force.unwrap_or_default();
+    if !losing.commits {
         let unkept = if path.exists() {
             head_unkept(path)
         } else {
@@ -309,9 +339,13 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
             return Err(Unkept(head).into());
         }
     }
+    // Without force git refuses changes itself.
+    if force.is_some() && !losing.changes && path.exists() && changed_files(path)? > 0 {
+        return Err(NewChanges.into());
+    }
     let path = path.to_string_lossy();
     let mut args = vec!["worktree", "remove"];
-    if force {
+    if force.is_some() {
         // Twice: once for changes, again for a lock.
         args.extend(["--force", "--force"]);
     }

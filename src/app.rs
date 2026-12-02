@@ -1569,14 +1569,15 @@ impl App {
                 let done_msg = if unmoved {
                     format!("Created {name}")
                 } else {
-                    format!("Claude started in {name} · select it and press ⏎")
+                    format!("Claude started in {name} (select it and press ⏎)")
                 };
                 match done.warning {
                     // Not about the session, which starting it would clear.
                     Some(warning) => self.error(format!(
-                        "{done_msg} · but git (or its hook) failed: {warning}"
+                        "{done_msg}, but git (or its hook) failed: {warning}"
                     )),
-                    None => self.info(done_msg),
+                    None if unmoved => self.info(done_msg),
+                    None => self.info(format!("Claude started in {name} · select it and press ⏎")),
                 }
                 Action::StartPane {
                     path,
@@ -1892,7 +1893,15 @@ impl App {
                             removing: false,
                         };
                     }
-                    Answer::Confirm(c) => self.remove_worktree(&path, c == 'f'),
+                    // f loses what the popup lists, and nothing new.
+                    Answer::Confirm('f') => {
+                        let losing = git::Losing {
+                            changes: wt.is_dirty(),
+                            commits: wt.unkept,
+                        };
+                        self.remove_worktree(&path, Some(losing));
+                    }
+                    Answer::Confirm(_) => self.remove_worktree(&path, None),
                     Answer::Cancel => {
                         let verb = self.repos[r].worktrees[w].remove_verb();
                         self.mode = Mode::Normal;
@@ -2060,7 +2069,7 @@ impl App {
     /// Remove the worktree at `path`, with git on a background thread so
     /// the screen stays live; the popup shows progress meanwhile and the
     /// result arrives as `AppEvent::Removed`.
-    fn remove_worktree(&mut self, path: &Path, force: bool) {
+    fn remove_worktree(&mut self, path: &Path, force: Option<git::Losing>) {
         let Some((r, _)) = self.find_worktree(path) else {
             return;
         };
@@ -2074,6 +2083,14 @@ impl App {
         let tx = self.events.clone();
         std::thread::spawn(move || {
             let result = git::remove_worktree(&root, &path, force);
+            // The `<repo>.worktrees` folder meat-proxy made goes with its
+            // last worktree (`remove_dir` leaves one that isn't empty).
+            if result.is_ok()
+                && let Some(parent) = path.parent()
+                && parent.extension().is_some_and(|e| e == "worktrees")
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
             let _ = tx.send(AppEvent::Removed { path, result });
         });
     }
@@ -2150,7 +2167,9 @@ impl App {
                 self.request_reload();
                 let error = if unkept.is_some() {
                     "It has new commits on no branch.".into()
-                } else if msg.contains("contains modified or untracked files") {
+                } else if e.downcast_ref::<git::NewChanges>().is_some()
+                    || msg.contains("contains modified or untracked files")
+                {
                     "Git refused: it has uncommitted changes now.".into()
                 } else {
                     msg.replace(&*path.to_string_lossy(), &name)
@@ -4412,7 +4431,7 @@ mod tests {
         app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
         assert!(screen(&mut app).contains("y remove"));
         std::fs::write(a.join("dirt.txt"), "x").unwrap();
-        let result = git::remove_worktree(&root, &path, false);
+        let result = git::remove_worktree(&root, &path, None);
         app.after_remove(&path, result);
         app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
         let shown = screen(&mut app);
@@ -4456,9 +4475,9 @@ mod tests {
         assert!(!shown.contains("y clean up"), "{shown}");
         // Git is asked without force all the same: refused.
         let path = app.selected_path().unwrap();
-        let result = git::remove_worktree(&root, &path, false);
+        let result = git::remove_worktree(&root, &path, None);
         assert!(result.unwrap_err().downcast_ref::<git::Unkept>().is_some());
-        git::remove_worktree(&root, &path, true).unwrap();
+        git::remove_worktree(&root, &path, Some(git::Losing::ALL)).unwrap();
     }
 
     #[test]
@@ -4512,7 +4531,7 @@ mod tests {
         let path = app.selected_path().unwrap();
         app.on_key(key(KeyCode::Char('d')));
         app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
-        let result = git::remove_worktree(&root, &path, false);
+        let result = git::remove_worktree(&root, &path, None);
         app.after_remove(&path, result);
         app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
         std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -4528,6 +4547,64 @@ mod tests {
     }
 
     #[test]
+    fn f_loses_only_what_the_popup_listed() {
+        let tmp = TempDir::new("fconsent");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let d = tmp.path().join("wts/d");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                d.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        run_git(&root, &["worktree", "lock", d.to_str().unwrap()]);
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::ZERO;
+        app.list.select(Some(2));
+        let path = app.selected_path().unwrap();
+        app.on_key(key(KeyCode::Char('d')));
+        app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
+        assert!(screen(&mut app).contains("f remove though locked"));
+        // Its Claude commits and leaves a file while the popup is open.
+        run_git(&d, &["commit", "-q", "--allow-empty", "-m", "late"]);
+        std::fs::write(d.join("new.txt"), "x").unwrap();
+        let only_the_lock = git::Losing::default();
+        let result = git::remove_worktree(&root, &path, Some(only_the_lock));
+        assert!(result.unwrap_err().downcast_ref::<git::Unkept>().is_some());
+        let commits_too = git::Losing {
+            commits: true,
+            ..only_the_lock
+        };
+        let result = git::remove_worktree(&root, &path, Some(commits_too));
+        assert!(
+            result
+                .as_ref()
+                .unwrap_err()
+                .downcast_ref::<git::NewChanges>()
+                .is_some()
+        );
+        assert!(d.exists(), "nothing unlisted was lost");
+        // The popup catches up, and lists both.
+        app.after_remove(&path, result);
+        app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("f discard changes and commits & remove"),
+            "{shown}"
+        );
+        app.on_key(key(KeyCode::Char('f')));
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmRemove { removing: true, .. }
+        ));
+    }
+
+    #[test]
     fn f_removes_a_locked_worktree() {
         let tmp = TempDir::new("locked");
         let root = repo_with_worktrees(tmp.path(), &["a"]);
@@ -4540,10 +4617,10 @@ mod tests {
             "remove though locked"
         );
         assert!(
-            git::remove_worktree(&root, &a, false).is_err(),
+            git::remove_worktree(&root, &a, None).is_err(),
             "y is refused"
         );
-        git::remove_worktree(&root, &a, true).unwrap();
+        git::remove_worktree(&root, &a, Some(git::Losing::ALL)).unwrap();
         assert!(!a.exists());
     }
 
@@ -4572,7 +4649,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('d')));
         assert!(screen(&mut app).contains("y remove"));
         // Git is asked to remove it without force: refused, nothing lost.
-        let result = git::remove_worktree(&root, &path, false);
+        let result = git::remove_worktree(&root, &path, None);
         assert!(
             result
                 .as_ref()
@@ -4590,7 +4667,7 @@ mod tests {
         assert!(shown.contains("f lose its commits & remove"), "{shown}");
         assert!(!shown.contains("y remove"), "{shown}");
         // With force it goes.
-        git::remove_worktree(&root, &path, true).unwrap();
+        git::remove_worktree(&root, &path, Some(git::Losing::ALL)).unwrap();
         assert!(!d.exists());
     }
 
