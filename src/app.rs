@@ -837,7 +837,9 @@ impl App {
         // Its pane, with what Claude last printed, goes too.
         match exited {
             0 => {}
-            1 => note.push_str(" · its exited Claude closed"),
+            // "its" only when one worktree is named.
+            1 if news.len() == 1 => note.push_str(" · its exited Claude closed"),
+            1 => note.push_str(" · 1 exited Claude closed"),
             n => note.push_str(&format!(" · {n} exited Claude sessions closed")),
         }
         // Claude keeps the folder's old path, so it can't go along.
@@ -2684,6 +2686,9 @@ fn repo_root(path: &Path) -> Result<PathBuf, String> {
     if !path.exists() {
         return Err(format!("No such folder: {}", tilde(path)));
     }
+    if !path.is_dir() {
+        return Err(format!("Not a folder: {}", tilde(path)));
+    }
     git::repo_root(path).map_err(|e| {
         let msg = format!("{e:#}");
         if msg.contains("not a git repository") || msg.contains("cannot change to") {
@@ -2778,7 +2783,13 @@ fn base64(bytes: &[u8]) -> String {
 /// went if its folder kept its name.
 fn moved_note(from: &Path, to: &Path) -> String {
     let (old, new) = (path_name(from), path_name(to));
-    let to = if old == new { tilde(to) } else { new };
+    // Its parent folder tells it apart; the full path would be cut.
+    let to = if old == new {
+        let parent = to.parent().map(path_name).unwrap_or_default();
+        format!("…/{parent}/{new}")
+    } else {
+        new
+    };
     format!("{old} was moved to {to} outside meat-proxy")
 }
 
@@ -3507,10 +3518,7 @@ mod tests {
         run_git(&root, &["worktree", "move", from, to]);
         app.request_reload();
         let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
-        assert_eq!(
-            app.status.text,
-            format!("b was moved to {} outside meat-proxy", config::tilde(&b))
-        );
+        assert_eq!(app.status.text, "b was moved to …/wts/b outside meat-proxy");
     }
 
     #[test]
