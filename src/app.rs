@@ -624,8 +624,13 @@ impl App {
             }
             if *before != now {
                 self.confirm_opened = Instant::now();
-                self.popup_changed |= !catching_up;
-                self.too_soon = None;
+                // A real change gets its own note, which says why a key
+                // was held back; catching up keeps the too-soon note, as
+                // that key is still the one it's about.
+                if !catching_up {
+                    self.popup_changed = true;
+                    self.too_soon = None;
+                }
             }
         }
         // The Claude being shown went with its worktree: as after removing
@@ -4800,9 +4805,26 @@ mod tests {
         let s = screen(&mut app);
         assert!(s.contains("(2 files)"), "{s}");
         assert!(!s.contains("changed since"), "it only caught up: {s}");
-        // Still, a key meant for the stale count waits.
+        // Still, a key meant for the stale count waits, and says so.
         app.on_key(key(KeyCode::Char('f')));
         assert!(a.exists());
+        assert_eq!(app.too_soon, Some('f'));
+    }
+
+    #[test]
+    fn a_key_held_back_stays_noted_when_the_popup_catches_up() {
+        let tmp = TempDir::new("popnote");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        std::fs::write(a.join("one.txt"), "x").unwrap();
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::from_secs(5);
+        std::fs::write(a.join("two.txt"), "x").unwrap();
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('f')));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        assert!(screen(&mut app).contains("came just as this opened"));
     }
 
     #[test]
