@@ -38,6 +38,47 @@ impl Worktree {
     pub fn at_risk(&self) -> bool {
         self.is_dirty() || self.unkept
     }
+
+    /// What removing it is called: a missing folder's row is cleaned up.
+    pub fn remove_verb(&self) -> &'static str {
+        if self.prunable { "clean up" } else { "remove" }
+    }
+
+    /// What `f` does: what it loses, then the removal.
+    pub fn force_action(&self) -> String {
+        let verb = self.remove_verb();
+        match (self.is_dirty(), self.unkept) {
+            (true, true) => format!("discard changes and commits & {verb}"),
+            (true, false) => format!("discard changes & {verb}"),
+            (false, true) => format!("lose its commits & {verb}"),
+            (false, false) => format!("force {verb}"),
+        }
+    }
+}
+
+/// A removal git would allow but that would lose the commits only a
+/// detached worktree has: it needs force.
+/// Holds its HEAD, short.
+#[derive(Debug)]
+pub struct Unkept(pub String);
+
+impl std::fmt::Display for Unkept {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("its commits are on no branch")
+    }
+}
+
+impl std::error::Error for Unkept {}
+
+/// The HEAD (short) of the worktree at `path` if it's detached at a
+/// commit no branch or tag holds, as of now.
+fn head_unkept(path: &Path) -> Option<String> {
+    if git(path, &["symbolic-ref", "-q", "HEAD"]).is_ok() {
+        return None;
+    }
+    let sha = git(path, &["rev-parse", "HEAD"]).ok()?;
+    let sha = sha.trim();
+    (!held_by_a_ref(path, sha)).then(|| sha.chars().take(8).collect())
 }
 
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
@@ -226,7 +267,16 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
+/// Without `force`, refuses (with [`Unkept`]) to lose commits only the
+/// worktree has, checked now: its Claude may have committed since the
+/// last read.
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
+    if !force
+        && path.exists()
+        && let Some(head) = head_unkept(path)
+    {
+        return Err(Unkept(head).into());
+    }
     let path = path.to_string_lossy();
     let mut args = vec!["worktree", "remove"];
     if force {

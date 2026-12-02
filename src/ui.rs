@@ -124,15 +124,27 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             removing: true,
             ..
         } => {
+            let cleaning = app
+                .find_worktree(path)
+                .is_some_and(|(r, w)| app.repos[r].worktrees[w].prunable);
             let lines = vec![Line::from(vec![
                 Span::styled(spinner(app), Style::new().fg(ACCENT)),
-                " Removing worktree ".into(),
+                if cleaning {
+                    " Cleaning up "
+                } else {
+                    " Removing worktree "
+                }
+                .into(),
                 crate::app::path_name(path).bold(),
                 "…".into(),
             ])];
             draw_popup(
                 f,
-                " Remove worktree ",
+                if cleaning {
+                    " Clean up worktree "
+                } else {
+                    " Remove worktree "
+                },
                 lines,
                 &[("", "please wait, git is at work")],
             );
@@ -201,18 +213,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
             push_too_soon(&mut lines, app);
             // Must match the keys accepted in `App::on_key`.
-            let hint: &[(&str, &str)] = if w.is_dirty() {
-                &[("f", "discard changes & remove"), CANCEL]
-            } else if w.unkept {
-                &[("f", "lose its commits & remove"), CANCEL]
+            let (verb, force) = (w.remove_verb(), w.force_action());
+            let hint: &[(&str, &str)] = if w.at_risk() {
+                &[("f", &force), CANCEL]
             } else if error.is_some() {
-                &[("y", "remove"), ("f", "discard changes & remove"), CANCEL]
-            } else if w.prunable {
-                &[("y", "clean up"), CANCEL]
+                &[("y", verb), ("f", &force), CANCEL]
             } else {
-                &[("y", "remove"), CANCEL]
+                &[("y", verb), CANCEL]
             };
-            draw_popup(f, " Remove worktree ", lines, hint);
+            let title = if w.prunable {
+                " Clean up worktree "
+            } else {
+                " Remove worktree "
+            };
+            draw_popup(f, title, lines, hint);
         }
         Mode::ConfirmUntrack { root } => {
             let Some(repo) = app.repos.iter().find(|r| &r.root == root) else {
@@ -341,7 +355,7 @@ const LEGEND: &[(&str, &str)] = &[
     ("⠹  !  ◌", "working · needs you · stopping"),
     ("✓  ◉  ■", "turn done · ready · exited"),
     ("y", "confirm"),
-    ("f", "discard changes & remove"),
+    ("f", "discard changes or commits & remove"),
     ("q", "quit, on the quit popup"),
     ("", "any other key, or one with ⌥ ⌃, cancels"),
     ("", "⌃C and esc back out of any popup"),
@@ -904,6 +918,9 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             if wt.prunable {
                 flags.push("prunable (folder missing)");
             }
+            if wt.unkept {
+                flags.push("commits on no branch");
+            }
             if !flags.is_empty() {
                 lines.push(Line::from(vec![
                     label("flags"),
@@ -920,7 +937,14 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             if wt.prunable {
                 // Claude can't start without the folder.
                 hints.push(hint_line(
-                    &[("d", "clean up: git forgets the missing folder")],
+                    &[(
+                        "d",
+                        if wt.unkept {
+                            "clean up: git forgets it, and its commits on no branch"
+                        } else {
+                            "clean up: git forgets the missing folder"
+                        },
+                    )],
                     false,
                 ));
             } else if app.open_in_window {
@@ -969,10 +993,10 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
         let mut more = text_height - text_area.height + 1;
         f.render_widget(Clear, last);
         // Right under the text it cuts, not after a paragraph's blank line.
-        let blank = |f: &mut Frame, y: u16| {
-            (last.x..last.right()).all(|x| f.buffer_mut()[(x, y)].symbol() == " ")
-        };
-        if last.y > text_area.y && blank(f, last.y - 1) {
+        let (left, right) = (last.x, last.right());
+        let blank =
+            |f: &mut Frame, y: u16| (left..right).all(|x| f.buffer_mut()[(x, y)].symbol() == " ");
+        while last.y > text_area.y && blank(f, last.y - 1) {
             last.y -= 1;
             more += 1;
         }
@@ -1961,10 +1985,10 @@ mod tests {
     fn cut_prompt_note_sits_right_under_the_text() {
         let mut app = app_with_session(b"");
         app.sessions.clear();
-        // Cut just after a paragraph's blank line.
+        // Cut just after a paragraph's blank lines (two between some).
         let prompt = (1..=30)
             .map(|i| {
-                if i % 3 == 0 {
+                if i % 3 == 0 || i % 7 == 0 {
                     String::new()
                 } else {
                     format!("line {i}")

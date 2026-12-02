@@ -35,7 +35,8 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 - Icons: `●` (yellow) has uncommitted changes, `○` is clean; the main
   worktree is `◆` with changes and `◇` when clean (filled means changes, so
   it doesn't rest on colour). `⊘` is prunable: its folder is gone
-  ("missing"; press `d` to clean it up, which only makes git forget it).
+  ("missing"; press `d` to clean it up, which makes git forget it, and a
+  detached one's commits that no branch holds).
   `+N` after a name is its number of changed files. `✗` always means an
   error: after a repository's name, git couldn't read it (the details pane
   says why). A worktree with a Claude session shows that session's badge
@@ -86,7 +87,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `o`                    | open Claude in a new Ghostty window                      |
 | `w`                    | toggle what Enter does: Claude in the pane vs. a new Ghostty window |
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
-| `d`                    | remove worktree (asks first; branch is kept; `y` remove, or `f` discard changes & remove if it has changes; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
+| `d`                    | remove worktree (asks first; branch is kept; `y` remove, or `f` discard & remove if it has changes, or is detached on commits no branch holds; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
 | `a`                    | add a repository by path (`Tab` completes folder names)  |
 | `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
@@ -95,7 +96,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
 quit) name their keys on the popup's bottom border: `y` (or `f`, to discard
-changes; `q` again, to quit) confirms and any other key, `Enter` or one
+changes or commits on no branch; `q` again, to quit) confirms and any other key, `Enter` or one
 held with `⌥` or `Ctrl` included, cancels; the status
 bar then says what was kept. For 0.4 seconds after a popup opens its
 confirming keys are ignored, so a `y` typed on to Claude right after an

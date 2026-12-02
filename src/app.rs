@@ -1859,23 +1859,20 @@ impl App {
                 // offered; on a clean worktree `f` is a fallback after a
                 // failed `y`.
                 let wt = &self.repos[r].worktrees[w];
-                let (dirty, at_risk) = (wt.is_dirty(), wt.at_risk());
+                let at_risk = wt.at_risk();
                 let keys = if at_risk || failed { "yf" } else { "y" };
                 match self.answer(&key, keys) {
                     Answer::TooSoon(c) => self.too_soon = Some(c),
                     // `y` is the reflex key: explain rather than cancel.
-                    Answer::Confirm('y') if at_risk => self.mode = Mode::ConfirmRemove {
-                        path,
-                        error: Some(
-                            if dirty {
-                                "It has uncommitted changes. Press f to discard them and remove it."
-                            } else {
-                                "Its commits are on no branch. Press f to lose them and remove it."
-                            }
-                            .into(),
-                        ),
-                        removing: false,
-                    },
+                    Answer::Confirm('y') if at_risk => {
+                        let error =
+                            Some(format!("y would lose work; f will {}", wt.force_action()));
+                        self.mode = Mode::ConfirmRemove {
+                            path,
+                            error,
+                            removing: false,
+                        };
+                    }
                     Answer::Confirm(c) => self.remove_worktree(&path, c == 'f'),
                     Answer::Cancel => {
                         self.mode = Mode::Normal;
@@ -2117,7 +2114,18 @@ impl App {
             }
             Err(e) => {
                 let msg = format!("{e:#}");
-                let error = if msg.contains("contains modified or untracked files") {
+                let unkept = e.downcast_ref::<git::Unkept>().map(|u| u.0.clone());
+                if let Some(head) = &unkept
+                    && let Some((r, w)) = self.find_worktree(path)
+                {
+                    // Committed since the last read: the popup says so now.
+                    let wt = &mut self.repos[r].worktrees[w];
+                    wt.unkept = true;
+                    wt.head = head.clone();
+                }
+                let error = if unkept.is_some() {
+                    "It has commits on no branch now. Press f to lose them.".into()
+                } else if msg.contains("contains modified or untracked files") {
                     "Git refused: it has uncommitted changes. Press f to discard them.".into()
                 } else {
                     msg.replace(&*path.to_string_lossy(), &name)
@@ -4354,8 +4362,58 @@ mod tests {
         let Mode::ConfirmRemove { error, .. } = &app.mode else {
             panic!("y doesn't remove it")
         };
-        assert!(error.as_deref().unwrap().contains("on no branch"));
+        assert_eq!(
+            error.as_deref(),
+            Some("y would lose work; f will lose its commits & remove")
+        );
         assert!(d.exists());
+    }
+
+    #[test]
+    fn commits_made_since_the_last_read_still_stop_a_plain_removal() {
+        let tmp = TempDir::new("latecommit");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let d = tmp.path().join("wts/d");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                d.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let (mut app, _rx) = git_app(&root);
+        app.confirm_guard = Duration::ZERO;
+        app.list.select(Some(2));
+        let path = app.selected_path().unwrap();
+        // Its Claude commits after the last read: the popup offers y.
+        run_git(&d, &["commit", "-q", "--allow-empty", "-m", "late"]);
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(screen(&mut app).contains("y remove"));
+        // Git is asked to remove it without force: refused, nothing lost.
+        let result = git::remove_worktree(&root, &path, false);
+        assert!(
+            result
+                .as_ref()
+                .unwrap_err()
+                .downcast_ref::<git::Unkept>()
+                .is_some()
+        );
+        assert!(d.exists());
+        app.after_remove(&path, result);
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("is on no branch: its commits will be lost"),
+            "{shown}"
+        );
+        assert!(shown.contains("f lose its commits & remove"), "{shown}");
+        assert!(!shown.contains("y remove"), "{shown}");
+        // With force it goes.
+        git::remove_worktree(&root, &path, true).unwrap();
+        assert!(!d.exists());
     }
 
     /// Rows: 0 repo, 1 main, 2 a, 3 b, 4 c. Opens the remove popup on
