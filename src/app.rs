@@ -1545,13 +1545,16 @@ impl App {
                     // the focus key would, before the new one takes over.
                     self.set_focus(Focus::Sidebar);
                     self.select_path(&path);
-                    self.info(format!("Created {name}"));
-                } else {
-                    self.info(format!("Claude started in {name} · select it and press ⏎"));
                 }
-                if let Some(warning) = done.warning {
+                let done_msg = if unmoved {
+                    format!("Created {name}")
+                } else {
+                    format!("Claude started in {name} · select it and press ⏎")
+                };
+                match done.warning {
                     // Not about the session, which starting it would clear.
-                    self.error(format!("Created {name}, but git said: {warning}"));
+                    Some(warning) => self.error(format!("{done_msg} · but git said: {warning}")),
+                    None => self.info(done_msg),
                 }
                 Action::StartPane {
                     path,
@@ -2370,7 +2373,14 @@ fn create_named(
     let warning = match git::add_worktree(root, &name, &path) {
         Ok(()) => None,
         Err(e) if path.exists() && git::branch_exists(root, &name) => Some(format!("{e:#}")),
-        Err(e) => return Err(e),
+        Err(e) => {
+            // No worktree, but `-b` may have made the branch: it's ours
+            // (it didn't exist before), so a retry can have the name.
+            if !path.exists() && git::branch_exists(root, &name) {
+                let _ = git::delete_branch(root, &name);
+            }
+            return Err(e);
+        }
     };
     git::set_branch_description(root, &name, prompt)?;
     Ok((std::fs::canonicalize(&path)?, warning))
@@ -4001,6 +4011,45 @@ mod tests {
     // --- Background reloads ---
 
     use crate::testutil::{TempDir, git as run_git, repo_with_worktrees};
+
+    #[test]
+    fn failed_creation_leaves_no_branch_behind() {
+        let tmp = TempDir::new("createfail");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        use std::os::unix::fs::PermissionsExt;
+        // A parent folder git can't make the worktree in, though it
+        // makes the branch first.
+        let wts = tmp.path().join("wts");
+        std::fs::create_dir(&wts).unwrap();
+        std::fs::set_permissions(&wts, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let err = create_named(&root, "p", "fail", |n| wts.join(n), drop);
+        std::fs::set_permissions(&wts, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.is_err());
+        assert!(!git::branch_exists(&root, "fail"));
+    }
+
+    #[test]
+    fn silent_hook_failure_still_says_something() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("hooksilent");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let hook = root.join(".git/hooks/post-checkout");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nprintf '\\033[31mred\\033[0m\\tdone\\n' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wts = tmp.path().join("wts");
+        let (_, warning) = create_named(&root, "p", "colour", |n| wts.join(n), drop).unwrap();
+        assert_eq!(warning.as_deref(), Some("red done"), "no escape codes");
+        std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+        let (_, warning) = create_named(&root, "p", "quiet", |n| wts.join(n), drop).unwrap();
+        assert_eq!(
+            warning.as_deref(),
+            Some("git exited with code 1 and said nothing more")
+        );
+    }
 
     #[test]
     fn worktree_made_despite_a_failing_hook_is_kept() {

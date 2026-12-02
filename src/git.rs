@@ -40,7 +40,7 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("failed to run git (is it installed?)")?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
+        let err = plain(&String::from_utf8_lossy(&out.stderr));
         // One line for the status bar or a popup, without git's progress
         // ("Preparing worktree …", "HEAD is now at …").
         let err: Vec<&str> = err
@@ -53,6 +53,12 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
             })
             .map(|l| l.strip_prefix("fatal: ").unwrap_or(l))
             .collect();
+        if err.is_empty() {
+            match out.status.code() {
+                Some(code) => bail!("git exited with code {code} and said nothing more"),
+                None => bail!("git was stopped by a signal"),
+            }
+        }
         bail!("{}", err.join(" "));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -60,6 +66,41 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// Resolve any path inside a repository (or one of its worktrees) to the
 /// root of the main worktree, so all worktrees group under one repository.
+/// `text` without terminal escape sequences (a hook's colours) or other
+/// control characters; tabs become spaces.
+fn plain(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\x1b' => match chars.next() {
+                // CSI: parameters and intermediates up to a final byte.
+                Some('[') => {
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // OSC: up to BEL or ST.
+                Some(']') => {
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            '\t' => out.push(' '),
+            '\n' => out.push('\n'),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 pub fn repo_root(path: &Path) -> Result<PathBuf> {
     let common = git(
         path,
@@ -135,6 +176,11 @@ pub fn branch_exists(repo: &Path, branch: &str) -> bool {
 pub fn add_worktree(repo: &Path, branch: &str, path: &Path) -> Result<()> {
     let path = path.to_string_lossy();
     git(repo, &["worktree", "add", "-b", branch, &path, "HEAD"])?;
+    Ok(())
+}
+
+pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
+    git(repo, &["branch", "-D", branch])?;
     Ok(())
 }
 
