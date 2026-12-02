@@ -4,6 +4,7 @@ use crate::claude::{self, HookTarget, Session};
 use crate::config::{FocusKey, expand_tilde, tilde};
 use crate::event::AppEvent;
 use crate::hook::HookEvent;
+use crate::input::TextInput;
 use crate::notify::{self, Method, Note, Notifier, Verdict};
 use crate::pane::{Activity, Change, Outcome, PaneSession, PtyEvent, SETTLE, SessionId, State};
 use crate::{config, git, keys, naming};
@@ -81,13 +82,13 @@ pub enum Mode {
     /// `error` holds why the last submit was refused.
     NewWorktree {
         repo: usize,
-        input: String,
+        input: TextInput,
         error: Option<String>,
     },
     /// `error` holds why the last path couldn't be added; `matches`, the
     /// folders the last Tab couldn't choose between.
     AddRepo {
-        input: String,
+        input: TextInput,
         error: Option<String>,
         matches: Vec<String>,
     },
@@ -211,11 +212,15 @@ pub struct Status {
     pub is_error: bool,
     /// When it was set.
     pub at: Instant,
+    /// The worktree whose session it's about, so it can go once that
+    /// session is restarted.
+    pub about: Option<PathBuf>,
 }
 
 /// How long a message that isn't an error stays on the status line, so
 /// it doesn't read as news long after the fact. Errors stay until
-/// replaced or dismissed with `Esc`.
+/// replaced, dismissed by a key in the sidebar, or (for a session's)
+/// that session is restarted.
 pub const STATUS_FOR: Duration = Duration::from_secs(6);
 
 impl Status {
@@ -414,6 +419,7 @@ impl App {
                 text: String::new(),
                 is_error: false,
                 at: Instant::now(),
+                about: None,
             },
             busy: None,
             open_in_window: std::env::var("MEAT_PROXY_LAUNCH").is_ok_and(|v| v == "ghostty"),
@@ -464,6 +470,7 @@ impl App {
             text: text.into(),
             is_error: false,
             at: Instant::now(),
+            about: None,
         };
     }
 
@@ -472,7 +479,14 @@ impl App {
             text: text.into(),
             is_error: true,
             at: Instant::now(),
+            about: None,
         };
+    }
+
+    /// An error about the session at `path`, cleared when it's restarted.
+    fn session_error(&mut self, path: &Path, text: impl Into<String>) {
+        self.error(text);
+        self.status.about = Some(path.to_path_buf());
     }
 
     fn rebuild_rows(&mut self) {
@@ -704,7 +718,6 @@ impl App {
         }
     }
 
-    /// Details for the selected worktree, computing them on first access.
     /// Show `prompt` as the worktree at `path`'s prompt.
     #[cfg(test)]
     pub fn set_prompt(&mut self, path: &Path, prompt: &str) {
@@ -717,6 +730,7 @@ impl App {
         );
     }
 
+    /// Details for the selected worktree, computing them on first access.
     pub fn details(&mut self, repo: usize, wt: usize) -> &Details {
         let root = self.repos[repo].root.clone();
         let w = &self.repos[repo].worktrees[wt];
@@ -901,6 +915,10 @@ impl App {
         );
         match spawned {
             Ok(mut s) => {
+                // How the last one ended is no longer news.
+                if self.status.about.as_deref() == Some(path.as_path()) {
+                    self.info("");
+                }
                 s.attention = !focus;
                 // Replaces an exited session in the same slot.
                 self.sessions.insert(path.clone(), s);
@@ -988,7 +1006,7 @@ impl App {
                         self.set_focus(Focus::Sidebar);
                     }
                 } else {
-                    self.error(format!("Claude in {name} {}", info.describe()));
+                    self.session_error(&path, format!("Claude in {name} {}", info.describe()));
                 }
                 self.ensure_focus_valid();
                 // Moving focus to the sidebar has already reloaded.
@@ -1510,7 +1528,7 @@ impl App {
         } else if let Some(repo) = self.selected_repo() {
             self.mode = Mode::NewWorktree {
                 repo,
-                input: std::mem::take(&mut self.draft),
+                input: TextInput::new(std::mem::take(&mut self.draft)),
                 error: None,
             };
         } else {
@@ -1594,7 +1612,7 @@ impl App {
         if matches!(self.mode, Mode::NewWorktree { .. })
             && let Mode::NewWorktree { input, .. } = std::mem::replace(&mut self.mode, Mode::Normal)
         {
-            self.draft = input;
+            self.draft = input.into_text();
         }
         let running = self
             .sessions
@@ -1787,7 +1805,7 @@ impl App {
                     if let Mode::NewWorktree { input, .. } =
                         std::mem::replace(&mut self.mode, Mode::Normal)
                     {
-                        self.draft = input;
+                        self.draft = input.into_text();
                     }
                 }
                 // Only the prompt is multi-line. ⇧⏎ needs the kitty keyboard
@@ -1798,39 +1816,49 @@ impl App {
                         .modifiers
                         .intersects(KeyModifiers::SHIFT | KeyModifiers::ALT)
                     {
-                        input.push('\n');
-                    } else if input.ends_with('\\') {
-                        input.pop();
-                        input.push('\n');
+                        input.insert("\n");
+                    } else if input.after('\\') {
+                        input.backspace();
+                        input.insert("\n");
                     } else {
                         self.submit_input();
                     }
                 }
                 KeyCode::Enter => self.submit_input(),
                 KeyCode::Tab if !multiline => {
-                    let (completed, found) = config::complete_dir(input);
-                    *input = completed;
+                    let (completed, found) = config::complete_dir(input.text());
+                    input.set(completed);
                     if let Mode::AddRepo { matches, .. } = &mut self.mode {
                         *matches = found;
                     }
                 }
                 KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
-                    let trimmed = input.trim_end_matches(|c: char| !c.is_whitespace());
-                    let keep = trimmed.trim_end().len();
-                    input.truncate(if keep == input.len() { 0 } else { keep });
+                    input.delete_word()
                 }
-                KeyCode::Backspace => {
-                    input.pop();
+                KeyCode::Backspace => input.backspace(),
+                KeyCode::Delete => input.delete(),
+                KeyCode::Left => input.left(),
+                KeyCode::Right => input.right(),
+                // Off the first or last line: to its start or end.
+                KeyCode::Up => {
+                    if !input.vertical(true) {
+                        input.home();
+                    }
                 }
+                KeyCode::Down => {
+                    if !input.vertical(false) {
+                        input.end();
+                    }
+                }
+                KeyCode::Home => input.home(),
+                KeyCode::End => input.end(),
+                KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => input.home(),
+                KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => input.end(),
                 KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     input.clear()
                 }
                 KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    let keep = input
-                        .trim_end()
-                        .rfind(char::is_whitespace)
-                        .map_or(0, |i| i + 1);
-                    input.truncate(keep);
+                    input.delete_word()
                 }
                 // Unbound ⌃/⌥ combos must not type their letter. (macOS
                 // Option-composed characters arrive without ALT.)
@@ -1839,7 +1867,7 @@ impl App {
                         .modifiers
                         .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
                 {
-                    input.push(c)
+                    input.insert(c.encode_utf8(&mut [0; 4]))
                 }
                 _ => {}
             },
@@ -1865,7 +1893,7 @@ impl App {
         let text = normalize_newlines(text);
         match &mut self.mode {
             Mode::NewWorktree { input, error, .. } => {
-                input.push_str(&text);
+                input.insert(&text);
                 *error = None;
             }
             Mode::AddRepo {
@@ -1873,7 +1901,7 @@ impl App {
                 error,
                 matches,
             } => {
-                input.extend(text.chars().filter(|&c| c != '\n'));
+                input.insert(&text.replace('\n', ""));
                 *error = None;
                 matches.clear();
             }
@@ -1962,7 +1990,7 @@ impl App {
     fn submit_input(&mut self) {
         match std::mem::replace(&mut self.mode, Mode::Normal) {
             Mode::NewWorktree { repo, input, .. } => {
-                let prompt = input.trim().to_string();
+                let prompt = input.text().trim().to_string();
                 if prompt.is_empty() {
                     self.mode = Mode::NewWorktree {
                         repo,
@@ -1978,7 +2006,7 @@ impl App {
             }
             Mode::AddRepo { input, .. } => {
                 // Keep the dialog open on error so the path can be fixed.
-                if let Err(e) = self.add_repo(input.trim()) {
+                if let Err(e) = self.add_repo(input.text().trim()) {
                     self.mode = Mode::AddRepo {
                         input,
                         error: Some(e),
@@ -2057,7 +2085,7 @@ impl App {
             }
             KeyCode::Char('a') => {
                 self.mode = Mode::AddRepo {
-                    input: String::new(),
+                    input: TextInput::default(),
                     error: None,
                     matches: vec![],
                 }
@@ -2235,7 +2263,7 @@ mod tests {
 
     fn input(app: &App) -> &str {
         match &app.mode {
-            Mode::NewWorktree { input, .. } | Mode::AddRepo { input, .. } => input,
+            Mode::NewWorktree { input, .. } | Mode::AddRepo { input, .. } => input.text(),
             _ => panic!("no input open"),
         }
     }
@@ -2256,7 +2284,7 @@ mod tests {
         assert_eq!(input(&app), "line one\nline two");
 
         app.mode = Mode::AddRepo {
-            input: String::new(),
+            input: TextInput::default(),
             error: None,
             matches: vec![],
         };
@@ -2317,6 +2345,38 @@ mod tests {
     }
 
     #[test]
+    fn prompt_is_edited_at_the_cursor() {
+        let mut app = app();
+        app.on_key(key(KeyCode::Char('n')));
+        app.on_paste("fix bug\nthen ship");
+        app.on_key(key(KeyCode::Up));
+        app.on_key(key(KeyCode::Home));
+        for _ in 0..4 {
+            app.on_key(key(KeyCode::Right));
+        }
+        burst_keys(&mut app, "the ");
+        app.on_key(key(KeyCode::End));
+        app.on_key(key(KeyCode::Char('s')));
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Backspace));
+        assert_eq!(input(&app), "fix the bugs\nthen shi");
+        let shown = screen(&mut app);
+        assert!(shown.contains("fix the bugs"), "{shown}");
+
+        // Cancelled and reopened: the draft is kept, the cursor at its end.
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('n')));
+        app.on_key(key(KeyCode::Char('p')));
+        assert_eq!(input(&app), "fix the bugs\nthen ship");
+    }
+
+    fn burst_keys(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    #[test]
     fn newlines_only_in_prompt() {
         let mut app = app();
         app.on_key(key(KeyCode::Char('n')));
@@ -2329,7 +2389,7 @@ mod tests {
         assert_eq!(input(&app), "a\n\nb\n");
 
         app.mode = Mode::AddRepo {
-            input: "/nonexistent/x".into(),
+            input: TextInput::new("/nonexistent/x"),
             error: None,
             matches: vec![],
         };
@@ -3911,6 +3971,30 @@ mod tests {
         assert_eq!(spawned.len(), 1, "one Claude, no Ghostty window");
         assert_eq!(spawned[0].0, wt_a());
         assert_eq!(sent(&spawned[0].1), b"hello");
+    }
+
+    #[test]
+    fn restarting_clears_the_error_about_how_it_ended() {
+        let mut app = pane_app();
+        let spawned = fake_spawns(&mut app);
+        app.list.select(Some(2));
+        burst(&mut app, "\r");
+        assert_eq!(app.focus, Focus::Pane);
+        let id = app.sessions[&wt_a()].id;
+        app.on_pty(PtyEvent::Exited(id, exit(0, Some("Killed"))));
+        assert!(app.status.is_error);
+        // ⏎ in the pane restarts it.
+        burst(&mut app, "\r");
+        assert_eq!(spawned.lock().unwrap().len(), 2, "restarted");
+        assert_eq!(app.status.text, "");
+
+        // An error about another session stays.
+        let id = app.sessions[&wt_a()].id;
+        app.on_pty(PtyEvent::Exited(id, exit(0, Some("Killed"))));
+        app.session_error(Path::new("/nonexistent/repo.worktrees/b"), "b failed");
+        burst(&mut app, "\r");
+        assert_eq!(spawned.lock().unwrap().len(), 3, "restarted");
+        assert_eq!(app.status.text, "b failed");
     }
 
     #[test]

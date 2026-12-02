@@ -4,6 +4,7 @@ mod config;
 mod event;
 mod git;
 mod hook;
+mod input;
 mod keys;
 mod naming;
 mod notify;

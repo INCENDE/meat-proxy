@@ -2,11 +2,12 @@
 
 use crate::app::{App, Focus, Mode, Row, count};
 use crate::config::tilde;
+use crate::input::TextInput;
 use crate::pane::{Activity, Outcome, PaneSession, State};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::text::{Line, Span, Text};
+use ratatui::text::{Line, Span};
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, Padding, Paragraph,
     Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
@@ -548,6 +549,14 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .highlight_style(Style::new().add_modifier(highlight))
         .highlight_symbol(symbol)
         .highlight_spacing(HighlightSpacing::Always);
+    // The list only scrolls as far as it must to show the selection, so
+    // after the window grows it would stay scrolled with room to spare
+    // below: show as many rows as fit.
+    let visible = usize::from(area.height.saturating_sub(2));
+    let most = app.rows.len().saturating_sub(visible);
+    if app.list.offset() > most {
+        *app.list.offset_mut() = most;
+    }
     f.render_stateful_widget(list, area, &mut app.list);
 }
 
@@ -1132,21 +1141,38 @@ fn draw_input(
     f: &mut Frame,
     title: &str,
     label: &str,
-    input: &str,
+    input: &TextInput,
     below: Option<Paragraph>,
     hint: &[(&str, &str)],
     min_height: u16,
 ) {
-    let mut text = Text::from(
-        input
-            .split('\n')
-            .map(|l| Line::from(l.to_string()))
-            .collect::<Vec<_>>(),
-    );
-    if let Some(last) = text.lines.last_mut() {
-        last.push_span(Span::styled("█", Style::new().fg(ACCENT)));
-    }
-    let text = Paragraph::new(text).wrap(Wrap { trim: false });
+    // The cursor is a block: over the character it's on, or after the
+    // line's end.
+    let (before, after) = input.text().split_at(input.cursor());
+    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
+    let cursor_line = before.matches('\n').count();
+    let mut lines: Vec<Line> = input
+        .text()
+        .split('\n')
+        .map(|l| Line::from(l.to_string()))
+        .collect();
+    let at = after.chars().next().filter(|&c| c != '\n');
+    let rest = at.map_or(after, |c| &after[c.len_utf8()..]);
+    let rest = rest.split('\n').next().unwrap_or_default();
+    let block = match at {
+        Some(c) => Span::styled(c.to_string(), Style::new().fg(ACCENT).reversed()),
+        None => Span::styled("█", Style::new().fg(ACCENT)),
+    };
+    let prefix = Line::from(before[line_start..].to_string());
+    lines[cursor_line] = Line::from(vec![
+        Span::raw(before[line_start..].to_string()),
+        block,
+        Span::raw(rest.to_string()),
+    ]);
+    // The rows up to the cursor's, to keep it in view.
+    let mut up_to_cursor = lines[..cursor_line].to_vec();
+    up_to_cursor.push(prefix);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
 
     let screen = f.area();
     let width = INPUT_WIDTH.min(screen.width.saturating_sub(2));
@@ -1172,7 +1198,12 @@ fn draw_input(
     ])
     .areas(inner);
     f.render_widget(Paragraph::new(label), label_area);
-    let scroll = text_height.saturating_sub(input_area.height);
+    let rows_to_cursor = Paragraph::new(up_to_cursor)
+        .wrap(Wrap { trim: false })
+        .line_count(input_area.width.saturating_sub(1)) as u16;
+    let scroll = rows_to_cursor
+        .saturating_sub(input_area.height)
+        .min(text_height.saturating_sub(input_area.height));
     f.render_widget(text.scroll((scroll, 0)), input_area);
     if let Some(below) = below {
         f.render_widget(below, below_area);
@@ -1332,6 +1363,16 @@ mod tests {
         assert!(rows[mid + 2].contains("⏎ restart · x close"), "{rows:#?}");
         let last = &rows[usize::from(inner.bottom() - 1)];
         assert!(!last.contains("restart"), "no banner as well: {last}");
+    }
+
+    #[test]
+    fn sidebar_scrolls_back_when_the_window_grows() {
+        let mut app = app_with_session(b"");
+        app.list.select(Some(2));
+        let rows = render(&mut app, 100, 4);
+        assert!(!rows[1].contains("repo ("), "scrolled: {rows:#?}");
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[1].contains("repo (2)"), "{rows:#?}");
     }
 
     #[test]
@@ -1803,7 +1844,7 @@ mod tests {
         app.repos[0].worktrees[1].changed = Some(3);
         app.mode = Mode::NewWorktree {
             repo: 0,
-            input: String::new(),
+            input: TextInput::default(),
             error: None,
         };
         let all = render(&mut app, 40, 20).join("\n");
@@ -1812,7 +1853,7 @@ mod tests {
             "{all}"
         );
         app.mode = Mode::AddRepo {
-            input: String::new(),
+            input: TextInput::default(),
             error: None,
             matches: vec![],
         };
@@ -1933,7 +1974,7 @@ mod tests {
             (
                 "add repo",
                 Mode::AddRepo {
-                    input: String::new(),
+                    input: TextInput::default(),
                     error: None,
                     matches: vec![],
                 },

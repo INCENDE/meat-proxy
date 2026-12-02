@@ -50,8 +50,8 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   cleared its screen on the way out, the empty pane says it exited, with
   those keys, in its middle.
 - Status-bar messages fade after 6 seconds, so an old one doesn't read as
-  news. Errors (`✗`) stay until something replaces them or you press
-  `Esc` in the sidebar.
+  news. Errors (`✗`) stay until something replaces them, you press a key
+  in the sidebar, or you restart the session they're about.
 - Key hints (on popups, the status bar and the details pane) show each key
   in bold and its action in plain text, so they stay readable on light as
   well as dark themes.
@@ -104,8 +104,9 @@ background: the popup shows a spinner until it's done, and shows git's
 reason if it refuses. Once it's removed, the selection moves to a
 neighbouring worktree of the same repository.
 
-In the prompt and path inputs: `Ctrl-U` clear, `Ctrl-W` / `Alt-Backspace`
-delete word, `Esc` cancel. In the repository path, `Tab` completes a folder
+In the prompt and path inputs: the arrows, `Home` / `End` (or `Ctrl-A` /
+`Ctrl-E`) move the cursor and edits happen there, `Ctrl-U` clear, `Ctrl-W` /
+`Alt-Backspace` delete the word before the cursor, `Esc` cancel. In the repository path, `Tab` completes a folder
 name as a shell does; when several folders match, they're listed under it. In the prompt, `Shift-Enter` adds a newline (in
 terminals with the kitty keyboard protocol, like Ghostty), as does `Alt-Enter`
 (with Ghostty's `macos-option-as-alt`) or ending the line with `\` before
