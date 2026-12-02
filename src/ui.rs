@@ -778,6 +778,8 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     let path_width = usize::from(block.inner(area).width).saturating_sub(LABEL);
     let path = |p: &Path| Span::raw(ellipsize_start(&tilde(p), path_width));
     let mut lines: Vec<Line> = vec![];
+    // What can be done here, kept in view under `lines`.
+    let mut hints: Vec<Line> = vec![];
 
     match app.selected_row() {
         None if app.repos.is_empty() => {
@@ -798,9 +800,8 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 lines.push(Line::default());
                 lines.push(Line::from(format!("✗ {e}").red()));
             }
-            lines.push(Line::default());
-            lines.push(hint_line(&[("n", "new worktree from a prompt")], false));
-            lines.push(hint_line(
+            hints.push(hint_line(&[("n", "new worktree from a prompt")], false));
+            hints.push(hint_line(
                 &[(
                     "⏎",
                     if app.open_in_window {
@@ -855,21 +856,20 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                     lines.push(Line::from(l.to_string()));
                 }
             }
-            lines.push(Line::default());
             if wt.prunable {
                 // Claude can't start without the folder.
-                lines.push(hint_line(
+                hints.push(hint_line(
                     &[("d", "clean up: git forgets the missing folder")],
                     false,
                 ));
             } else if app.open_in_window {
-                lines.push(hint_line(
+                hints.push(hint_line(
                     &[("⏎", "start Claude in a new Ghostty window")],
                     false,
                 ));
             } else {
-                lines.push(hint_line(&[("⏎", "start Claude in this pane")], false));
-                lines.push(hint_line(
+                hints.push(hint_line(&[("⏎", "start Claude in this pane")], false));
+                hints.push(hint_line(
                     &[("o", "open Claude in a new Ghostty window")],
                     false,
                 ));
@@ -877,11 +877,48 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
         }
     }
 
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let wrap = Wrap { trim: false };
+    let width = inner.width;
+    let hints = Paragraph::new(hints).wrap(wrap);
+    let hints_height = match hints.line_count(width) as u16 {
+        0 => 0,
+        // A blank line above them.
+        n => n + 1,
+    };
+    let text = Paragraph::new(lines).wrap(wrap);
+    let text_height = text.line_count(width) as u16;
+    // A long prompt is cut, with a note saying so, rather than pushing the
+    // keys out of view.
+    let room = inner.height.saturating_sub(hints_height);
+    let cut = text_height > room;
+    let [text_area, hints_area] = Layout::vertical([
+        Constraint::Length(text_height.min(room)),
+        Constraint::Length(hints_height),
+    ])
+    .areas(inner);
+    f.render_widget(text, text_area);
+    if cut && text_area.height > 0 {
+        let last = Rect {
+            y: text_area.bottom() - 1,
+            height: 1,
+            ..text_area
+        };
+        let more = text_height - text_area.height + 1;
+        f.render_widget(Clear, last);
+        f.render_widget(
+            Paragraph::new(format!("… {}", count(usize::from(more), "more line")).dim()),
+            last,
+        );
+    }
     f.render_widget(
-        Paragraph::new(Text::from(lines))
-            .block(block)
-            .wrap(Wrap { trim: false }),
-        area,
+        hints,
+        Rect {
+            y: hints_area.y + 1,
+            height: hints_area.height.saturating_sub(1),
+            ..hints_area
+        },
     );
 }
 
@@ -1696,6 +1733,40 @@ mod tests {
             "{all}"
         );
         assert!(!all.contains("o open"), "{all}");
+    }
+
+    #[test]
+    fn long_prompt_is_cut_and_keeps_the_keys_in_view() {
+        let mut app = app_with_session(b"");
+        app.sessions.clear();
+        let prompt = (1..=30).map(|i| format!("line {i}")).collect::<Vec<_>>();
+        app.set_prompt(Path::new(WT), &prompt.join("\n"));
+        let rows = render(&mut app, 100, 20);
+        let all = rows.join("\n");
+        assert!(all.contains("⏎ start Claude in this pane"), "{all}");
+        assert!(
+            all.contains("o open Claude in a new Ghostty window"),
+            "{all}"
+        );
+        let more = rows
+            .iter()
+            .position(|r| r.contains("more lines"))
+            .expect(&all);
+        assert!(
+            rows[more].contains("… 25 more lines"),
+            "the cut row counts: {all}"
+        );
+        assert!(rows[more - 1].contains("line "), "{all}");
+        assert!(
+            rows[more + 1].trim_matches(['┃', '│', ' ']).is_empty(),
+            "{all}"
+        );
+
+        // Short: as before, the keys right under the prompt.
+        app.set_prompt(Path::new(WT), "fix it");
+        let rows = render(&mut app, 100, 20);
+        let at = rows.iter().position(|r| r.contains("fix it")).unwrap();
+        assert!(rows[at + 2].contains("⏎ start Claude"), "{rows:#?}");
     }
 
     #[test]

@@ -705,6 +705,18 @@ impl App {
     }
 
     /// Details for the selected worktree, computing them on first access.
+    /// Show `prompt` as the worktree at `path`'s prompt.
+    #[cfg(test)]
+    pub fn set_prompt(&mut self, path: &Path, prompt: &str) {
+        self.details.insert(
+            path.to_path_buf(),
+            Details {
+                last_commit: None,
+                prompt: Some(prompt.into()),
+            },
+        );
+    }
+
     pub fn details(&mut self, repo: usize, wt: usize) -> &Details {
         let root = self.repos[repo].root.clone();
         let w = &self.repos[repo].worktrees[wt];
@@ -727,6 +739,19 @@ impl App {
         let cur = self.list.selected().unwrap_or(0) as isize;
         self.list
             .select(Some((cur + delta).rem_euclid(len) as usize));
+    }
+
+    /// Move to the next (`delta` 1) or previous (-1) worktree row,
+    /// passing over repository rows and wrapping around.
+    fn move_to_worktree(&mut self, delta: isize) {
+        let len = self.rows.len() as isize;
+        let cur = self.list.selected().unwrap_or(0) as isize;
+        let next = (1..=len)
+            .map(|step| (cur + delta * step).rem_euclid(len) as usize)
+            .find(|&i| matches!(self.rows[i], Row::Worktree(..)));
+        if let Some(i) = next {
+            self.list.select(Some(i));
+        }
     }
 
     /// Jump to the next/previous repository header.
@@ -957,8 +982,6 @@ impl App {
                     if self.find_worktree(&path).is_some() {
                         self.info(format!("Stopped Claude in {name}"));
                     }
-                } else if info.signal.is_some() {
-                    self.info(format!("Claude in {name} {}", info.describe()));
                 } else if info.success {
                     self.info(format!("Claude in {name} exited"));
                     if shown == Some(id) && focused {
@@ -2005,9 +2028,15 @@ impl App {
         if self.scroll_key(&key, true) {
             return Action::None;
         }
-        let key = alt_command(&key).unwrap_or(key);
+        let alt = alt_command(&key);
+        let by_worktree = alt.is_some();
+        let key = alt.unwrap_or(key);
         match key.code {
             KeyCode::Char('q') => return self.quit_request(),
+            // ⌥J ⌥K go from worktree to worktree: a repository row would
+            // leave the pane showing the same session, as if nothing moved.
+            KeyCode::Char('j') if by_worktree => self.move_to_worktree(1),
+            KeyCode::Char('k') if by_worktree => self.move_to_worktree(-1),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
             KeyCode::Char('J') | KeyCode::Tab => self.jump_repo(true),
@@ -2868,6 +2897,13 @@ mod tests {
             app.on_key(alt('l')),
             Action::StartPane { focus: true, .. }
         ));
+
+        // Repository rows are passed over, wrapping around: from main,
+        // ⌥K goes to the last worktree, not the repository above.
+        app.on_key(alt('k'));
+        assert_eq!(app.list.selected(), Some(3));
+        app.on_key(alt('j'));
+        assert_eq!(app.list.selected(), Some(1));
     }
 
     #[test]
