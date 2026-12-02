@@ -87,7 +87,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `o`                    | open Claude in a new Ghostty window                      |
 | `w`                    | toggle what Enter does: Claude in the pane vs. a new Ghostty window |
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
-| `d`                    | remove worktree (asks first; branch is kept; `y` remove, or `f` discard & remove if it has changes, or is detached on commits no branch holds; after `y` is refused `f` forces it, also past a lock; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
+| `d`                    | remove worktree (asks first; branch is kept; `y` remove, or only `f` (discard & remove) if it has changes, is detached on commits no branch holds, or is locked; after `y` is refused `f` forces it; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
 | `a`                    | add a repository by path (`Tab` completes folder names)  |
 | `r`                    | refresh (git is also re-read in the background when you leave the pane, when a session exits, and when a remove popup opens or git refuses its removal) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |

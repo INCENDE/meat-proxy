@@ -39,6 +39,20 @@ impl Worktree {
         self.is_dirty() || self.unkept
     }
 
+    /// [`Self::remove_verb`] with "it" in its place.
+    pub fn remove_it(&self) -> &'static str {
+        if self.prunable {
+            "clean it up"
+        } else {
+            "remove it"
+        }
+    }
+
+    /// Only `f` removes it: it would lose work, or it's locked.
+    pub fn needs_force(&self) -> bool {
+        self.at_risk() || self.locked
+    }
+
     /// What removing it is called: a missing folder's row is cleaned up.
     pub fn remove_verb(&self) -> &'static str {
         if self.prunable { "clean up" } else { "remove" }
@@ -219,7 +233,13 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>> {
         if let Some(mut w) = wt
             && !bare
         {
-            if w.branch.is_none() && !head.is_empty() {
+            // Git doesn't say a locked worktree is prunable (a lock is
+            // how a folder on an unmounted drive is kept), but its folder
+            // is missing all the same.
+            if !w.path.exists() {
+                w.prunable = true;
+            }
+            if w.branch.is_none() && !head.is_empty() && !w.prunable {
                 w.unkept = !held_by_a_ref(repo, head);
             }
             result.push(w);

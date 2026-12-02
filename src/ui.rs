@@ -199,6 +199,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     Style::new().yellow(),
                 ));
             }
+            if w.locked {
+                lines.push(Line::from(format!(
+                    "It's locked, so only f will {}.",
+                    w.remove_it()
+                )));
+            }
             if running_at(app, &w.path) {
                 lines.push(Line::from("Its Claude session will be stopped."));
             }
@@ -214,7 +220,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             push_too_soon(&mut lines, app);
             // Must match the keys accepted in `App::on_key`.
             let (verb, force) = (w.remove_verb(), w.force_action());
-            let hint: &[(&str, &str)] = if w.at_risk() {
+            let hint: &[(&str, &str)] = if w.needs_force() {
                 &[("f", &force), CANCEL]
             } else if error.is_some() {
                 &[("y", verb), ("f", &force), CANCEL]

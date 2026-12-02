@@ -587,13 +587,24 @@ impl App {
         if let Mode::ConfirmRemove {
             path,
             removing: false,
-            ..
+            error,
         } = &self.mode
             && self.find_worktree(path).is_none()
         {
             let name = path_name(path);
-            self.mode = Mode::Normal;
-            self.info(format!("{name} was removed meanwhile"));
+            match error {
+                // Our own removal failed half-way: git forgot it, but
+                // (some of) its folder is left.
+                Some(e) if path.exists() => {
+                    let e = format!("Removed {name} from git, but its folder is left: {e}");
+                    self.mode = Mode::Normal;
+                    self.error(e);
+                }
+                _ => {
+                    self.mode = Mode::Normal;
+                    self.info(format!("{name} was removed meanwhile"));
+                }
+            }
         }
         self.ensure_focus_valid();
     }
@@ -1855,17 +1866,21 @@ impl App {
                     self.info(format!("{} was removed meanwhile", path_name(&path)));
                     return Action::None;
                 };
-                // When removing loses work only `f` (discard & remove) is
-                // offered; on a clean worktree `f` is a fallback after a
+                // When removing loses work, or the worktree is locked, only
+                // `f` is offered; otherwise `f` is a fallback after a
                 // failed `y`.
                 let wt = &self.repos[r].worktrees[w];
-                let at_risk = wt.at_risk();
-                let keys = if at_risk || failed { "yf" } else { "y" };
+                let force = wt.needs_force();
+                let keys = if force || failed { "yf" } else { "y" };
                 match self.answer(&key, keys) {
                     Answer::TooSoon(c) => self.too_soon = Some(c),
                     // `y` is the reflex key: explain rather than cancel.
-                    Answer::Confirm('y') if at_risk => {
-                        let error = Some("Removing it loses work: press f if you mean to.".into());
+                    Answer::Confirm('y') if force => {
+                        let error = Some(if wt.at_risk() {
+                            "Removing it loses work: press f if you mean to.".into()
+                        } else {
+                            format!("It's locked: press f to {} anyway.", wt.remove_it())
+                        });
                         self.mode = Mode::ConfirmRemove {
                             path,
                             error,
@@ -2128,7 +2143,7 @@ impl App {
                 self.details.remove(path);
                 self.request_reload();
                 let error = if unkept.is_some() {
-                    "Committed since this opened.".into()
+                    "It has new commits on no branch.".into()
                 } else if msg.contains("contains modified or untracked files") {
                     "Git refused: it has uncommitted changes now.".into()
                 } else {
@@ -4401,6 +4416,72 @@ mod tests {
         );
         assert!(shown.contains("f discard changes & remove"), "{shown}");
         assert!(!shown.contains("y remove"), "{shown}");
+    }
+
+    #[test]
+    fn a_locked_worktree_without_its_folder_is_missing_and_cleaned_up_with_f() {
+        let tmp = TempDir::new("lockedgone");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        run_git(&root, &["worktree", "lock", a.to_str().unwrap()]);
+        std::fs::remove_dir_all(&a).unwrap();
+        let (mut app, _rx) = git_app(&root);
+        app.confirm_guard = Duration::ZERO;
+        let wt = &app.repos[0].worktrees[1];
+        assert!(wt.prunable, "missing, though git doesn't say prunable");
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let shown = screen(&mut app);
+        assert!(shown.contains("Clean up a?"), "{shown}");
+        assert!(
+            shown.contains("It's locked, so only f will clean it up."),
+            "{shown}"
+        );
+        assert!(shown.contains("f clean up though locked"), "{shown}");
+        app.on_key(key(KeyCode::Char('y')));
+        let Mode::ConfirmRemove {
+            error, removing, ..
+        } = &app.mode
+        else {
+            panic!()
+        };
+        assert!(!removing, "y doesn't run git");
+        assert_eq!(
+            error.as_deref(),
+            Some("It's locked: press f to clean it up anyway.")
+        );
+    }
+
+    #[test]
+    fn a_removal_git_leaves_half_done_says_the_folder_is_left() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("halfdone");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        // An ignored folder git can't delete.
+        std::fs::write(root.join(".git/info/exclude"), "ro/\n").unwrap();
+        let ro = a.join("ro");
+        std::fs::create_dir(&ro).unwrap();
+        std::fs::write(ro.join("f"), "1").unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let (mut app, rx) = git_app(&root);
+        app.list.select(Some(2));
+        let path = app.selected_path().unwrap();
+        app.on_key(key(KeyCode::Char('d')));
+        app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
+        let result = git::remove_worktree(&root, &path, false);
+        app.after_remove(&path, result);
+        app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(app.status.is_error);
+        assert!(
+            app.status
+                .text
+                .starts_with("Removed a from git, but its folder is left: "),
+            "{}",
+            app.status.text
+        );
     }
 
     #[test]
