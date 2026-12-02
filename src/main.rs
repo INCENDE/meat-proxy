@@ -216,7 +216,10 @@ fn shutdown(terminal: &mut Term, app: &mut App, rx: &mpsc::Receiver<AppEvent>) -
     }
     // The Quit popup has been answered.
     app.mode = app::Mode::Normal;
-    app.info(format!("Stopping {} Claude session(s)…", waiting.len()));
+    app.info(format!(
+        "Stopping {}…",
+        app::count(waiting.len(), "Claude session")
+    ));
     terminal.draw(|f| ui::draw(f, app))?;
     for s in app.sessions.values_mut() {
         s.hangup();

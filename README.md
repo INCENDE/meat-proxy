@@ -4,14 +4,14 @@ A small terminal UI (built for [Ghostty](https://ghostty.org) on macOS) for a
 worktree-based workflow with the [Claude Code](https://claude.com/claude-code) CLI.
 
 ```
-╭ Worktrees ───────────────╮╭ Claude · add-dark-mode +2 ─────────────── working ╮
-│ my-app (3)               ││ ✻ Adding a dark mode toggle…                      │
-│   ◆◉ main                ││                                                   │
-│▌  ●⠹ add-dark-mode +2    ││   Edit src/settings.tsx                           │
-│   ○  fix-login-redirect  ││                                                   │
-│ api-server (1)           ││ > _                                               │
-│   ◆! main                ││                                                   │
-╰──────────────────────────╯╰ ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? keys ─────╯
+╭ Worktrees ───────────────╮┏ Claude · add-dark-mode +2 ━━━━━━━━━━━━━━━ working ┓
+│ my-app (3)               │┃ ✻ Adding a dark mode toggle…                      ┃
+│   ◆◉ main                │┃                                                   ┃
+│▌  ●⠹ add-dark-mode +2    │┃   Edit src/settings.tsx                           ┃
+│   ○  fix-login-redirect  │┃                                                   ┃
+│ api-server (1)           │┃ > _                                               ┃
+│   ◆! main                │┃                                                   ┃
+╰──────────────────────────╯┗ ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? help ━━━━━┛
 ```
 
 - **Sidebar grouped by git repository**, listing every worktree of each repo.
@@ -24,14 +24,16 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   look at others. `Ctrl-\` moves the keyboard between the sidebar and Claude,
   and holding `⌥` (Option) uses the sidebar's keys without leaving Claude:
   `⌥J`/`⌥K` switch to the next / previous worktree's Claude, `⌥N` starts a
-  new one, `⌥?` lists the keys.
+  new one, `⌥?` lists the keys. The side that has the keyboard is drawn with a
+  thick, coloured border.
 - **Enter** on a worktree focuses its Claude, or starts one there (`claude
   --continue` if it has a previous conversation); on a repository it opens
   Claude in its main worktree (the same session as the main worktree's row).
 - The prompt is saved as the git branch description, so it shows in the details pane.
 - Icons: `●` (yellow) has uncommitted changes, `○` is clean, `◆` is the main
   worktree, `✗` is prunable (its directory is gone; press `d` to clean it up).
-  `+N` after a name is its number of changed files.
+  `+N` after a name is its number of changed files. A `✗` after a repository's name means
+  git couldn't read it (the details pane says why).
 
 ## Install
 

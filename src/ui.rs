@@ -1,6 +1,6 @@
 //! Rendering.
 
-use crate::app::{App, Focus, Mode, Row};
+use crate::app::{App, Focus, Mode, Row, count};
 use crate::config::tilde;
 use crate::pane::{Activity, Outcome, PaneSession, State};
 use ratatui::Frame;
@@ -108,11 +108,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 Line::from(format!("Branch {branch} is kept.")),
             ];
             if let Some(n) = w.changed.filter(|&n| n > 0) {
-                lines.push(
-                    format!("⚠ {n} changed file(s) will be discarded.")
-                        .yellow()
-                        .into(),
-                );
+                let warn = Style::new().yellow();
+                lines.push(Line::styled(
+                    format!(
+                        "⚠ Its uncommitted changes ({}) will be lost.",
+                        count(n, "file")
+                    ),
+                    warn,
+                ));
+                lines.push(Line::styled("  This can't be undone.", warn));
             }
             if running_at(app, &w.path) {
                 lines.push(Line::from("Its Claude session will be stopped."));
@@ -151,15 +155,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             draw_popup(f, " Stop tracking ", lines, "y stop tracking · esc cancel");
         }
         Mode::ConfirmQuit { running, creating } => {
-            let mut text = format!("{running} Claude session(s) running");
-            if *creating {
-                text = if *running == 0 {
-                    "A worktree is being created".into()
-                } else {
-                    format!("{text} · a worktree is being created")
-                };
-            }
-            let lines = vec![Line::from(text), Line::from("Quit and stop them?")];
+            let sessions = format!("{} running", count(*running, "Claude session"));
+            let (text, question) = match (*running, *creating) {
+                (0, _) => ("A worktree is being created.".into(), "Quit anyway?"),
+                (_, false) => (format!("{sessions}."), "Quit and stop them?"),
+                (_, true) => (
+                    format!("{sessions}, and a worktree is being created."),
+                    "Quit and stop them?",
+                ),
+            };
+            let lines = vec![Line::from(text), Line::from(question)];
             draw_popup(f, " Quit ", lines, "y quit · esc cancel");
         }
         Mode::ConfirmStop { path } => {
@@ -173,7 +178,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
         }
         Mode::Help => {
             let lines = help_lines(f.area().height, app.focus_key.label());
-            draw_popup(f, " Keys ", lines, "any key to close");
+            draw_popup(f, " Help ", lines, "any key to close");
         }
         Mode::Normal => {}
     }
@@ -302,7 +307,8 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     Span::styled(count, Style::new().dim()),
                 ];
                 if repo.error.is_some() {
-                    spans.push(Span::styled(" !", Style::new().red().bold()));
+                    // ✗ means "error" everywhere; ! means "needs you".
+                    spans.push(Span::styled(" ✗", Style::new().red().bold()));
                 }
                 ListItem::new(Line::from(spans))
             }
@@ -348,15 +354,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .collect();
 
     let focused = app.focus == Focus::Sidebar;
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(if focused {
-            Style::new().fg(ACCENT)
-        } else {
-            Style::new().dim()
-        })
-        .title(" Worktrees ".bold());
+    let block = panel(focused).title(" Worktrees ".bold());
 
     if items.is_empty() {
         let p = Paragraph::new(vec![
@@ -382,6 +380,21 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         .highlight_style(Style::new().add_modifier(highlight))
         .highlight_symbol(symbol);
     f.render_stateful_widget(list, area, &mut app.list);
+}
+
+/// A main panel's frame. The focused one, which gets the keys, is drawn
+/// thick and in the accent colour, so focus doesn't rest on colour alone;
+/// the others recede.
+fn panel(focused: bool) -> Block<'static> {
+    let (border, style) = if focused {
+        (BorderType::Thick, Style::new().fg(ACCENT))
+    } else {
+        (BorderType::Rounded, Style::new().dim())
+    };
+    Block::new()
+        .borders(Borders::ALL)
+        .border_type(border)
+        .border_style(style)
 }
 
 /// The shown Claude session in a bordered terminal.
@@ -430,22 +443,17 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         title_room = width.saturating_sub(3);
     }
     let hint = match (&s.state, focused) {
-        _ if scrolled > 0 => {
-            format!(" ↑ {scrolled} line(s) back · ⇧PgDn down · ⇧End live ")
-        }
-        (_, true) => " ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? keys ".to_string(),
+        _ if scrolled > 0 => format!(
+            " ↑ {} back · ⇧PgDn down · ⇧End live ",
+            count(scrolled, "line")
+        ),
+        (State::Exited(_), true) => " ⏎ restart · x close · esc sidebar ".to_string(),
+        (_, true) => " ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? help ".to_string(),
         (State::Running, false) => format!(" ⏎/{key} focus · x stop "),
         (State::Stopping, false) => format!(" {key} focus "),
-        (State::Exited(_), false) => format!(" ⏎ restart · {key} focus · x close "),
+        (State::Exited(_), false) => format!(" ⏎ restart · x close · {key} focus "),
     };
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
-        .border_style(if focused {
-            Style::new().fg(ACCENT)
-        } else {
-            Style::new()
-        })
+    let block = panel(focused)
         .title(Span::styled(
             ellipsize_end(&format!(" {title} "), title_room),
             Style::new().bold(),
@@ -501,10 +509,9 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     if let State::Exited(info) = &s.state {
-        let banner = format!(
-            " Claude {} — ⏎ restart · x close · {key} sidebar ",
-            info.describe()
-        );
+        // The keys are in the hint right below, which follows the focus.
+        let mark = if info.success { "■" } else { "✗" };
+        let banner = format!(" {mark} Claude {} ", info.describe());
         let last = Rect {
             y: inner.y + inner.height - 1,
             height: 1,
@@ -546,9 +553,7 @@ fn session_state(app: &App, s: &PaneSession) -> (String, Style) {
 }
 
 fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
-    let block = Block::new()
-        .borders(Borders::ALL)
-        .border_type(BorderType::Rounded)
+    let block = panel(false)
         .title(" Details ".bold())
         .padding(Padding::horizontal(1));
 
@@ -579,7 +584,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             ]));
             if let Some(e) = &repo.error {
                 lines.push(Line::default());
-                lines.push(Line::from(e.clone().red()));
+                lines.push(Line::from(format!("✗ {e}").red()));
             }
             lines.push(Line::default());
             lines.push(Line::from("n start a new task in this repository".dim()));
@@ -601,7 +606,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             }
             let changes = match wt.changed {
                 Some(0) => Span::styled("clean", Style::new().green()),
-                Some(n) => Span::styled(format!("{n} changed file(s)"), Style::new().yellow()),
+                Some(n) => Span::styled(count(n, "changed file"), Style::new().yellow()),
                 None => Span::styled("unknown", Style::new().red()),
             };
             lines.push(Line::from(vec![label("status"), changes]));
@@ -670,9 +675,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 
     // The hint makes way for messages that need the room.
     let hint = if app.focus == Focus::Pane {
-        format!(" {} sidebar · ⌥? keys ", app.focus_key.label())
+        format!(" {} sidebar · ⌥? help ", app.focus_key.label())
     } else {
-        format!(" claude: {mode} · ? help ")
+        // Same words as `w` in the help.
+        format!(" ⏎ opens: {mode} · ? help ")
     };
     let right = Line::from(hint).dim();
     let fits = left.width() + right.width() <= usize::from(area.width);
@@ -906,7 +912,7 @@ mod tests {
     fn render_narrow_keeps_sidebar() {
         let mut app = app_with_session(b"hello");
         let rows = render(&mut app, 30, 12);
-        assert!(rows[0].starts_with("╭ Worktrees"), "{:?}", rows[0]);
+        assert!(rows[0].starts_with("┏ Worktrees"), "{:?}", rows[0]);
         let all = rows.join("\n");
         assert!(all.contains("Too narrow"), "{all}");
         assert!(!all.contains("hello"));
@@ -978,7 +984,7 @@ mod tests {
         }
         s.scroll(4);
         let rows = render(&mut app, 100, 20);
-        assert!(rows[18].contains("↑ 4 line(s) back"), "{}", rows[18]);
+        assert!(rows[18].contains("↑ 4 lines back"), "{}", rows[18]);
     }
 
     #[test]
@@ -1017,5 +1023,59 @@ mod tests {
             !bottom.contains("restart") && !bottom.contains("close"),
             "{bottom}"
         );
+    }
+    #[test]
+    fn focused_panel_is_drawn_thick() {
+        let mut app = app_with_session(b"");
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[0].starts_with("┏ Worktrees"), "{}", rows[0]);
+        assert!(rows[0].contains("╭ Claude"), "{}", rows[0]);
+        app.set_focus(Focus::Pane);
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[0].starts_with("╭ Worktrees"), "{}", rows[0]);
+        assert!(rows[0].contains("┏ Claude"), "{}", rows[0]);
+    }
+
+    #[test]
+    fn exited_pane_hint_follows_focus() {
+        use crate::pane::ExitInfo;
+        let mut app = app_with_session(b"");
+        app.set_focus(Focus::Pane);
+        app.sessions.get_mut(Path::new(WT)).unwrap().state = State::Exited(ExitInfo {
+            code: 1,
+            signal: None,
+            success: false,
+        });
+        let rows = render(&mut app, 100, 20);
+        // The banner states what happened; the keys are in the hint below.
+        assert!(
+            rows[17].contains("✗ Claude exited with code 1"),
+            "{}",
+            rows[17]
+        );
+        assert!(!rows[17].contains("sidebar"), "{}", rows[17]);
+        assert!(
+            rows[18].contains("⏎ restart · x close · esc sidebar"),
+            "{}",
+            rows[18]
+        );
+        app.set_focus(Focus::Sidebar);
+        let rows = render(&mut app, 100, 20);
+        assert!(
+            rows[18].contains("⏎ restart · x close · ⌃\\ focus"),
+            "{}",
+            rows[18]
+        );
+    }
+
+    #[test]
+    fn repo_error_is_marked_with_a_symbol() {
+        let mut app = app_with_session(b"");
+        app.repos[0].error = Some("not a git repository".into());
+        app.list.select(Some(0));
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[1].contains("repo (2) ✗"), "{}", rows[1]);
+        let all = rows.join("\n");
+        assert!(all.contains("✗ not a git repository"), "{all}");
     }
 }

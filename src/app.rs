@@ -324,7 +324,7 @@ impl App {
             list: ListState::default(),
             mode: Mode::Normal,
             status: Status {
-                text: "Press ? for help".into(),
+                text: String::new(),
                 is_error: false,
             },
             busy: None,
@@ -982,7 +982,7 @@ impl App {
         let chars = text.chars().count();
         self.clipboard_out
             .push(base64(text.as_bytes()).into_bytes());
-        self.info(format!("Copied {chars} character(s)"));
+        self.info(format!("Copied {}", count(chars, "character")));
     }
 
     /// Select the sidebar row under the mouse, and give the sidebar the
@@ -1093,7 +1093,8 @@ impl App {
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
         self.mark_create_origin();
-        self.busy = Some("Creating".into());
+        let name = self.repos[repo].name();
+        self.busy = Some(format!("Naming and creating a worktree in {name}"));
         self.info("");
         std::thread::spawn(move || {
             let result = create_worktree(&root, &prompt);
@@ -1186,7 +1187,7 @@ impl App {
                 KeyCode::Enter => return self.launch(path, Session::Resume),
                 KeyCode::Char('x') => {
                     self.sessions.remove(&path);
-                    self.info("Closed");
+                    self.info(format!("Closed Claude in {}", path_name(&path)));
                 }
                 KeyCode::Esc => self.set_focus(Focus::Sidebar),
                 KeyCode::Char('c') if ctrl => self.set_focus(Focus::Sidebar),
@@ -1596,7 +1597,7 @@ impl App {
                     Some(State::Stopping) => self.info("Still stopping Claude…"),
                     Some(State::Exited(_)) => {
                         self.sessions.remove(&path);
-                        self.info("Closed");
+                        self.info(format!("Closed Claude in {}", path_name(&path)));
                     }
                     None => self.info("No Claude session here"),
                 }
@@ -1621,6 +1622,15 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+}
+
+/// `n` and `noun`, plural when `n` isn't 1: "1 file", "3 files".
+pub fn count(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
     }
 }
 
@@ -2498,6 +2508,13 @@ mod tests {
             row,
             modifiers: KeyModifiers::NONE,
         }))
+    }
+
+    #[test]
+    fn counts_read_as_plain_words() {
+        assert_eq!(count(1, "file"), "1 file");
+        assert_eq!(count(0, "file"), "0 files");
+        assert_eq!(count(3, "Claude session"), "3 Claude sessions");
     }
 
     #[test]
