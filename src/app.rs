@@ -495,7 +495,6 @@ impl App {
         };
     }
 
-    /// An error about the session at `path`, cleared when it's restarted.
     /// A message about how the session at `path` ended, which restarting
     /// it clears.
     fn session_info(&mut self, path: &Path, text: impl Into<String>) {
@@ -503,6 +502,7 @@ impl App {
         self.status.about = Some(path.to_path_buf());
     }
 
+    /// An error about the session at `path`, cleared when it's restarted.
     fn session_error(&mut self, path: &Path, text: impl Into<String>) {
         self.error(text);
         self.status.about = Some(path.to_path_buf());

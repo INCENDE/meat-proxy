@@ -65,8 +65,8 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 }
 
 /// `text` without terminal escape sequences (a hook's colours) or other
-/// control characters; tabs become spaces and a carriage return (a
-/// progress line redrawn) starts a new line.
+/// control characters; tabs become spaces and a line redrawn after a
+/// carriage return (a progress line) keeps only its last drawing.
 fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -92,7 +92,11 @@ fn plain(text: &str) -> String {
                 _ => {}
             },
             '\t' => out.push(' '),
-            '\n' | '\r' => out.push('\n'),
+            '\n' => out.push('\n'),
+            // A line redrawn in place: only its last drawing counts.
+            '\r' if chars.peek().is_some_and(|&c| c != '\n') => {
+                out.truncate(out.rfind('\n').map_or(0, |i| i + 1));
+            }
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -233,6 +237,15 @@ pub fn last_commit(path: &Path) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plain_text_is_what_a_terminal_would_show() {
+        assert_eq!(
+            plain("\x1b[31mred\x1b[0m\tok\n50%\r100%\r\nwarning: x\r\n"),
+            "red ok\n100%\nwarning: x\n"
+        );
+        assert_eq!(plain("\x1b]0;title\x07done"), "done");
+    }
     use crate::testutil::{TempDir, repo_with_worktrees};
     use std::time::{Duration, SystemTime};
 

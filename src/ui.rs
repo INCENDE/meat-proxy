@@ -148,8 +148,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             let mut lines = vec![
                 Line::from(vec!["Remove worktree ".into(), w.name().bold(), "?".into()]),
                 Line::from(ellipsize_start(&tilde(&w.path), room).dim()),
-                Line::default(),
             ];
+            // What removing it means, set apart from the path.
+            lines.push(Line::default());
             if w.prunable {
                 lines.push(Line::from(
                     "Its folder is already gone; git forgets it too.",
@@ -173,6 +174,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             if let Some(e) = error {
                 lines.push(Line::default());
                 lines.push(format!("✗ {e}").red().into());
+            }
+            // Nothing to set apart: no blank lines in a row, or at the end.
+            lines.dedup_by(|b, a| a.width() == 0 && b.width() == 0);
+            if lines.last().is_some_and(|l| l.width() == 0) {
+                lines.pop();
             }
             push_too_soon(&mut lines, app);
             // Must match the keys accepted in `App::on_key`.
