@@ -189,10 +189,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 Line::from(vec!["Untrack ".into(), repo.name().bold(), "?".into()]),
                 Line::from("It leaves the sidebar; nothing on disk is deleted."),
             ];
-            if running_at(app, &repo.root)
-                || repo.worktrees.iter().any(|w| running_at(app, &w.path))
-            {
-                lines.push(Line::from("Its Claude sessions will be stopped."));
+            let mut paths: Vec<&Path> = repo.worktrees.iter().map(|w| w.path.as_path()).collect();
+            if !paths.contains(&repo.root.as_path()) {
+                paths.push(&repo.root);
+            }
+            match paths.iter().filter(|p| running_at(app, p)).count() {
+                0 => {}
+                1 => lines.push(Line::from("Its Claude session will be stopped.")),
+                n => lines.push(Line::from(format!(
+                    "Its {n} Claude sessions will be stopped."
+                ))),
             }
             push_too_soon(&mut lines, app);
             draw_popup(

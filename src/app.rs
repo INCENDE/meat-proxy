@@ -16,6 +16,7 @@ use ratatui::widgets::ListState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -287,6 +288,8 @@ fn counts_as_answer(key: &KeyEvent) -> bool {
 }
 
 struct CreateResult {
+    /// The repository it was created in.
+    root: PathBuf,
     prompt: String,
     result: anyhow::Result<PathBuf>,
     /// The repos as read after a successful creation.
@@ -333,6 +336,10 @@ pub struct App {
     mouse_held: Option<SessionId>,
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
+    /// Where the worktree being created goes, once its name is known:
+    /// git lists it before it's ready, and it stays out of the sidebar
+    /// until then.
+    creating_at: Arc<Mutex<Option<PathBuf>>>,
     /// Where the user was when the pending creation was submitted; `None`
     /// once they have typed into a Claude since.
     create_origin: Option<CreateOrigin>,
@@ -436,6 +443,7 @@ impl App {
             help_view: (0, 0),
             details: HashMap::new(),
             pending: None,
+            creating_at: Arc::default(),
             create_origin: None,
             return_to_pane: false,
             next_session_id: 1,
@@ -543,13 +551,16 @@ impl App {
         self.loaded_at = Some(loaded.at);
         let selected = self.selected_path();
         let repo_row = matches!(self.selected_row(), Some(Row::Repo(_)));
-        for new in loaded.repos {
+        let creating = self.creating_at.lock().unwrap().clone();
+        for mut new in loaded.repos {
+            new.worktrees.retain(|w| Some(&w.path) != creating.as_ref());
             if let Some(repo) = self.repos.iter_mut().find(|r| r.root == new.root) {
                 *repo = new;
             }
         }
         self.details.clear();
         self.rebuild_rows();
+        self.stop_orphans();
         if let Some(p) = selected {
             self.select_path_as(&p, repo_row);
         }
@@ -567,6 +578,29 @@ impl App {
             self.info(format!("{name} was removed meanwhile"));
         }
         self.ensure_focus_valid();
+    }
+
+    /// Stop the sessions of worktrees that git no longer lists (removed
+    /// outside meat-proxy), which no row could reach any more. Not while
+    /// a repository can't be read: its worktrees are unknown, not gone.
+    fn stop_orphans(&mut self) {
+        if self.repos.iter().any(|r| r.error.is_some()) {
+            return;
+        }
+        let orphans: Vec<PathBuf> = self
+            .sessions
+            .keys()
+            .filter(|p| self.find_worktree(p).is_none())
+            .cloned()
+            .collect();
+        for path in orphans {
+            if self.stop_session(&path) {
+                self.info(format!(
+                    "{} was removed outside meat-proxy · Claude stopped",
+                    path_name(&path)
+                ));
+            }
+        }
     }
 
     /// The (repo, worktree) indices of the worktree at `path`.
@@ -589,7 +623,8 @@ impl App {
             None => None,
             Some(Row::Worktree(r, w)) => {
                 let wt = &self.repos[r].worktrees[w];
-                if wt.prunable {
+                // A session started before the folder went stays reachable.
+                if wt.prunable && !self.sessions.contains_key(&wt.path) {
                     return Err("Its folder is missing · press d to clean it up".into());
                 }
                 Some(wt.path.clone())
@@ -993,6 +1028,11 @@ impl App {
                 let s = self.sessions.get_mut(&path).expect("found above");
                 s.state = State::Exited(info.clone());
                 s.activity = Activity::Idle;
+                // Nothing left to stop: its exit message says what happened.
+                if matches!(&self.mode, Mode::ConfirmStop { path: p } if *p == path) {
+                    self.mode = Mode::Normal;
+                }
+                let s = self.sessions.get_mut(&path).expect("found above");
                 if s.close_on_exit {
                     self.sessions.remove(&path);
                     // A removed worktree's message already says so.
@@ -1450,6 +1490,7 @@ impl App {
         };
         self.pending = None;
         self.busy = None;
+        *self.creating_at.lock().unwrap() = None;
         let origin = self.create_origin.take();
         match done.result {
             Ok(path) => {
@@ -1463,13 +1504,18 @@ impl App {
                 }
                 self.draft.clear();
                 let name = path_name(&path);
-                // Its repository was untracked meanwhile: a Claude there
-                // would run where no row could reach it.
                 if self.find_worktree(&path).is_none() {
-                    self.info(format!(
-                        "Created {name}, but its repository is no longer tracked · Claude not started"
-                    ));
-                    return Action::None;
+                    let Some(r) = self.find_repo(&done.root) else {
+                        // Untracked meanwhile: a Claude there would run
+                        // where no row could reach it.
+                        self.info(format!(
+                            "Created {name}, but its repository is no longer tracked · Claude not started"
+                        ));
+                        return Action::None;
+                    };
+                    // A newer read hid it while it was being created.
+                    self.repos[r] = Repo::load(done.root);
+                    self.rebuild_rows();
                 }
                 let session = Session::New(done.prompt);
                 if unmoved {
@@ -1509,11 +1555,14 @@ impl App {
         let name = self.repos[repo].name();
         self.busy = Some(format!("Naming and creating a worktree in {name}"));
         self.info("");
+        let creating_at = self.creating_at.clone();
         std::thread::spawn(move || {
-            let result = create_worktree(&root, &prompt);
+            let announce = |path: PathBuf| *creating_at.lock().unwrap() = Some(path);
+            let result = create_worktree(&root, &prompt, announce);
             // Read git here too, so the new row is there when it's shown.
             let loaded = (reload && result.is_ok()).then(|| load_all(roots));
             let _ = tx.send(CreateResult {
+                root,
                 prompt,
                 result,
                 loaded,
@@ -2230,22 +2279,31 @@ fn repo_root(path: &Path) -> Result<PathBuf, String> {
 }
 
 /// Runs on a background thread: name the task, then `git worktree add`.
-fn create_worktree(root: &Path, prompt: &str) -> anyhow::Result<PathBuf> {
+fn create_worktree(
+    root: &Path,
+    prompt: &str,
+    announce: impl FnOnce(PathBuf),
+) -> anyhow::Result<PathBuf> {
     let base = naming::generate(prompt, root);
-    create_named(root, prompt, &base, |name| {
-        config::worktree_path(root, name)
-    })
+    create_named(
+        root,
+        prompt,
+        &base,
+        |name| config::worktree_path(root, name),
+        announce,
+    )
 }
 
 /// Add a worktree named `base` (or `base-2`, … if taken) at `path_for(name)`.
 /// Returns its canonical path, as git lists it: sessions are keyed by the
 /// path rows show, and `MEAT_PROXY_WORKTREE_DIR` may be relative or go
-/// through a symlink.
+/// through a symlink. That path is `announce`d before git starts on it.
 fn create_named(
     root: &Path,
     prompt: &str,
     base: &str,
     path_for: impl Fn(&str) -> PathBuf,
+    announce: impl FnOnce(PathBuf),
 ) -> anyhow::Result<PathBuf> {
     let mut name = base.to_string();
     let mut n = 2;
@@ -2256,6 +2314,7 @@ fn create_named(
     let path = path_for(&name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
+        announce(std::fs::canonicalize(parent)?.join(&name));
     }
     git::add_worktree(root, &name, &path)?;
     git::set_branch_description(root, &name, prompt)?;
@@ -2779,6 +2838,18 @@ mod tests {
     }
 
     #[test]
+    fn stop_popup_closes_when_claude_exits_by_itself() {
+        let mut app = pane_app();
+        let (id, _rx) = add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(matches!(app.mode, Mode::ConfirmStop { .. }));
+        app.on_pty(PtyEvent::Exited(id, exit(0, None)));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.status.text, "Claude in a exited");
+    }
+
+    #[test]
     fn remove_failure_keeps_session() {
         let mut app = pane_app();
         add_fake(&mut app, &wt_a());
@@ -2837,6 +2908,7 @@ mod tests {
     fn finish_creation(app: &mut App, path: &str) {
         let (tx, rx) = mpsc::channel();
         tx.send(CreateResult {
+            root: PathBuf::from(ROOT),
             prompt: "do it".into(),
             result: Ok(PathBuf::from(path)),
             loaded: None,
@@ -3877,6 +3949,48 @@ mod tests {
     }
 
     #[test]
+    fn worktree_being_created_stays_out_of_the_sidebar() {
+        let tmp = TempDir::new("creating");
+        let root = repo_with_worktrees(tmp.path(), &["a", "b"]);
+        let (mut app, _rx) = git_app(&root);
+        let b = std::fs::canonicalize(tmp.path().join("wts/b")).unwrap();
+        *app.creating_at.lock().unwrap() = Some(b);
+        app.apply_loaded(load_all(vec![root.clone()]));
+        assert_eq!(names(&app), ["repo", "a"]);
+        *app.creating_at.lock().unwrap() = None;
+        app.apply_loaded(load_all(vec![root]));
+        assert_eq!(names(&app), ["repo", "a", "b"]);
+    }
+
+    #[test]
+    fn session_of_a_worktree_removed_outside_is_stopped() {
+        let tmp = TempDir::new("orphan");
+        let root = repo_with_worktrees(tmp.path(), &["a", "b"]);
+        let (mut app, _rx) = git_app(&root);
+        let a = app.repos[0].worktrees[1].path.clone();
+        let b = app.repos[0].worktrees[2].path.clone();
+        add_fake(&mut app, &a);
+        add_fake(&mut app, &b);
+        run_git(&root, &["worktree", "remove", a.to_str().unwrap()]);
+        app.apply_loaded(load_all(vec![root.clone()]));
+        assert_eq!(app.sessions[&a].state, State::Stopping);
+        assert!(app.sessions[&a].close_on_exit);
+        assert_eq!(app.sessions[&b].state, State::Running, "b untouched");
+        assert_eq!(
+            app.status.text,
+            "a was removed outside meat-proxy · Claude stopped"
+        );
+
+        // Its folder gone but git still listing it: still reachable.
+        std::fs::remove_dir_all(&b).unwrap();
+        app.apply_loaded(load_all(vec![root]));
+        assert!(app.repos[0].worktrees[1].prunable);
+        assert_eq!(app.sessions[&b].state, State::Running);
+        app.select_path(&b);
+        assert!(app.shown_session().is_some());
+    }
+
+    #[test]
     fn reload_runs_in_background_and_coalesces() {
         let tmp = TempDir::new("reload");
         let root = repo_with_worktrees(tmp.path(), &["a"]);
@@ -4119,8 +4233,11 @@ mod tests {
         std::fs::create_dir(tmp.path().join("real")).unwrap();
         std::os::unix::fs::symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
         let link = tmp.path().join("link");
-        let path = create_named(&root, "zap it", "zap", |n| link.join(n)).unwrap();
+        let announced = std::cell::RefCell::new(None);
+        let announce = |p| *announced.borrow_mut() = Some(p);
+        let path = create_named(&root, "zap it", "zap", |n| link.join(n), announce).unwrap();
         assert_eq!(path, tmp.path().join("real/zap"));
+        assert_eq!(announced.take(), Some(path.clone()), "as git lists it");
         let listed = git::list_worktrees(&root).unwrap();
         assert!(listed.iter().any(|w| w.path == path), "{listed:?}");
 
@@ -4131,6 +4248,7 @@ mod tests {
         app.pending = Some({
             let (tx, rx) = mpsc::channel();
             tx.send(CreateResult {
+                root: root.clone(),
                 prompt: "zap it".into(),
                 result: Ok(path.clone()),
                 loaded: Some(load_all(vec![root.clone()])),
@@ -4145,7 +4263,7 @@ mod tests {
         assert_eq!(app.focus, Focus::Pane);
 
         // A taken name gets a suffix.
-        let again = create_named(&root, "zap", "zap", |n| link.join(n)).unwrap();
+        let again = create_named(&root, "zap", "zap", |n| link.join(n), drop).unwrap();
         assert_eq!(again, tmp.path().join("real/zap-2"));
     }
 
@@ -4270,18 +4388,5 @@ mod tests {
         assert!(matches!(app.mode, Mode::Help), "the open popup is kept");
         assert!(app.status.is_error);
         assert_eq!(app.status.text, "Couldn't remove a: locked");
-    }
-
-    #[test]
-    fn stop_confirm_after_exit_says_closed() {
-        let mut app = pane_app();
-        let (id, _rx) = add_fake(&mut app, &wt_a());
-        app.list.select(Some(2));
-        app.on_key(key(KeyCode::Char('x')));
-        app.on_pty(PtyEvent::Exited(id, exit(0, None)));
-        assert!(matches!(app.mode, Mode::ConfirmStop { .. }));
-        app.on_key(key(KeyCode::Char('y')));
-        assert_eq!(app.status.text, "Claude had exited · closed");
-        assert!(app.sessions.is_empty());
     }
 }
