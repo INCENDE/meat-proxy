@@ -146,7 +146,17 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             // The path stays on one line, losing its start first.
             let room = usize::from(popup_width(f.area().width).saturating_sub(POPUP_CHROME));
             let mut lines = vec![
-                Line::from(vec!["Remove worktree ".into(), w.name().bold(), "?".into()]),
+                // A missing folder's row is cleaned up (as the details say).
+                Line::from(vec![
+                    if w.prunable {
+                        "Clean up "
+                    } else {
+                        "Remove worktree "
+                    }
+                    .into(),
+                    w.name().bold(),
+                    "?".into(),
+                ]),
                 Line::from(ellipsize_start(&tilde(&w.path), room).dim()),
             ];
             // What removing it means, set apart from the path.
@@ -168,6 +178,15 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     Style::new().yellow(),
                 ));
             }
+            if w.unkept {
+                lines.push(Line::styled(
+                    format!(
+                        "⚠ HEAD {} is on no branch: its commits will be lost.",
+                        w.head
+                    ),
+                    Style::new().yellow(),
+                ));
+            }
             if running_at(app, &w.path) {
                 lines.push(Line::from("Its Claude session will be stopped."));
             }
@@ -184,8 +203,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             // Must match the keys accepted in `App::on_key`.
             let hint: &[(&str, &str)] = if w.is_dirty() {
                 &[("f", "discard changes & remove"), CANCEL]
+            } else if w.unkept {
+                &[("f", "lose its commits & remove"), CANCEL]
             } else if error.is_some() {
                 &[("y", "remove"), ("f", "discard changes & remove"), CANCEL]
+            } else if w.prunable {
+                &[("y", "clean up"), CANCEL]
             } else {
                 &[("y", "remove"), CANCEL]
             };
@@ -938,13 +961,21 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     .areas(inner);
     f.render_widget(text, text_area);
     if cut && text_area.height > 0 {
-        let last = Rect {
+        let mut last = Rect {
             y: text_area.bottom() - 1,
             height: 1,
             ..text_area
         };
-        let more = text_height - text_area.height + 1;
+        let mut more = text_height - text_area.height + 1;
         f.render_widget(Clear, last);
+        // Right under the text it cuts, not after a paragraph's blank line.
+        let blank = |f: &mut Frame, y: u16| {
+            (last.x..last.right()).all(|x| f.buffer_mut()[(x, y)].symbol() == " ")
+        };
+        if last.y > text_area.y && blank(f, last.y - 1) {
+            last.y -= 1;
+            more += 1;
+        }
         f.render_widget(
             Paragraph::new(format!("… {}", count(usize::from(more), "more line")).dim()),
             last,
@@ -1361,6 +1392,7 @@ mod tests {
             locked: false,
             prunable: false,
             changed: Some(0),
+            unkept: false,
         };
         let mut app = App::with_repos(vec![Repo {
             root: PathBuf::from("/nonexistent/repo"),
@@ -1923,6 +1955,35 @@ mod tests {
             "{all}"
         );
         assert!(!all.contains("o open"), "{all}");
+    }
+
+    #[test]
+    fn cut_prompt_note_sits_right_under_the_text() {
+        let mut app = app_with_session(b"");
+        app.sessions.clear();
+        // Cut just after a paragraph's blank line.
+        let prompt = (1..=30)
+            .map(|i| {
+                if i % 3 == 0 {
+                    String::new()
+                } else {
+                    format!("line {i}")
+                }
+            })
+            .collect::<Vec<_>>();
+        app.set_prompt(Path::new(WT), &prompt.join("\n"));
+        for h in 16..24 {
+            let rows = render(&mut app, 100, h);
+            let all = rows.join("\n");
+            let more = rows
+                .iter()
+                .position(|r| r.contains("more line"))
+                .expect(&all);
+            // The same columns of the row above, in the details pane.
+            let col = rows[more].chars().position(|c| c == '…').unwrap();
+            let above: String = rows[more - 1].chars().skip(col).take(20).collect();
+            assert!(!above.trim().is_empty(), "{all}");
+        }
     }
 
     #[test]

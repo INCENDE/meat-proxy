@@ -1855,19 +1855,24 @@ impl App {
                     self.info(format!("{} was removed meanwhile", path_name(&path)));
                     return Action::None;
                 };
-                // With uncommitted changes only `f` (discard & remove) is
+                // When removing loses work only `f` (discard & remove) is
                 // offered; on a clean worktree `f` is a fallback after a
                 // failed `y`.
-                let dirty = self.repos[r].worktrees[w].is_dirty();
-                let keys = if dirty || failed { "yf" } else { "y" };
+                let wt = &self.repos[r].worktrees[w];
+                let (dirty, at_risk) = (wt.is_dirty(), wt.at_risk());
+                let keys = if at_risk || failed { "yf" } else { "y" };
                 match self.answer(&key, keys) {
                     Answer::TooSoon(c) => self.too_soon = Some(c),
                     // `y` is the reflex key: explain rather than cancel.
-                    Answer::Confirm('y') if dirty => self.mode = Mode::ConfirmRemove {
+                    Answer::Confirm('y') if at_risk => self.mode = Mode::ConfirmRemove {
                         path,
                         error: Some(
-                            "It has uncommitted changes. Press f to discard them and remove it."
-                                .into(),
+                            if dirty {
+                                "It has uncommitted changes. Press f to discard them and remove it."
+                            } else {
+                                "Its commits are on no branch. Press f to lose them and remove it."
+                            }
+                            .into(),
                         ),
                         removing: false,
                     },
@@ -2067,16 +2072,26 @@ impl App {
                 if waiting {
                     self.mode = Mode::Normal;
                 }
-                let kept = match self.find_worktree(path) {
-                    Some((r, w)) if self.repos[r].worktrees[w].branch.is_none() => "",
-                    _ => " · branch kept",
+                let (done, kept) = match self.find_worktree(path) {
+                    Some((r, w)) => {
+                        let wt = &self.repos[r].worktrees[w];
+                        (
+                            if wt.prunable { "Cleaned up" } else { "Removed" },
+                            if wt.branch.is_some() {
+                                " · branch kept"
+                            } else {
+                                ""
+                            },
+                        )
+                    }
+                    None => ("Removed", " · branch kept"),
                 };
                 let stopped = if self.stop_session(path) {
                     " · Claude stopped"
                 } else {
                     ""
                 };
-                self.info(format!("Removed {name}{kept}{stopped}"));
+                self.info(format!("{done} {name}{kept}{stopped}"));
                 // Drop the row now; git is re-read in the background.
                 if let Some((r, w)) = self.find_worktree(path) {
                     let selected = self.selected_path().as_deref() == Some(path);
@@ -2622,6 +2637,7 @@ mod tests {
             locked: false,
             prunable: false,
             changed: Some(2),
+            unkept: false,
         });
         app.mode = Mode::ConfirmRemove {
             path: PathBuf::from("/nonexistent/repo.worktrees/x"),
@@ -2657,6 +2673,7 @@ mod tests {
             locked: false,
             prunable: false,
             changed: Some(0),
+            unkept: false,
         }
     }
 
@@ -4304,6 +4321,41 @@ mod tests {
         let path = app.selected_path().unwrap();
         app.after_remove(&path, Ok(()));
         assert_eq!(app.status.text, "Removed d");
+    }
+
+    #[test]
+    fn detached_commits_on_no_branch_need_f_to_remove() {
+        let tmp = TempDir::new("unkept");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let d = tmp.path().join("wts/d");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                d.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        run_git(&d, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        let (mut app, _rx) = git_app(&root);
+        app.confirm_guard = Duration::ZERO;
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("is on no branch: its commits will be lost"),
+            "{shown}"
+        );
+        assert!(shown.contains("f lose its commits & remove"), "{shown}");
+        app.on_key(key(KeyCode::Char('y')));
+        let Mode::ConfirmRemove { error, .. } = &app.mode else {
+            panic!("y doesn't remove it")
+        };
+        assert!(error.as_deref().unwrap().contains("on no branch"));
+        assert!(d.exists());
     }
 
     /// Rows: 0 repo, 1 main, 2 a, 3 b, 4 c. Opens the remove popup on

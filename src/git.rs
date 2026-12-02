@@ -16,6 +16,9 @@ pub struct Worktree {
     pub prunable: bool,
     /// Number of changed files, filled in by the caller (`None` if unknown).
     pub changed: Option<usize>,
+    /// Detached on a commit no branch or tag holds: removing the worktree
+    /// loses its commits.
+    pub unkept: bool,
 }
 
 impl Worktree {
@@ -29,6 +32,11 @@ impl Worktree {
     /// Has uncommitted changes (as of the last refresh).
     pub fn is_dirty(&self) -> bool {
         self.changed.is_some_and(|n| n > 0)
+    }
+
+    /// Removing it loses work: uncommitted changes, or commits only it has.
+    pub fn at_risk(&self) -> bool {
+        self.is_dirty() || self.unkept
     }
 }
 
@@ -132,6 +140,7 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>> {
     for block in out.split("\n\n") {
         let mut wt: Option<Worktree> = None;
         let mut bare = false;
+        let mut head = "";
         for line in block.lines() {
             let (key, value) = line.split_once(' ').unwrap_or((line, ""));
             match key {
@@ -144,12 +153,14 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>> {
                         locked: false,
                         prunable: false,
                         changed: None,
+                        unkept: false,
                     })
                 }
                 "HEAD" => {
                     if let Some(w) = wt.as_mut() {
                         w.head = value.chars().take(8).collect();
                     }
+                    head = value;
                 }
                 "branch" => {
                     if let Some(w) = wt.as_mut() {
@@ -162,13 +173,32 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>> {
                 _ => {}
             }
         }
-        if let Some(w) = wt
+        if let Some(mut w) = wt
             && !bare
         {
+            if w.branch.is_none() && !head.is_empty() {
+                w.unkept = !held_by_a_ref(repo, head);
+            }
             result.push(w);
         }
     }
     Ok(result)
+}
+
+/// Whether a branch, tag or remote branch holds `commit`. Unknown counts
+/// as held: it only decides whether to warn.
+fn held_by_a_ref(repo: &Path, commit: &str) -> bool {
+    git(
+        repo,
+        &[
+            "for-each-ref",
+            "--contains",
+            commit,
+            "--count=1",
+            "--format=x",
+        ],
+    )
+    .map_or(true, |out| !out.trim().is_empty())
 }
 
 pub fn branch_exists(repo: &Path, branch: &str) -> bool {
