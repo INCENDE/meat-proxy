@@ -677,14 +677,19 @@ impl App {
             match error {
                 // Our own removal failed half-way: git forgot it, but
                 // (some of) its folder is left.
-                Some(e) if path.exists() => {
+                Some(e) if path.exists() && !self.popup_explained => {
                     let e = format!("Removed {name} from git, but its folder is left: {e}");
                     self.mode = Mode::Normal;
                     self.error(e);
                 }
                 _ => {
+                    let text = if path.exists() {
+                        format!("{name} was removed from git meanwhile; its folder is still there")
+                    } else {
+                        format!("{name} was removed meanwhile")
+                    };
                     self.mode = Mode::Normal;
-                    self.info(format!("{name} was removed meanwhile"));
+                    self.info(text);
                 }
             }
         }
@@ -4892,6 +4897,30 @@ mod tests {
         let s = screen(&mut app);
         assert!(!s.contains("loses work"), "{s}");
         assert!(s.contains("changed since it opened"), "{s}");
+    }
+
+    #[test]
+    fn git_forgetting_a_worktree_under_our_explanation_isnt_our_removal() {
+        let tmp = TempDir::new("popforgot");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        run_git(&root, &["worktree", "lock", a.to_str().unwrap()]);
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::ZERO;
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(screen(&mut app).contains("It's locked: press f"));
+        // Git forgets it outside; its folder stays.
+        std::fs::remove_dir_all(root.join(".git/worktrees/a")).unwrap();
+        app.request_reload();
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(
+            app.status.text,
+            "a was removed from git meanwhile; its folder is still there"
+        );
     }
 
     #[test]

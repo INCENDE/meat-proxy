@@ -219,7 +219,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             if let Some(e) = error {
                 lines.push(Line::default());
                 lines.push(format!("✗ {e}").red().into());
-            } else if app.popup_changed {
+            }
+            if app.popup_changed {
                 lines.push(Line::default());
                 lines.push(Line::styled(
                     "↻ This changed since it opened; read it again.",
@@ -802,7 +803,11 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     if let State::Exited(info) = &s.state {
-        let keys = [("⏎", "restart"), ("x", "close")];
+        let keys: &[(&str, &str)] = if focused {
+            &[("⏎", "restart"), ("x", "close"), ("esc", "sidebar")]
+        } else {
+            &[("⏎", "restart"), ("x", "close")]
+        };
         // Claude clears its screen when it exits normally: rather than an
         // empty pane, say what happened, with the keys underneath.
         if screen.contents().trim().is_empty() {
@@ -810,7 +815,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
             let lines = vec![
                 Line::from(Span::styled(format!("{glyph} Claude {label}"), style)),
                 Line::default(),
-                hint_line(&keys, false),
+                hint_line(keys, false),
             ];
             let y = inner.y + inner.height.saturating_sub(lines.len() as u16) / 2;
             let area = Rect {
@@ -834,7 +839,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
             Style::new().on_red().white()
         };
         // Patched onto each span, whose own colour would otherwise win.
-        let mut banner = hint_line(&keys, true);
+        let mut banner = hint_line(keys, true);
         for span in &mut banner.spans {
             span.style = span.style.patch(style);
         }
@@ -890,7 +895,10 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
         None => {}
         Some(Row::Repo(r)) => {
             let repo = &app.repos[r];
-            lines.push(Line::from(repo.name().bold().fg(ACCENT)));
+            let room = usize::from(block.inner(area).width);
+            lines.push(Line::from(
+                ellipsize_end(&repo.name(), room).bold().fg(ACCENT),
+            ));
             lines.push(Line::default());
             lines.push(Line::from(vec![label("path"), path(&repo.root)]));
             lines.push(Line::from(vec![
@@ -917,7 +925,10 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
         Some(Row::Worktree(r, w)) => {
             let wt = app.repos[r].worktrees[w].clone();
             let d = app.details(r, w);
-            lines.push(Line::from(wt.name().bold().fg(ACCENT)));
+            let room = usize::from(block.inner(area).width);
+            lines.push(Line::from(
+                ellipsize_name(&wt.name(), room).bold().fg(ACCENT),
+            ));
             lines.push(Line::default());
             lines.push(Line::from(vec![
                 label("branch"),
@@ -1217,7 +1228,9 @@ const POPUP_CHROME: u16 = 4;
 fn popup_width(screen_width: u16) -> u16 {
     // Wide enough for a worktree's path on most screens; popups are
     // only as wide as their lines (see `popup_fit_width`).
-    screen_width.saturating_sub(2).min(96)
+    // A margin keeps it off the panels' borders, where there's room.
+    let margin = if screen_width >= 70 { 6 } else { 2 };
+    screen_width.saturating_sub(margin).min(96)
 }
 
 /// The width of a popup for `lines` and `hint`, on a screen
