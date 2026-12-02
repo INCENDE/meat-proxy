@@ -181,11 +181,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             if let Some(branch) = &w.branch {
                 lines.push(Line::from(format!("Branch {branch} is kept.")));
             }
-            if let Some(n) = w.changed.filter(|&n| n > 0) {
+            if w.is_dirty() {
                 lines.push(Line::styled(
                     format!(
                         "⚠ Its uncommitted changes ({}) will be lost for good.",
-                        count(n, "file")
+                        w.changes_text()
                     ),
                     Style::new().yellow(),
                 ));
@@ -911,7 +911,10 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             let changes = match wt.changed {
                 _ if wt.prunable => Span::styled("folder missing", Style::new().dim()),
                 Some(0) => Span::styled("clean", Style::new().green()),
-                Some(n) => Span::styled(count(n, "changed file"), Style::new().yellow()),
+                Some(_) => Span::styled(
+                    format!("{} changed", wt.changes_text()),
+                    Style::new().yellow(),
+                ),
                 None => Span::styled("unknown", Style::new().red()),
             };
             lines.push(Line::from(vec![label("status"), changes]));

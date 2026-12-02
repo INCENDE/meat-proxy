@@ -2160,6 +2160,10 @@ impl App {
             Err(e) => {
                 let msg = format!("{e:#}");
                 let unkept = e.downcast_ref::<git::Unkept>().map(|u| u.0.clone());
+                // Whether the popup already warned of a HEAD on no branch.
+                let warned = self
+                    .find_worktree(path)
+                    .is_some_and(|(r, w)| self.repos[r].worktrees[w].unkept);
                 if let Some(head) = &unkept
                     && let Some((r, w)) = self.find_worktree(path)
                 {
@@ -2173,8 +2177,10 @@ impl App {
                 // popup's warnings, its f and the details catch up.
                 self.details.remove(path);
                 self.request_reload();
-                let error = if unkept.is_some() {
+                let error = if unkept.is_some() && warned {
                     "Its HEAD on no branch moved since this opened.".into()
+                } else if unkept.is_some() {
+                    "It has new commits on no branch.".into()
                 } else if e.downcast_ref::<git::NewChanges>().is_some()
                     || msg.contains("contains modified or untracked files")
                 {
@@ -4648,16 +4654,20 @@ mod tests {
         std::fs::write(a.join("new.txt"), "x").unwrap();
         std::fs::create_dir(a.join("out")).unwrap();
         std::fs::write(a.join("out/1"), "x").unwrap();
+        // A name git would quote.
+        std::fs::create_dir(a.join("my dir")).unwrap();
+        std::fs::write(a.join("my dir/1"), "x").unwrap();
         let (app, _rx) = git_app(&root);
         let wt = &app.repos[0].worktrees[1];
         assert_eq!(
             wt.changed,
-            Some(2),
+            Some(3),
             "an untracked folder counts once, as in git"
         );
+        assert_eq!(wt.changes_text(), "1 file and 2 untracked folders");
         let listed = wt.losing();
-        // Its Claude stages one, and adds to the untracked folder.
-        run_git(&a, &["add", "new.txt"]);
+        // Its Claude stages some, and adds to an untracked folder.
+        run_git(&a, &["add", "new.txt", "my dir/1"]);
         std::fs::write(a.join("out/2"), "x").unwrap();
         git::remove_worktree(&root, &wt.path, Some(listed)).unwrap();
         assert!(!a.exists());
@@ -4718,6 +4728,14 @@ mod tests {
         );
         assert!(d.exists());
         app.after_remove(&path, result);
+        let Mode::ConfirmRemove { error, .. } = &app.mode else {
+            panic!()
+        };
+        assert_eq!(
+            error.as_deref(),
+            Some("It has new commits on no branch."),
+            "it never warned of a HEAD on no branch"
+        );
         let shown = screen(&mut app);
         assert!(
             shown.contains("is on no branch: its commits will be lost"),

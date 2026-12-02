@@ -37,7 +37,8 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   it doesn't rest on colour). `⊘` is prunable: its folder is gone
   ("missing"; press `d` to clean it up, which makes git forget it, and a
   detached one's commits that no branch holds).
-  `+N` after a name is its number of changed files. `✗` always means an
+  `+N` after a name is its number of changes (changed files, and
+  untracked folders counted once, as `git status` lists them). `✗` always means an
   error: after a repository's name, git couldn't read it (the details pane
   says why). A worktree with a Claude session shows that session's badge
   (below) in place of these icons, so each row has one icon. The help (`?`)

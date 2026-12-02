@@ -36,6 +36,24 @@ impl Worktree {
         self.changed.is_some_and(|n| n > 0)
     }
 
+    /// Its changes in words: files, and untracked folders (whose files
+    /// git doesn't count one by one).
+    pub fn changes_text(&self) -> String {
+        let n = self.changed.unwrap_or(0);
+        let folders = self.changes.iter().filter(|c| c.ends_with('/')).count();
+        let files = n.saturating_sub(folders);
+        let plural = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+        match (files, folders) {
+            (_, 0) => plural(files, "file"),
+            (0, _) => plural(folders, "untracked folder"),
+            _ => format!(
+                "{} and {}",
+                plural(files, "file"),
+                plural(folders, "untracked folder")
+            ),
+        }
+    }
+
     /// Removing it loses work: uncommitted changes, or commits only it has.
     pub fn at_risk(&self) -> bool {
         self.is_dirty() || self.unkept
@@ -378,14 +396,22 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Resul
 /// refreshed stat info) under a Claude session running `git add` or
 /// `git commit` there.
 pub fn changes(path: &Path) -> Result<Vec<String>> {
-    Ok(
-        git(path, &["--no-optional-locks", "status", "--porcelain"])?
-            .lines()
-            // "XY path", or "XY old -> new" for a rename.
-            .filter_map(|l| l.get(3..))
-            .map(|p| p.rsplit(" -> ").next().unwrap_or(p).to_string())
-            .collect(),
-    )
+    // NUL-separated, so paths come as they are, unquoted.
+    let out = git(
+        path,
+        &["--no-optional-locks", "status", "--porcelain", "-z"],
+    )?;
+    let mut entries = out.split('\0').filter(|e| !e.is_empty());
+    let mut paths = vec![];
+    while let Some(entry) = entries.next() {
+        // "XY path"; a rename or copy is followed by its old path.
+        let (xy, path) = (entry.get(..2).unwrap_or(""), entry.get(3..).unwrap_or(""));
+        if xy.contains(['R', 'C']) {
+            entries.next();
+        }
+        paths.push(path.to_string());
+    }
+    Ok(paths)
 }
 
 /// The prompt a worktree was created with is stored as the git branch
