@@ -143,7 +143,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 return;
             };
             let w = &app.repos[r].worktrees[wi];
-            let branch = w.branch.as_deref().unwrap_or("(detached)");
             // The path stays on one line, losing its start first.
             let room = usize::from(popup_width(f.area().width).saturating_sub(POPUP_CHROME));
             let mut lines = vec![
@@ -156,7 +155,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     "Its folder is already gone; git forgets it too.",
                 ));
             }
-            lines.push(Line::from(format!("Branch {branch} is kept.")));
+            if let Some(branch) = &w.branch {
+                lines.push(Line::from(format!("Branch {branch} is kept.")));
+            }
             if let Some(n) = w.changed.filter(|&n| n > 0) {
                 lines.push(Line::styled(
                     format!(
@@ -292,7 +293,7 @@ const PROMPT_KEYS: &[(&str, &str)] = &[
 const PANE_KEYS: &[(&str, &str)] = &[
     ("⌥J  ⌥K", "next / previous worktree, past repo rows"),
     ("⌥⇧J  ⌥⇧K", "next / previous repository"),
-    ("⌥ + key", "g G l n x d a r ? q, as in the list"),
+    ("⌥ + key", "g G n x d a r ? q, as in the list"),
     ("⌥H  {key}", "back to the sidebar"),
     ("⇧⏎  ⌥⏎  \\⏎", "newline (⌃⏎ arrives as ⏎)"),
     ("⇧PgUp PgDn", "scroll back · forward (or the wheel)"),

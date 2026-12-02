@@ -496,6 +496,13 @@ impl App {
     }
 
     /// An error about the session at `path`, cleared when it's restarted.
+    /// A message about how the session at `path` ended, which restarting
+    /// it clears.
+    fn session_info(&mut self, path: &Path, text: impl Into<String>) {
+        self.info(text);
+        self.status.about = Some(path.to_path_buf());
+    }
+
     fn session_error(&mut self, path: &Path, text: impl Into<String>) {
         self.error(text);
         self.status.about = Some(path.to_path_buf());
@@ -1059,10 +1066,10 @@ impl App {
                     self.sessions.remove(&path);
                     // A removed worktree's message already says so.
                     if self.find_worktree(&path).is_some() {
-                        self.info(format!("Stopped Claude in {name}"));
+                        self.session_info(&path, format!("Stopped Claude in {name}"));
                     }
                 } else if info.success {
-                    self.info(format!("Claude in {name} exited"));
+                    self.session_info(&path, format!("Claude in {name} exited"));
                     if shown == Some(id) && focused {
                         self.set_focus(Focus::Sidebar);
                     }
@@ -2058,12 +2065,16 @@ impl App {
                 if waiting {
                     self.mode = Mode::Normal;
                 }
+                let kept = match self.find_worktree(path) {
+                    Some((r, w)) if self.repos[r].worktrees[w].branch.is_none() => "",
+                    _ => " · branch kept",
+                };
                 let stopped = if self.stop_session(path) {
                     " · Claude stopped"
                 } else {
                     ""
                 };
-                self.info(format!("Removed {name} · branch kept{stopped}"));
+                self.info(format!("Removed {name}{kept}{stopped}"));
                 // Drop the row now; git is re-read in the background.
                 if let Some((r, w)) = self.find_worktree(path) {
                     let selected = self.selected_path().as_deref() == Some(path);
@@ -2366,8 +2377,11 @@ fn create_named(
     }
     let path = path_for(&name);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        announce(std::fs::canonicalize(parent)?.join(&name));
+        use anyhow::Context;
+        std::fs::create_dir_all(parent)
+            .and_then(|()| std::fs::canonicalize(parent))
+            .map(|parent| announce(parent.join(&name)))
+            .with_context(|| format!("couldn't make {}", tilde(parent)))?;
     }
     // Neither existed before: if both do now, git made the worktree.
     let warning = match git::add_worktree(root, &name, &path) {
@@ -4237,6 +4251,34 @@ mod tests {
             .collect()
     }
 
+    #[test]
+    fn removing_a_detached_worktree_mentions_no_branch() {
+        let tmp = TempDir::new("detached");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let d = tmp.path().join("wts/d");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                d.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        let (mut app, _rx) = git_app(&root);
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.mode, Mode::ConfirmRemove { .. }));
+        let shown = screen(&mut app);
+        assert!(shown.contains("Remove worktree d?"), "{shown}");
+        assert!(!shown.contains("Branch"), "{shown}");
+        let path = app.selected_path().unwrap();
+        app.after_remove(&path, Ok(()));
+        assert_eq!(app.status.text, "Removed d");
+    }
+
     /// Rows: 0 repo, 1 main, 2 a, 3 b, 4 c. Opens the remove popup on
     /// `row`, then removes `a` behind the app's back and reloads.
     fn popup_then_external_remove(row: usize) -> (TempDir, App, Receiver<AppEvent>) {
@@ -4353,12 +4395,22 @@ mod tests {
         assert_eq!(spawned.lock().unwrap().len(), 2, "restarted");
         assert_eq!(app.status.text, "");
 
+        // So does a clean exit's message, restarted from the sidebar.
+        let id = app.sessions[&wt_a()].id;
+        app.on_pty(PtyEvent::Exited(id, exit(0, None)));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.status.text, "Claude in a exited");
+        burst(&mut app, "\r");
+        assert_eq!(spawned.lock().unwrap().len(), 3, "restarted");
+        assert_eq!(app.status.text, "");
+        app.set_focus(Focus::Pane);
+
         // An error about another session stays.
         let id = app.sessions[&wt_a()].id;
         app.on_pty(PtyEvent::Exited(id, exit(0, Some("Killed"))));
         app.session_error(Path::new("/nonexistent/repo.worktrees/b"), "b failed");
         burst(&mut app, "\r");
-        assert_eq!(spawned.lock().unwrap().len(), 3, "restarted");
+        assert_eq!(spawned.lock().unwrap().len(), 4, "restarted");
         assert_eq!(app.status.text, "b failed");
     }
 

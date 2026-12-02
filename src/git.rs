@@ -64,10 +64,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Resolve any path inside a repository (or one of its worktrees) to the
-/// root of the main worktree, so all worktrees group under one repository.
 /// `text` without terminal escape sequences (a hook's colours) or other
-/// control characters; tabs become spaces.
+/// control characters; tabs become spaces and a carriage return (a
+/// progress line redrawn) starts a new line.
 fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -93,7 +92,7 @@ fn plain(text: &str) -> String {
                 _ => {}
             },
             '\t' => out.push(' '),
-            '\n' => out.push('\n'),
+            '\n' | '\r' => out.push('\n'),
             c if c.is_control() => {}
             c => out.push(c),
         }
@@ -101,6 +100,8 @@ fn plain(text: &str) -> String {
     out
 }
 
+/// Resolve any path inside a repository (or one of its worktrees) to the
+/// root of the main worktree, so all worktrees group under one repository.
 pub fn repo_root(path: &Path) -> Result<PathBuf> {
     let common = git(
         path,
