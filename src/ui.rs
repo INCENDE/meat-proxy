@@ -909,6 +909,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 lines.push(Line::from(vec![label("commit"), value(c)]));
             }
             let changes = match wt.changed {
+                _ if wt.prunable => Span::styled("folder missing", Style::new().dim()),
                 Some(0) => Span::styled("clean", Style::new().green()),
                 Some(n) => Span::styled(count(n, "changed file"), Style::new().yellow()),
                 None => Span::styled("unknown", Style::new().red()),
@@ -920,9 +921,6 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             }
             if wt.locked {
                 flags.push("locked");
-            }
-            if wt.prunable {
-                flags.push("prunable (folder missing)");
             }
             if wt.unkept {
                 flags.push("commits on no branch");

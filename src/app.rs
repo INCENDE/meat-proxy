@@ -1889,8 +1889,9 @@ impl App {
                     }
                     Answer::Confirm(c) => self.remove_worktree(&path, c == 'f'),
                     Answer::Cancel => {
+                        let verb = self.repos[r].worktrees[w].remove_verb();
                         self.mode = Mode::Normal;
-                        self.info(format!("Didn't remove {}", path_name(&path)));
+                        self.info(format!("Didn't {verb} {}", path_name(&path)));
                     }
                 }
             }
@@ -4416,6 +4417,38 @@ mod tests {
         );
         assert!(shown.contains("f discard changes & remove"), "{shown}");
         assert!(!shown.contains("y remove"), "{shown}");
+    }
+
+    #[test]
+    fn a_missing_detached_worktrees_commits_on_no_branch_need_f() {
+        let tmp = TempDir::new("missingunkept");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let d = tmp.path().join("wts/d");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                d.to_str().unwrap(),
+                "HEAD",
+            ],
+        );
+        run_git(&d, &["commit", "-q", "--allow-empty", "-m", "only here"]);
+        std::fs::remove_dir_all(&d).unwrap();
+        let (mut app, _rx) = git_app(&root);
+        let wt = &app.repos[0].worktrees[1];
+        assert!(wt.prunable && wt.unkept);
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("is on no branch: its commits will be lost"),
+            "{shown}"
+        );
+        assert!(shown.contains("f lose its commits & clean up"), "{shown}");
+        assert!(!shown.contains("y clean up"), "{shown}");
     }
 
     #[test]

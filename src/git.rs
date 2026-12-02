@@ -239,7 +239,9 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>> {
             if !w.path.exists() {
                 w.prunable = true;
             }
-            if w.branch.is_none() && !head.is_empty() && !w.prunable {
+            // Needs only the repository, not the folder: a missing one's
+            // commits are lost on clean-up just the same.
+            if w.branch.is_none() && !head.is_empty() {
                 w.unkept = !held_by_a_ref(repo, head);
             }
             result.push(w);
