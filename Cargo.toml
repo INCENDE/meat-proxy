@@ -10,6 +10,7 @@ anyhow = "1.0.105"
 portable-pty = "0.9"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
 tui-term = "0.3.4"
+unicode-segmentation = "1.13"
 unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]

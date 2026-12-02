@@ -1,11 +1,13 @@
-//! A text being typed into a popup, with a cursor that moves through it.
+//! A text being typed into a popup, with a cursor that moves through it
+//! a grapheme at a time, so it never stops inside one.
 //!
 //! The input wraps its own text into rows (see `rows`), so the box draws
 //! exactly those rows and ↑/↓ move between them as they appear on screen.
 
 use std::cell::Cell;
 use std::ops::Range;
-use unicode_width::UnicodeWidthChar;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 /// The text and where the cursor is in it: a byte offset, always on a
 /// character boundary.
@@ -22,6 +24,10 @@ pub struct TextInput {
 struct View {
     cols: usize,
     scroll: usize,
+    /// The column ↑/↓ aim for, and the cursor position it holds at: kept
+    /// while only ↑/↓ move the cursor, so passing a short row doesn't
+    /// lose it.
+    goal: Option<(usize, usize)>,
 }
 
 /// One row on screen: the bytes of the text it shows, and whether its line
@@ -32,8 +38,10 @@ pub struct Row {
     pub last: bool,
 }
 
-fn width(c: char) -> usize {
-    c.width().unwrap_or(0)
+/// Columns a grapheme (a character as it's seen, such as ⚠️, an emoji
+/// with its variation selector) takes on screen.
+fn width(g: &str) -> usize {
+    g.width()
 }
 
 impl TextInput {
@@ -77,18 +85,18 @@ impl TextInput {
         self.cursor += s.len();
     }
 
-    /// Delete the character before the cursor.
+    /// Delete the grapheme before the cursor.
     pub fn backspace(&mut self) {
-        if let Some(c) = self.split().0.chars().next_back() {
-            self.cursor -= c.len_utf8();
-            self.text.remove(self.cursor);
-        }
+        let end = self.cursor;
+        self.left();
+        self.text.replace_range(self.cursor..end, "");
     }
 
-    /// Delete the character under the cursor.
+    /// Delete the grapheme under the cursor.
     pub fn delete(&mut self) {
-        if self.cursor < self.text.len() {
-            self.text.remove(self.cursor);
+        if let Some(g) = self.split().1.graphemes(true).next() {
+            let end = self.cursor + g.len();
+            self.text.replace_range(self.cursor..end, "");
         }
     }
 
@@ -115,14 +123,14 @@ impl TextInput {
     }
 
     pub fn left(&mut self) {
-        if let Some(c) = self.split().0.chars().next_back() {
-            self.cursor -= c.len_utf8();
+        if let Some(g) = self.split().0.graphemes(true).next_back() {
+            self.cursor -= g.len();
         }
     }
 
     pub fn right(&mut self) {
-        if let Some(c) = self.split().1.chars().next() {
-            self.cursor += c.len_utf8();
+        if let Some(g) = self.split().1.graphemes(true).next() {
+            self.cursor += g.len();
         }
     }
 
@@ -156,15 +164,15 @@ impl TextInput {
                 // Just after the last space, where the row can break.
                 let mut space = None;
                 let mut end = line_end;
-                for (i, c) in self.text[start..line_end].char_indices() {
+                for (i, g) in self.text[start..line_end].grapheme_indices(true) {
                     let i = start + i;
-                    let w = width(c);
+                    let w = width(g);
                     if used + w > cols && i > start {
-                        end = if c == ' ' { i + 1 } else { space.unwrap_or(i) };
+                        end = if g == " " { i + 1 } else { space.unwrap_or(i) };
                         break;
                     }
                     used += w;
-                    if c == ' ' {
+                    if g == " " {
                         space = Some(i + 1);
                     }
                 }
@@ -194,7 +202,7 @@ impl TextInput {
             .position(|row| p < row.range.end || (p == row.range.end && row.last))
             .unwrap_or(rows.len().saturating_sub(1));
         let start = rows.get(r).map_or(0, |row| row.range.start);
-        let col = self.text[start..p].chars().map(width).sum();
+        let col = self.text[start..p].graphemes(true).map(width).sum();
         (r, col)
     }
 
@@ -210,7 +218,11 @@ impl TextInput {
             scroll = row + 1 - height;
         }
         scroll = scroll.min(rows.len().saturating_sub(height));
-        self.view.set(View { cols, scroll });
+        self.view.set(View {
+            cols,
+            scroll,
+            ..self.view.get()
+        });
         scroll
     }
 
@@ -224,28 +236,36 @@ impl TextInput {
         };
         let rows = self.rows(cols);
         let (r, col) = self.locate(&rows);
+        let col = match self.view.get().goal {
+            Some((at, goal)) if at == self.cursor => goal,
+            _ => col,
+        };
         let target = if up { r.checked_sub(1) } else { Some(r + 1) };
         let Some(row) = target.and_then(|t| rows.get(t)) else {
             return false;
         };
         let mut pos = row.range.start;
         let mut used = 0;
-        for (i, c) in self.text[row.range.clone()].char_indices() {
-            if used + width(c) > col {
+        for (i, g) in self.text[row.range.clone()].grapheme_indices(true) {
+            if used + width(g) > col {
                 break;
             }
-            used += width(c);
-            pos = row.range.start + i + c.len_utf8();
+            used += width(g);
+            pos = row.range.start + i + g.len();
         }
         // A wrapped row's end is the next row's start: stay on its last
-        // character instead.
+        // grapheme instead.
         if !row.last && pos == row.range.end {
-            pos = self.text[..pos]
-                .char_indices()
+            pos -= self.text[..pos]
+                .graphemes(true)
                 .next_back()
-                .map_or(pos, |(i, _)| i);
+                .map_or(0, str::len);
         }
         self.cursor = pos;
+        self.view.set(View {
+            goal: Some((pos, col)),
+            ..self.view.get()
+        });
         true
     }
 }
@@ -371,8 +391,42 @@ mod tests {
         assert!(t.vertical(false));
         assert_eq!(shown(&t), "alpha beta| gamma", "on beta's space");
         assert!(t.vertical(false));
-        assert_eq!(shown(&t), "alpha beta gamm|a", "the space's column");
+        assert_eq!(shown(&t), "alpha beta gamma|", "column 5 kept");
         assert!(!t.vertical(false), "last row");
+    }
+
+    #[test]
+    fn moves_over_an_emoji_with_its_selector_in_one_step() {
+        let mut t = TextInput::new("a ⚠️ b");
+        t.left();
+        t.left();
+        assert_eq!(shown(&t), "a ⚠️| b");
+        t.left();
+        assert_eq!(shown(&t), "a |⚠️ b");
+        t.delete();
+        assert_eq!(shown(&t), "a | b");
+        // It takes two columns, as the terminal draws it.
+        let t = TextInput::new("⚠️⚠️⚠️");
+        assert_eq!(row_texts(&t, 4), ["⚠️⚠️", "⚠️"]);
+        assert_eq!(t.locate(&t.rows(4)), (1, 2));
+    }
+
+    #[test]
+    fn vertical_moves_keep_their_column_past_a_short_row() {
+        let mut t = TextInput::new("long line\nab\nanother line");
+        t.home();
+        for _ in 0..7 {
+            t.right();
+        }
+        t.vertical(true);
+        assert_eq!(shown(&t), "long line\nab|\nanother line");
+        t.vertical(true);
+        assert_eq!(shown(&t), "long li|ne\nab\nanother line", "column 7 again");
+        // Any other move sets a new column.
+        t.vertical(false);
+        t.left();
+        t.vertical(false);
+        assert_eq!(shown(&t), "long line\nab\na|nother line");
     }
 
     #[test]

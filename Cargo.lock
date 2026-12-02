@@ -637,6 +637,7 @@ dependencies = [
  "portable-pty",
  "ratatui",
  "tui-term",
+ "unicode-segmentation",
  "unicode-width",
 ]
 

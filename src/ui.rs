@@ -15,6 +15,7 @@ use ratatui::widgets::{
 use std::path::Path;
 use std::time::Instant;
 use tui_term::widget::{Cursor, PseudoTerminal};
+use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
@@ -1136,8 +1137,8 @@ fn matches_note(matches: &[String]) -> Option<Paragraph<'static>> {
 }
 
 /// A text input box that grows with its content up to 60% of the screen
-/// height, scrolled so the cursor (at the end) stays visible, with `below`
-/// (an error, or Tab's choices) under the input.
+/// height, scrolled so the cursor stays visible, with `below` (an error,
+/// or Tab's choices) under the input.
 fn draw_input(
     f: &mut Frame,
     title: &str,
@@ -1193,13 +1194,13 @@ fn draw_input(
             let p = input.cursor();
             let rest = &text[p..row.range.end];
             let mut spans = vec![Span::raw(text[row.range.start..p].to_string())];
-            match rest.chars().next() {
-                Some(c) => {
+            match rest.graphemes(true).next() {
+                Some(g) => {
                     spans.push(Span::styled(
-                        c.to_string(),
+                        g.to_string(),
                         Style::new().fg(ACCENT).reversed(),
                     ));
-                    spans.push(Span::raw(rest[c.len_utf8()..].to_string()));
+                    spans.push(Span::raw(rest[g.len()..].to_string()));
                 }
                 None => spans.push(Span::styled("█", Style::new().fg(ACCENT))),
             }

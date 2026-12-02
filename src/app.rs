@@ -1827,7 +1827,11 @@ impl App {
                 KeyCode::Enter => self.submit_input(),
                 KeyCode::Tab if !multiline => {
                     // What's before the cursor, as a shell does.
-                    let (completed, found) = config::complete_dir(input.split().0);
+                    let (mut completed, found) = config::complete_dir(input.split().0);
+                    // Before a `/` already there, don't add another.
+                    if input.split().1.starts_with('/') && completed.ends_with('/') {
+                        completed.pop();
+                    }
                     input.replace_before(&completed);
                     if let Mode::AddRepo { matches, .. } = &mut self.mode {
                         *matches = found;
@@ -1891,11 +1895,16 @@ impl App {
             }
             return;
         }
-        let text = normalize_newlines(text);
+        // The box can't show a tab or other control characters (nor a
+        // cursor on one): tabs indent with spaces, the rest go.
+        let text: String = normalize_newlines(text)
+            .replace('\t', "    ")
+            .chars()
+            .filter(|&c| c == '\n' || !c.is_control())
+            .collect();
         match &mut self.mode {
             Mode::NewWorktree { input, error, .. } => {
-                // The box can't show a tab: indent with spaces instead.
-                input.insert(&text.replace('\t', "    "));
+                input.insert(&text);
                 *error = None;
             }
             Mode::AddRepo {
@@ -2338,6 +2347,20 @@ mod tests {
             !screen(&mut app).contains("work-a  work-b"),
             "gone on typing"
         );
+
+        // Before the cursor, keeping what's after it, without a second /.
+        app.on_key(ctrl('u'));
+        app.on_paste(&at("we/tail"));
+        for _ in 0..5 {
+            app.on_key(key(KeyCode::Left));
+        }
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(input(&app), at("web/tail"));
+
+        // Pasted tabs and control characters don't hide in the box.
+        app.on_key(ctrl('u'));
+        app.on_paste("~/a\tb\x07c");
+        assert_eq!(input(&app), "~/a    bc");
 
         // The prompt takes no Tab.
         app.mode = Mode::Normal;
