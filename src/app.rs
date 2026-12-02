@@ -627,8 +627,13 @@ impl App {
                 // A real change gets its own note, which says why a key
                 // was held back; catching up keeps the too-soon note, as
                 // that key is still the one it's about.
+                // The keys it offers depend on these: a held key they no
+                // longer mean the same by mustn't be invited again.
+                let same_keys = (before.1, before.3) == (now.1, now.3);
                 if !catching_up {
                     self.popup_changed = true;
+                    self.too_soon = None;
+                } else if !same_keys {
                     self.too_soon = None;
                 }
             }
@@ -4825,6 +4830,25 @@ mod tests {
         app.on_key(key(KeyCode::Char('f')));
         let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
         assert!(screen(&mut app).contains("came just as this opened"));
+    }
+
+    #[test]
+    fn a_held_key_the_catch_up_takes_away_isnt_invited_again() {
+        let tmp = TempDir::new("popkeys");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        std::fs::write(a.join("one.txt"), "x").unwrap();
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::from_secs(5);
+        // Deleted outside since the last read: f is no longer offered.
+        std::fs::remove_file(a.join("one.txt")).unwrap();
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('f')));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        let s = screen(&mut app);
+        assert!(!s.contains("press it again"), "{s}");
+        assert!(s.contains("y remove"), "{s}");
     }
 
     #[test]
