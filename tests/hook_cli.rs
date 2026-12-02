@@ -134,14 +134,19 @@ fn subagent_stop_failure_dropped() {
 fn missing_socket_silent_and_fast() {
     let s = Sock::new();
     warm_up();
-    let start = Instant::now();
-    let out = run(&s.dir.join("missing.sock"), "7", "Stop", "{}");
-    assert_silent_success(&out);
-    assert!(
-        start.elapsed() < Duration::from_secs(2),
-        "{:?}",
-        start.elapsed()
-    );
+    // Fast means it doesn't wait out its 2 s deadline. The best of three
+    // runs is measured: a busy machine can slow one launch that much,
+    // while a client that waits does so every time.
+    let fastest = (0..3)
+        .map(|_| {
+            let start = Instant::now();
+            let out = run(&s.dir.join("missing.sock"), "7", "Stop", "{}");
+            assert_silent_success(&out);
+            start.elapsed()
+        })
+        .min()
+        .unwrap();
+    assert!(fastest < Duration::from_secs(2), "{fastest:?}");
 }
 
 #[test]
