@@ -106,11 +106,9 @@ pub enum Mode {
     ConfirmUntrack {
         root: PathBuf,
     },
-    /// Quitting would stop `running` Claude sessions (or a creation).
-    ConfirmQuit {
-        running: usize,
-        creating: bool,
-    },
+    /// Quitting would stop Claude sessions or a creation (see
+    /// `App::quit_stakes`, read afresh while it's open).
+    ConfirmQuit,
     /// Stop the Claude session in `path`?
     ConfirmStop {
         path: PathBuf,
@@ -1465,6 +1463,14 @@ impl App {
                 }
                 self.draft.clear();
                 let name = path_name(&path);
+                // Its repository was untracked meanwhile: a Claude there
+                // would run where no row could reach it.
+                if self.find_worktree(&path).is_none() {
+                    self.info(format!(
+                        "Created {name}, but its repository is no longer tracked · Claude not started"
+                    ));
+                    return Action::None;
+                }
                 let session = Session::New(done.prompt);
                 if unmoved {
                     // Leave the pane it was submitted from (if any) the way
@@ -1616,17 +1622,22 @@ impl App {
         {
             self.draft = input.into_text();
         }
+        if self.quit_stakes() == (0, false) {
+            return Action::Quit;
+        }
+        self.confirm(Mode::ConfirmQuit);
+        Action::None
+    }
+
+    /// What quitting would stop: how many Claude sessions are running,
+    /// and whether a worktree is being created.
+    pub fn quit_stakes(&self) -> (usize, bool) {
         let running = self
             .sessions
             .values()
             .filter(|s| !matches!(s.state, State::Exited(_)))
             .count();
-        let creating = self.is_creating();
-        if running == 0 && !creating {
-            return Action::Quit;
-        }
-        self.confirm(Mode::ConfirmQuit { running, creating });
-        Action::None
+        (running, self.is_creating())
     }
 
     /// Open a confirmation popup.
@@ -1679,7 +1690,7 @@ impl App {
 
     fn on_key_sidebar(&mut self, key: KeyEvent) -> Action {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if matches!(self.mode, Mode::ConfirmQuit { .. }) {
+            if matches!(self.mode, Mode::ConfirmQuit) {
                 return Action::Quit;
             }
             return self.quit_request();
@@ -1710,7 +1721,7 @@ impl App {
                     return self.on_key_normal(key);
                 }
             }
-            Mode::ConfirmQuit { .. } => match self.answer(&key, "yq") {
+            Mode::ConfirmQuit => match self.answer(&key, "yq") {
                 Answer::Confirm(_) => return Action::Quit,
                 Answer::TooSoon(c) => self.too_soon = Some(c),
                 Answer::Cancel => {
@@ -1789,12 +1800,18 @@ impl App {
                         if let Some(r) = self.find_repo(&root) {
                             let mut paths = vec![self.repos[r].root.clone()];
                             paths.extend(self.repos[r].worktrees.iter().map(|w| w.path.clone()));
-                            for p in &paths {
-                                self.stop_session(p);
-                            }
+                            let stopped = paths.iter().filter(|p| self.stop_session(p)).count();
                             let repo = self.repos.remove(r);
                             self.rebuild_rows();
-                            self.info(format!("Untracked {} (nothing deleted)", repo.name()));
+                            let stopped = match stopped {
+                                0 => String::new(),
+                                1 => " · Claude stopped".into(),
+                                n => format!(" · {n} Claude sessions stopped"),
+                            };
+                            self.info(format!(
+                                "Untracked {} (nothing deleted){stopped}",
+                                repo.name()
+                            ));
                             self.save();
                         }
                     }
@@ -2065,7 +2082,11 @@ impl App {
             if self.shown_session().is_some() {
                 self.set_focus(Focus::Pane);
             } else {
-                self.info("No Claude session here · ⏎ starts one");
+                self.info(if self.open_in_window {
+                    "No Claude session here · ⏎ opens one in a Ghostty window"
+                } else {
+                    "No Claude session here · ⏎ starts one"
+                });
             }
             return Action::None;
         }
@@ -2673,13 +2694,8 @@ mod tests {
             let mut app = pane_app();
             add_fake(&mut app, &wt_a());
             assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::None));
-            assert!(matches!(
-                app.mode,
-                Mode::ConfirmQuit {
-                    running: 1,
-                    creating: false
-                }
-            ));
+            assert!(matches!(app.mode, Mode::ConfirmQuit));
+            assert_eq!(app.quit_stakes(), (1, false));
             assert!(matches!(app.on_key(confirm), Action::Quit));
         }
         let mut app = pane_app();
@@ -2697,7 +2713,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('h')));
         app.on_key(key(KeyCode::Char('i')));
         app.on_key(ctrl('c'));
-        assert!(matches!(app.mode, Mode::ConfirmQuit { .. }));
+        assert!(matches!(app.mode, Mode::ConfirmQuit));
         assert_eq!(app.draft, "hi");
         app.on_key(key(KeyCode::Esc));
         app.on_key(key(KeyCode::Char('n')));
@@ -2830,6 +2846,22 @@ mod tests {
         // What git did meanwhile.
         app.repos[0].worktrees.push(worktree(path, false));
         app.rebuild_rows();
+    }
+
+    #[test]
+    fn creation_in_an_untracked_repo_starts_no_claude() {
+        const NEW: &str = "/nonexistent/repo.worktrees/new";
+        let mut app = pane_app();
+        app.mark_create_origin();
+        finish_creation(&mut app, NEW);
+        // Untracked while git was at work.
+        app.repos.clear();
+        app.rebuild_rows();
+        assert!(matches!(app.poll(), Action::None));
+        assert_eq!(
+            app.status.text,
+            "Created new, but its repository is no longer tracked · Claude not started"
+        );
     }
 
     #[test]
@@ -4165,6 +4197,16 @@ mod tests {
     }
 
     #[test]
+    fn quit_popup_counts_what_runs_now() {
+        let mut app = pane_app();
+        add_fake(&mut app, &wt_a());
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(screen(&mut app).contains("1 Claude session running."));
+        add_fake(&mut app, Path::new("/nonexistent/repo.worktrees/b"));
+        assert!(screen(&mut app).contains("2 Claude sessions running."));
+    }
+
+    #[test]
     fn cancelled_popups_say_what_was_kept() {
         let mut app = pane_app();
         add_fake(&mut app, &wt_a());
@@ -4178,7 +4220,10 @@ mod tests {
         assert_eq!(app.status.text, "Still tracking repo");
         app.on_key(key(KeyCode::Char('d')));
         app.on_key(key(KeyCode::Char('y')));
-        assert_eq!(app.status.text, "Untracked repo (nothing deleted)");
+        assert_eq!(
+            app.status.text,
+            "Untracked repo (nothing deleted) · Claude stopped"
+        );
         assert!(app.repos.is_empty());
     }
 

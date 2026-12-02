@@ -202,10 +202,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 &[("y", "untrack"), CANCEL],
             );
         }
-        Mode::ConfirmQuit { running, creating } => {
-            let sessions = format!("{} running", count(*running, "Claude session"));
-            let (text, question) = match (*running, *creating) {
-                (0, _) => ("A worktree is being created.".into(), "Quit anyway?"),
+        Mode::ConfirmQuit => {
+            // Read now: sessions start and end while it's open.
+            let (running, creating) = app.quit_stakes();
+            let sessions = format!("{} running", count(running, "Claude session"));
+            let (text, question) = match (running, creating) {
+                (0, false) => ("Nothing is running any more.".into(), "Quit?"),
+                (0, true) => ("A worktree is being created.".into(), "Quit anyway?"),
                 (1, false) => (format!("{sessions}."), "Quit and stop it?"),
                 (_, false) => (format!("{sessions}."), "Quit and stop them?"),
                 (_, true) => (
@@ -946,6 +949,12 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         (format!("✗ {}", status.text), Style::new().red())
     } else {
         (status.text.clone(), Style::new())
+    };
+    // After the busy spinner's own message, a separate one.
+    let text = if app.busy.is_some() && !text.is_empty() {
+        format!("· {text}")
+    } else {
+        text
     };
     let room = usize::from(area.width).saturating_sub(left.width());
     left.push_span(Span::styled(ellipsize_end(&text, room), style));
