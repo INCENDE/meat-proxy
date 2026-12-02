@@ -16,8 +16,9 @@ use event::AppEvent;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self as term_event, DisableBracketedPaste, EnableBracketedPaste, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self as term_event, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
+    EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -46,6 +47,9 @@ fn enter() -> Result<()> {
         stdout(),
         EnterAlternateScreen,
         EnableBracketedPaste,
+        // For the wheel (scrolls the Claude pane), dragging (selects and
+        // copies its text) and clicks on the sidebar.
+        EnableMouseCapture,
         cursor::Hide
     )?;
     // The kitty keyboard protocol (Ghostty has it) tells ⇧⏎ apart from ⏎.
@@ -68,6 +72,7 @@ fn leave() {
     let _ = execute!(
         stdout(),
         DisableBracketedPaste,
+        DisableMouseCapture,
         LeaveAlternateScreen,
         cursor::Show
     );
@@ -141,9 +146,9 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
         // Size the sessions before drawing, so no frame shows a stale size.
         // Too small a pane leaves them at their last size.
         let area: Rect = terminal.size()?.into();
-        app.pane_size = ui::pane_inner(area)
-            .filter(ui::fits)
-            .map(|r| (r.height, r.width));
+        app.pane_rect = ui::pane_inner(area).filter(ui::fits);
+        app.sidebar_rect = Some(ui::layout(area).sidebar);
+        app.pane_size = app.pane_rect.map(|r| (r.height, r.width));
         if let Some((rows, cols)) = app.pane_size {
             for s in app.sessions.values_mut() {
                 if s.size != (rows, cols) {
@@ -159,7 +164,8 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
             terminal.draw(|f| ui::draw(f, app))?;
         }
 
-        // Claude's own copy (OSC 52) goes on to the real terminal.
+        // Claude's own copies (OSC 52) and mouse selections go on to the
+        // real terminal.
         for data in app.clipboard_out.drain(..) {
             let out = terminal.backend_mut();
             out.write_all(b"\x1b]52;c;")?;

@@ -3,9 +3,12 @@
 use crate::claude::{self, Session};
 use crate::config::{FocusKey, expand_tilde, tilde};
 use crate::event::AppEvent;
-use crate::pane::{PaneSession, PtyEvent, SessionId, State};
+use crate::pane::{Activity, Change, Outcome, PaneSession, PtyEvent, SessionId, State};
 use crate::{config, git, keys, naming};
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -105,6 +108,35 @@ pub enum Mode {
         path: PathBuf,
     },
     Help,
+}
+
+/// Text selected with the mouse in a session's pane. Positions are
+/// (line, column), lines counted from the top of the live screen (history
+/// is negative), as in `PaneSession::text_between`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Selection {
+    pub session: SessionId,
+    pub anchor: (i64, u16),
+    pub head: (i64, u16),
+    /// The button is still down.
+    pub dragging: bool,
+}
+
+impl Selection {
+    /// Start and end, in reading order.
+    pub fn ordered(&self) -> ((i64, u16), (i64, u16)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// The cell is selected.
+    pub fn contains(&self, line: i64, col: u16) -> bool {
+        let (start, end) = self.ordered();
+        (start..=end).contains(&(line, col))
+    }
 }
 
 /// Where the keyboard goes. Invariant: `Pane` only in `Mode::Normal` and
@@ -215,11 +247,19 @@ pub struct App {
     pub sessions: HashMap<PathBuf, PaneSession>,
     /// The spinner's clock.
     pub started: Instant,
-    /// OSC 52 clipboard writes from the shown session, for main to emit.
+    /// OSC 52 clipboard writes (base64) from the shown session or a mouse
+    /// selection, for main to emit.
     pub clipboard_out: Vec<Vec<u8>>,
     /// The pane's inner size (rows, cols) when it has room; set by main
     /// before each draw.
     pub pane_size: Option<(u16, u16)>,
+    /// Where the pane's terminal is on screen when it has room, for the
+    /// mouse; set by main before each draw.
+    pub pane_rect: Option<Rect>,
+    /// Where the sidebar is on screen, for clicks; set by main.
+    pub sidebar_rect: Option<Rect>,
+    /// Text selected in the pane with the mouse.
+    pub selection: Option<Selection>,
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
     /// Where the user was when the pending creation was submitted; `None`
@@ -295,6 +335,9 @@ impl App {
             started: Instant::now(),
             clipboard_out: vec![],
             pane_size: None,
+            pane_rect: None,
+            sidebar_rect: None,
+            selection: None,
             details: HashMap::new(),
             pending: None,
             create_origin: None,
@@ -468,6 +511,7 @@ impl App {
             }
             if focus == Focus::Pane {
                 s.attention = false;
+                s.unseen = false;
             }
         }
         if focus == Focus::Sidebar {
@@ -629,6 +673,10 @@ impl App {
                 Action::None
             }
             // Resizes need nothing: the next frame uses the new size.
+            AppEvent::Term(Event::Mouse(m)) => {
+                self.on_mouse(m);
+                Action::None
+            }
             AppEvent::Term(_) => Action::None,
             AppEvent::Pty(ev) => {
                 self.on_pty(ev);
@@ -714,23 +762,30 @@ impl App {
                 };
                 // Before locking: output parsed after this sends a new event.
                 s.clear_wake();
-                s.last_output = Instant::now();
+                s.observe(Instant::now());
                 let (bell, clipboard) = {
                     let mut p = s.lock();
                     let hooks = p.callbacks_mut();
                     (std::mem::take(&mut hooks.bell), hooks.clipboard.take())
                 };
                 let is_shown = shown == Some(id);
-                if bell && !(is_shown && focused) {
+                // Claude rings when it finishes a turn too: a finished
+                // turn not yet looked at says more than the bell (and one
+                // that settles later clears it, see `PaneSession::settle`).
+                let rang = (bell && !(is_shown && focused) && !(s.unseen && !s.working()))
+                    .then(|| path_name(&s.path));
+                if rang.is_some() {
                     s.attention = true;
-                    let name = path_name(&s.path);
-                    self.info(format!("Claude in {name} needs you"));
                 }
                 if let Some(data) = clipboard
                     && is_shown
                 {
                     self.clipboard_out.push(data);
                 }
+                if let Some(name) = rang {
+                    self.info(format!("Claude in {name} needs you"));
+                }
+                self.settle_sessions(Instant::now());
             }
             PtyEvent::Exited(id, info) => {
                 let Some(path) = self
@@ -745,6 +800,7 @@ impl App {
                 let was = self.focus;
                 let s = self.sessions.get_mut(&path).expect("found above");
                 s.state = State::Exited(info.clone());
+                s.activity = Activity::Idle;
                 if s.close_on_exit {
                     self.sessions.remove(&path);
                     self.info(format!("Stopped Claude · {name}"));
@@ -767,6 +823,212 @@ impl App {
         }
     }
 
+    /// Settle each session's activity from its screen as of `now`, and
+    /// report turns that finish or ask something while the user looks
+    /// elsewhere (and every turn that ends on an error). Called on output
+    /// and from `poll`, as a turn's end may print nothing more.
+    pub fn settle_sessions(&mut self, now: Instant) {
+        let shown = self.shown_session().map(|s| s.id);
+        let focused = self.focus == Focus::Pane;
+        let mut notes = vec![];
+        for s in self.sessions.values_mut() {
+            let Some(change) = s.settle(now) else {
+                continue;
+            };
+            let watched = shown == Some(s.id) && focused;
+            let name = path_name(&s.path);
+            match change {
+                Change::Started => {}
+                Change::Finished(outcome) => {
+                    s.unseen = !watched;
+                    match outcome {
+                        Outcome::Error => {
+                            notes.push((format!("Claude in {name} hit an error"), true))
+                        }
+                        Outcome::Done if !watched => {
+                            notes.push((format!("Claude in {name} is done"), false))
+                        }
+                        Outcome::Done => {}
+                    }
+                }
+                Change::Waiting if !watched => {
+                    s.attention = true;
+                    notes.push((format!("Claude in {name} needs you"), false));
+                }
+                Change::Waiting => {}
+            }
+        }
+        for (text, is_error) in notes {
+            if is_error {
+                self.error(text);
+            } else {
+                self.info(text);
+            }
+        }
+    }
+
+    /// The mouse: the wheel scrolls the pane's history; in the pane a
+    /// drag selects text and copies it on release; a click on a sidebar
+    /// row selects it. Under a popup only a release counts, so a drag
+    /// that a popup interrupted still ends.
+    fn on_mouse(&mut self, m: MouseEvent) {
+        if m.kind == MouseEventKind::Up(MouseButton::Left) {
+            self.finish_selection();
+            return;
+        }
+        if !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let at = ratatui::layout::Position {
+            x: m.column,
+            y: m.row,
+        };
+        let over_pane = self.pane_rect.is_some_and(|r| r.contains(at));
+        let over_sidebar = self.sidebar_rect.is_some_and(|r| r.contains(at));
+        match m.kind {
+            MouseEventKind::ScrollUp if over_pane => self.scroll_shown(3),
+            MouseEventKind::ScrollDown if over_pane => self.scroll_shown(-3),
+            MouseEventKind::Down(MouseButton::Left) if over_pane => {
+                self.selection = None;
+                if let Some((session, pos)) = self.pane_position(m.column, m.row) {
+                    self.selection = Some(Selection {
+                        session,
+                        anchor: pos,
+                        head: pos,
+                        dragging: true,
+                    });
+                    self.set_focus(Focus::Pane);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if over_sidebar => {
+                self.selection = None;
+                self.click_sidebar(m.row);
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_selection(m.column, m.row),
+            _ => {}
+        }
+        self.ensure_focus_valid();
+    }
+
+    /// Scroll the shown session back (positive) or forward (negative).
+    fn scroll_shown(&mut self, lines: isize) {
+        if let Some(s) = self.shown_session_mut() {
+            s.scroll(lines);
+        }
+    }
+
+    /// The shown session and the (line, column) of a screen cell in its
+    /// pane, clamped into the pane. An exited session's banner covers the
+    /// last row, so that row's hidden text can't be selected.
+    fn pane_position(&self, x: u16, y: u16) -> Option<(SessionId, (i64, u16))> {
+        let r = self.pane_rect?;
+        let s = self.shown_session()?;
+        let exited = matches!(s.state, State::Exited(_));
+        let rows = r.height.saturating_sub(u16::from(exited));
+        if r.width == 0 || rows == 0 {
+            return None;
+        }
+        let col = x.saturating_sub(r.x).min(r.width - 1);
+        let row = y.saturating_sub(r.y).min(rows - 1);
+        let scrolled = s.lock().screen().scrollback() as i64;
+        Some((s.id, (i64::from(row) - scrolled, col)))
+    }
+
+    /// Extend the selection to the cell under the mouse, while its session
+    /// is shown. Dragging past the top or bottom edge scrolls.
+    fn drag_selection(&mut self, x: u16, y: u16) {
+        let Some(sel) = self.selection.filter(|s| s.dragging) else {
+            return;
+        };
+        let (Some(r), Some(s)) = (self.pane_rect, self.shown_session_mut()) else {
+            return;
+        };
+        if s.id != sel.session {
+            return;
+        }
+        if y < r.y {
+            s.scroll(1);
+        } else if y >= r.bottom() {
+            s.scroll(-1);
+        }
+        if let Some((_, head)) = self.pane_position(x, y)
+            && let Some(sel) = &mut self.selection
+        {
+            sel.head = head;
+        }
+    }
+
+    /// The button is up: copy what was selected, or forget a plain click
+    /// (or a selection whose session has gone).
+    fn finish_selection(&mut self) {
+        let Some(sel) = self.selection.as_mut().filter(|s| s.dragging) else {
+            return;
+        };
+        sel.dragging = false;
+        let sel = *sel;
+        if sel.anchor == sel.head {
+            self.selection = None;
+            return;
+        }
+        let Some(s) = self.sessions.values().find(|s| s.id == sel.session) else {
+            self.selection = None;
+            return;
+        };
+        let (start, end) = sel.ordered();
+        let text = s.text_between(start, end);
+        if text.is_empty() {
+            return;
+        }
+        let chars = text.chars().count();
+        self.clipboard_out
+            .push(base64(text.as_bytes()).into_bytes());
+        self.info(format!("Copied {chars} character(s)"));
+    }
+
+    /// Select the sidebar row under the mouse, and give the sidebar the
+    /// keys.
+    fn click_sidebar(&mut self, y: u16) {
+        let Some(r) = self.sidebar_rect else {
+            return;
+        };
+        // Between the top and bottom borders.
+        let Some(line) = y
+            .checked_sub(r.y.saturating_add(1))
+            .filter(|&line| line < r.height.saturating_sub(2))
+        else {
+            return;
+        };
+        let index = self.list.offset() + usize::from(line);
+        if index < self.rows.len() {
+            self.set_focus(Focus::Sidebar);
+            self.list.select(Some(index));
+        }
+    }
+
+    /// ⇧PgUp ⇧PgDn ⇧Home ⇧End (and, in the sidebar, PgUp PgDn) scroll the
+    /// shown session. True if `key` was one of them.
+    fn scroll_key(&mut self, key: &KeyEvent, plain_too: bool) -> bool {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if !(shift || plain_too) {
+            return false;
+        }
+        // A page keeps a line of the last one in view.
+        let page = self
+            .pane_size
+            .map_or(10, |(rows, _)| (rows.max(2) - 1) as isize);
+        let Some(s) = self.shown_session_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::PageUp => s.scroll(page),
+            KeyCode::PageDown => s.scroll(-page),
+            KeyCode::Home if shift => s.scroll(isize::MAX),
+            KeyCode::End if shift => s.scroll_to_bottom(),
+            _ => return false,
+        }
+        true
+    }
+
     /// Poll the background worktree-creation job. A new worktree always
     /// gets a Claude session in the pane, even in window mode or while a
     /// popup is open. It takes focus only if the user is still where they
@@ -774,6 +1036,7 @@ impl App {
     /// nothing typed into a Claude since); otherwise it starts in the
     /// background.
     pub fn poll(&mut self) -> Action {
+        self.settle_sessions(Instant::now());
         let Some(rx) = &self.pending else {
             return Action::None;
         };
@@ -891,6 +1154,9 @@ impl App {
             self.return_to_pane = true;
             return self.on_key_normal(command);
         }
+        if self.scroll_key(&key, false) {
+            return Action::None;
+        }
         // Busy with this Claude: a creation finishing now mustn't take
         // the keyboard away.
         self.create_origin = None;
@@ -898,7 +1164,7 @@ impl App {
         let Some(path) = self.selected_target().ok().flatten() else {
             return Action::None;
         };
-        let Some(s) = self.sessions.get(&path) else {
+        let Some(s) = self.sessions.get_mut(&path) else {
             return Action::None;
         };
         match &s.state {
@@ -910,6 +1176,9 @@ impl App {
                 let app_cursor = s.lock().screen().application_cursor();
                 if let Some(bytes) = keys::encode(&key, app_cursor) {
                     s.send(bytes);
+                    // Typing brings the view back to the live screen.
+                    s.scroll_to_bottom();
+                    self.selection = None;
                 }
             }
             State::Stopping => {}
@@ -1127,10 +1396,12 @@ impl App {
     pub fn on_paste(&mut self, text: &str) {
         if self.focus == Focus::Pane {
             self.create_origin = None;
-            if let Some(s) = self.shown_session()
+            if let Some(s) = self.shown_session_mut()
                 && s.is_running()
             {
                 s.paste(text);
+                s.scroll_to_bottom();
+                self.selection = None;
             }
             return;
         }
@@ -1261,6 +1532,9 @@ impl App {
             } else {
                 self.info("No Claude session here — ⏎ to start one");
             }
+            return Action::None;
+        }
+        if self.scroll_key(&key, true) {
             return Action::None;
         }
         let key = alt_command(&key).unwrap_or(key);
@@ -1409,6 +1683,26 @@ fn create_named(
     git::add_worktree(root, &name, &path)?;
     git::set_branch_description(root, &name, prompt)?;
     Ok(std::fs::canonicalize(&path)?)
+}
+
+/// Standard base64 with padding, for OSC 52.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2100,6 +2394,235 @@ mod tests {
         app.on_pty(PtyEvent::Output(id));
         assert!(!app.shown_session().unwrap().attention, "focused: no badge");
         assert_eq!(app.clipboard_out, vec![b"aGk=".to_vec()]);
+    }
+
+    #[test]
+    fn background_turn_end_is_signalled() {
+        use crate::pane::SETTLE;
+        let (mut app, _id, _rx) = focused_app();
+        let (other, _rx2) = add_fake(&mut app, Path::new(ROOT));
+        let root = PathBuf::from(ROOT);
+        let past = Instant::now() - SETTLE * 2;
+
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"esc to interrupt");
+        app.on_pty(PtyEvent::Output(other));
+        assert!(app.sessions[&root].working());
+        assert!(app.animating());
+
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"\x1b[2K\r> ");
+        s.observe(past);
+        app.settle_sessions(Instant::now());
+        let s = &app.sessions[&root];
+        assert!(!s.working());
+        assert!(s.unseen, "finished while looking elsewhere");
+        assert_eq!(s.last_turn, Some(Outcome::Done));
+        assert!(app.status.text.contains("is done"), "{}", app.status.text);
+
+        // A bell for the finished turn doesn't hide the ✓ behind a "!".
+        app.sessions[&root].lock().process(b"\x07");
+        app.on_pty(PtyEvent::Output(other));
+        assert!(!app.sessions[&root].attention);
+
+        // Looking at it clears the badge.
+        app.set_focus(Focus::Sidebar);
+        app.list.select(Some(0));
+        app.set_focus(Focus::Pane);
+        assert!(!app.sessions[&root].unseen);
+    }
+
+    #[test]
+    fn turn_error_is_reported_as_error() {
+        use crate::pane::SETTLE;
+        let (mut app, id, _rx) = focused_app();
+        let s = app.shown_session_mut().unwrap();
+        s.lock().process(b"esc to interrupt");
+        app.on_pty(PtyEvent::Output(id));
+        let s = app.shown_session_mut().unwrap();
+        s.lock().process(b"\x1b[2K\rAPI Error: 401\r\n> ");
+        s.observe(Instant::now() - SETTLE * 2);
+        app.settle_sessions(Instant::now());
+        let s = app.shown_session().unwrap();
+        assert_eq!(s.last_turn, Some(Outcome::Error));
+        assert!(!s.unseen, "watched as it happened");
+        assert!(app.status.is_error);
+    }
+
+    #[test]
+    fn scroll_keys_and_typing() {
+        let (mut app, _id, rx) = focused_app();
+        app.pane_size = Some((10, 80));
+        for i in 0..100 {
+            app.shown_session()
+                .unwrap()
+                .lock()
+                .process(format!("line {i}\r\n").as_bytes());
+        }
+        let scrolled = |app: &App| app.shown_session().unwrap().lock().screen().scrollback();
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+        assert_eq!(scrolled(&app), 9);
+        assert!(sent(&rx).is_empty(), "scroll keys stay here");
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT));
+        assert_eq!(scrolled(&app), 0);
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(scrolled(&app), 0, "plain PgUp goes to Claude");
+        assert_eq!(sent(&rx), b"\x1b[5~");
+
+        app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT));
+        assert!(scrolled(&app) > 9);
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(scrolled(&app), 0, "typing returns to the live screen");
+
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 60, 10));
+        let wheel = |kind, column| {
+            AppEvent::Term(Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        app.handle(wheel(MouseEventKind::ScrollUp, 40)).unwrap();
+        assert_eq!(scrolled(&app), 3);
+        app.handle(wheel(MouseEventKind::ScrollUp, 5)).unwrap();
+        assert_eq!(scrolled(&app), 3, "not over the pane");
+        app.handle(wheel(MouseEventKind::ScrollDown, 40)).unwrap();
+        assert_eq!(scrolled(&app), 0);
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> AppEvent {
+        AppEvent::Term(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
+    #[test]
+    fn base64_encodes() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"hi"), "aGk=");
+        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(base64(b"abcd"), "YWJjZA==");
+    }
+
+    #[test]
+    fn drag_selects_and_copies() {
+        let (mut app, id, rx) = focused_app();
+        app.set_focus(Focus::Sidebar);
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 80, 24));
+        app.shown_session()
+            .unwrap()
+            .lock()
+            .process(b"hello world\r\nsecond line");
+        let left = MouseButton::Left;
+
+        app.handle(mouse(MouseEventKind::Down(left), 36, 1))
+            .unwrap();
+        assert_eq!(app.focus, Focus::Pane, "a click in the pane focuses it");
+        app.handle(mouse(MouseEventKind::Drag(left), 35, 2))
+            .unwrap();
+        let sel = app.selection.unwrap();
+        assert_eq!((sel.session, sel.ordered()), (id, ((0, 6), (1, 5))));
+        app.handle(mouse(MouseEventKind::Up(left), 35, 2)).unwrap();
+        assert_eq!(
+            app.clipboard_out,
+            vec![base64(b"world\nsecond").into_bytes()]
+        );
+        assert!(app.status.text.contains("Copied 12"), "{}", app.status.text);
+        assert!(app.selection.is_some(), "stays highlighted");
+        assert!(sent(&rx).is_empty(), "the mouse sends nothing to Claude");
+
+        // Typing clears it; a plain click selects nothing.
+        app.on_key(key(KeyCode::Char('a')));
+        assert!(app.selection.is_none());
+        app.handle(mouse(MouseEventKind::Down(left), 40, 3))
+            .unwrap();
+        app.handle(mouse(MouseEventKind::Up(left), 40, 3)).unwrap();
+        assert!(app.selection.is_none());
+        assert_eq!(app.clipboard_out.len(), 1);
+    }
+
+    #[test]
+    fn click_selects_sidebar_row() {
+        let (mut app, _id, _rx) = focused_app();
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(0, 0, 30, 20));
+        let left = MouseButton::Left;
+        app.handle(mouse(MouseEventKind::Down(left), 5, 1)).unwrap();
+        assert_eq!(app.list.selected(), Some(0));
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.handle(mouse(MouseEventKind::Down(left), 5, 0)).unwrap();
+        assert_eq!(app.list.selected(), Some(0), "the border selects nothing");
+        app.handle(mouse(MouseEventKind::Down(left), 5, 15))
+            .unwrap();
+        assert_eq!(app.list.selected(), Some(0), "below the last row");
+
+        // A sidebar too short to show every row: the bottom border is not
+        // the row behind it.
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(0, 0, 30, 3));
+        app.handle(mouse(MouseEventKind::Down(left), 5, 2)).unwrap();
+        assert_eq!(app.list.selected(), Some(0), "the bottom border");
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(0, 0, 30, 1));
+        app.handle(mouse(MouseEventKind::Down(left), 5, 0)).unwrap();
+        assert_eq!(app.list.selected(), Some(0), "no room for rows");
+    }
+
+    #[test]
+    fn release_under_a_popup_ends_the_drag() {
+        let (mut app, _id, _rx) = focused_app();
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 80, 24));
+        app.shown_session().unwrap().lock().process(b"hello world");
+        let left = MouseButton::Left;
+        app.handle(mouse(MouseEventKind::Down(left), 30, 1))
+            .unwrap();
+        app.handle(mouse(MouseEventKind::Drag(left), 34, 1))
+            .unwrap();
+        app.mode = Mode::Help;
+        app.handle(mouse(MouseEventKind::Drag(left), 40, 1))
+            .unwrap();
+        app.handle(mouse(MouseEventKind::Up(left), 40, 1)).unwrap();
+        let sel = app.selection.unwrap();
+        assert!(!sel.dragging);
+        assert_eq!(sel.head, (0, 4), "drags under the popup are ignored");
+        assert_eq!(app.clipboard_out, vec![base64(b"hello").into_bytes()]);
+    }
+
+    #[test]
+    fn exited_banner_row_is_not_selectable() {
+        let (mut app, id, _rx) = focused_app();
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 80, 24));
+        assert_eq!(app.pane_position(200, 200), Some((id, (23, 79))));
+        assert_eq!(app.pane_position(0, 0), Some((id, (0, 0))));
+        app.shown_session_mut().unwrap().state = State::Exited(exit(0, None));
+        assert_eq!(app.pane_position(200, 200), Some((id, (22, 79))));
+
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 80, 1));
+        assert_eq!(app.pane_position(40, 1), None, "only the banner");
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 0, 0));
+        assert_eq!(app.pane_position(30, 1), None);
+    }
+
+    #[test]
+    fn bell_as_a_background_turn_ends_gives_way_to_done() {
+        use crate::pane::SETTLE;
+        let (mut app, _id, _rx) = focused_app();
+        let (other, _rx2) = add_fake(&mut app, Path::new(ROOT));
+        let root = PathBuf::from(ROOT);
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"esc to interrupt");
+        app.on_pty(PtyEvent::Output(other));
+
+        // The bell comes with the frame that ends the turn, before it
+        // has settled.
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"\x1b[2K\r> \x07");
+        app.on_pty(PtyEvent::Output(other));
+        assert!(app.sessions[&root].attention);
+        app.settle_sessions(Instant::now() + SETTLE);
+        let s = &app.sessions[&root];
+        assert!(s.unseen && !s.attention, "✓ rather than !");
     }
 
     #[test]

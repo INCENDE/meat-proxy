@@ -77,6 +77,89 @@ pub enum State {
     Exited(ExitInfo),
 }
 
+/// What Claude is doing, read from its screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Activity {
+    /// At its prompt.
+    #[default]
+    Idle,
+    /// Working on a turn: its status line offers "esc to interrupt", or
+    /// its window title starts with a spinner.
+    Busy,
+    /// Asking a question, such as a permission prompt.
+    Waiting,
+}
+
+/// How Claude's last turn ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Done,
+    /// It ended on an API error.
+    Error,
+}
+
+/// A change of `Activity` worth telling the user about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Started,
+    Finished(Outcome),
+    Waiting,
+}
+
+/// How long the screen must stop looking busy before a turn counts as
+/// finished. A redraw read half-way can briefly lose the status line.
+pub const SETTLE: Duration = Duration::from_millis(800);
+
+/// Lines of history kept per session for scrolling back.
+pub const SCROLLBACK: usize = 10_000;
+
+/// What one look at the screen showed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scan {
+    pub activity: Activity,
+    /// An API error is shown near the bottom of the screen.
+    pub error: bool,
+}
+
+/// Read Claude's state off the live screen (not the scrolled-back view).
+pub fn scan(parser: &mut Parser) -> Scan {
+    let spinner_title = parser
+        .callbacks()
+        .title
+        .as_deref()
+        .and_then(|t| t.chars().next())
+        .is_some_and(|c| ('\u{2800}'..='\u{28FF}').contains(&c) && c != '\u{2800}');
+    let screen = parser.screen_mut();
+    let offset = screen.scrollback();
+    screen.set_scrollback(0);
+    let (_, cols) = screen.size();
+    let rows: Vec<String> = screen.rows(0, cols).collect();
+    screen.set_scrollback(offset);
+
+    let busy = spinner_title
+        || rows
+            .iter()
+            .any(|r| r.to_lowercase().contains("esc to interrupt"));
+    let asking = rows.iter().any(|r| r.contains("Do you want"))
+        && rows.iter().any(|r| r.trim_start().starts_with("❯ 1."));
+    let activity = if busy {
+        Activity::Busy
+    } else if asking {
+        Activity::Waiting
+    } else {
+        Activity::Idle
+    };
+    // Only the turn's end counts, just above the prompt: the last lines
+    // with something on them (Claude's output need not reach the bottom).
+    let error = rows
+        .iter()
+        .rev()
+        .filter(|r| !r.trim().is_empty())
+        .take(15)
+        .any(|r| r.contains("API Error"));
+    Scan { activity, error }
+}
+
 /// Largest OSC 52 payload forwarded to the outer terminal.
 const CLIPBOARD_MAX: usize = 1 << 20;
 
@@ -167,6 +250,11 @@ impl vt100::Callbacks for Hooks {
 
 pub type Parser = vt100::Parser<Hooks>;
 
+const IDLE_SCAN: Scan = Scan {
+    activity: Activity::Idle,
+    error: false,
+};
+
 pub struct PaneSession {
     pub id: SessionId,
     pub path: PathBuf,
@@ -187,9 +275,17 @@ pub struct PaneSession {
     pub close_on_exit: bool,
     /// Rows, cols last applied.
     pub size: (u16, u16),
-    pub last_output: Instant,
-    /// Wants the user's attention (rang the bell, or started unseen).
+    /// Wants the user's attention (rang the bell, asked a question, or
+    /// started unseen).
     pub attention: bool,
+    /// What Claude is doing, as last settled from its screen.
+    pub activity: Activity,
+    /// What the latest scan showed, and since when it has shown it.
+    seen: (Scan, Instant),
+    /// How the last turn ended; `None` before the first one.
+    pub last_turn: Option<Outcome>,
+    /// `last_turn` happened while the user was looking elsewhere.
+    pub unseen: bool,
 }
 
 struct PtyHandles {
@@ -226,7 +322,7 @@ impl PaneSession {
         let parser = Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
             rows,
             cols,
-            0,
+            SCROLLBACK,
             Hooks::default(),
         )));
         let wake = Arc::new(AtomicBool::new(false));
@@ -320,8 +416,11 @@ impl PaneSession {
             state: State::Running,
             close_on_exit: false,
             size,
-            last_output: Instant::now(),
             attention: false,
+            activity: Activity::Idle,
+            seen: (IDLE_SCAN, Instant::now()),
+            last_turn: None,
+            unseen: false,
         })
     }
 
@@ -346,7 +445,7 @@ impl PaneSession {
             parser: Arc::new(Mutex::new(vt100::Parser::new_with_callbacks(
                 24,
                 80,
-                0,
+                SCROLLBACK,
                 Hooks::default(),
             ))),
             input: Some(tx),
@@ -357,8 +456,11 @@ impl PaneSession {
             state: State::Running,
             close_on_exit: false,
             size: (24, 80),
-            last_output: Instant::now(),
             attention: false,
+            activity: Activity::Idle,
+            seen: (IDLE_SCAN, Instant::now()),
+            last_turn: None,
+            unseen: false,
         };
         (session, rx)
     }
@@ -411,9 +513,138 @@ impl PaneSession {
         self.state == State::Running
     }
 
-    /// Running and printed something in the last 700 ms.
+    /// Running and busy with a turn.
     pub fn working(&self) -> bool {
-        self.is_running() && self.last_output.elapsed() < Duration::from_millis(700)
+        self.is_running() && self.activity == Activity::Busy
+    }
+
+    /// Look at the screen after new output. A frame still being drawn
+    /// (synchronized output) is skipped: its end sends more output.
+    pub fn observe(&mut self, now: Instant) {
+        let scan = {
+            let mut p = self.lock();
+            if p.callbacks().sync_since.is_some() {
+                return;
+            }
+            scan(&mut p)
+        };
+        if scan.activity != self.seen.0.activity {
+            self.seen = (scan, now);
+        } else {
+            self.seen.0.error = scan.error;
+        }
+    }
+
+    /// Bring `activity` up to what the screen has shown. Busy counts at
+    /// once; leaving Busy for the prompt only once it has held for
+    /// `SETTLE`. Returns the change, if it's one to report.
+    pub fn settle(&mut self, now: Instant) -> Option<Change> {
+        let (scan, since) = self.seen;
+        let prev = self.activity;
+        if !self.is_running() || scan.activity == prev {
+            return None;
+        }
+        if prev == Activity::Busy
+            && scan.activity == Activity::Idle
+            && now.duration_since(since) < SETTLE
+        {
+            return None;
+        }
+        self.activity = scan.activity;
+        match (prev, scan.activity) {
+            (_, Activity::Busy) => {
+                self.last_turn = None;
+                self.unseen = false;
+                self.attention = false;
+                Some(Change::Started)
+            }
+            (_, Activity::Waiting) => Some(Change::Waiting),
+            (Activity::Busy, Activity::Idle) => {
+                let outcome = if scan.error {
+                    Outcome::Error
+                } else {
+                    Outcome::Done
+                };
+                self.last_turn = Some(outcome);
+                // Claude rings as a turn ends, before it has settled:
+                // the finished turn says more than that bell.
+                self.attention = false;
+                Some(Change::Finished(outcome))
+            }
+            // A question answered with Esc.
+            _ => {
+                self.attention = false;
+                None
+            }
+        }
+    }
+
+    /// Scroll back (positive) or forward (negative) by `lines`, within the
+    /// history.
+    pub fn scroll(&mut self, lines: isize) {
+        let mut p = self.lock();
+        let screen = p.screen_mut();
+        let to = screen.scrollback().saturating_add_signed(lines);
+        screen.set_scrollback(to);
+    }
+
+    /// Lines of history above the live screen.
+    pub fn history_len(&self) -> usize {
+        let mut p = self.lock();
+        let screen = p.screen_mut();
+        let at = screen.scrollback();
+        screen.set_scrollback(usize::MAX);
+        let len = screen.scrollback();
+        screen.set_scrollback(at);
+        len
+    }
+
+    /// The text from `start` to `end` (inclusive), as (line, column).
+    /// Lines count from the top of the live screen, so history lines are
+    /// negative and a position stays on its text while the view scrolls.
+    /// Trailing blanks are dropped; rows that wrapped are joined.
+    pub fn text_between(&self, start: (i64, u16), end: (i64, u16)) -> String {
+        let mut p = self.lock();
+        let screen = p.screen_mut();
+        let at = screen.scrollback();
+        let (_, cols) = screen.size();
+        let mut out = String::new();
+        for line in start.0..=end.0 {
+            // Bring the line into view, then read it.
+            let want = usize::try_from(-line).unwrap_or(0);
+            screen.set_scrollback(want);
+            if screen.scrollback() != want {
+                continue; // Dropped from the history.
+            }
+            let Ok(row) = u16::try_from(line + want as i64) else {
+                continue;
+            };
+            let from = if line == start.0 { start.1 } else { 0 };
+            let to = if line == end.0 {
+                end.1.saturating_add(1).min(cols)
+            } else {
+                cols
+            };
+            let text = screen
+                .rows(from, to.saturating_sub(from))
+                .nth(usize::from(row))
+                .unwrap_or_default();
+            let wrapped = line != end.0 && screen.row_wrapped(row);
+            if wrapped {
+                out.push_str(&text);
+            } else {
+                out.push_str(text.trim_end());
+                if line != end.0 {
+                    out.push('\n');
+                }
+            }
+        }
+        screen.set_scrollback(at);
+        out
+    }
+
+    pub fn scroll_to_bottom(&mut self) {
+        self.lock().screen_mut().set_scrollback(0);
     }
 
     pub fn clear_wake(&self) {
@@ -454,7 +685,7 @@ mod tests {
     use super::*;
 
     fn parser() -> Parser {
-        vt100::Parser::new_with_callbacks(24, 80, 0, Hooks::default())
+        vt100::Parser::new_with_callbacks(24, 80, SCROLLBACK, Hooks::default())
     }
 
     fn replies(p: &mut Parser) -> Vec<u8> {
@@ -522,6 +753,142 @@ mod tests {
         let mut p = parser();
         p.process(b"\x1b]52;c;aGk=\x07");
         assert_eq!(p.callbacks().clipboard.as_deref(), Some(&b"aGk="[..]));
+    }
+
+    /// A fake session showing `bytes` (on a cleared screen), observed at `at`.
+    fn show(s: &mut PaneSession, bytes: &[u8], at: Instant) {
+        s.lock().process(b"\x1b[H\x1b[2J");
+        s.lock().process(bytes);
+        s.observe(at);
+    }
+
+    #[test]
+    fn scan_reads_claude_state() {
+        let mut p = parser();
+        assert_eq!(scan(&mut p).activity, Activity::Idle);
+        p.process("✻ Thinking… (3s · esc to interrupt)".as_bytes());
+        assert_eq!(scan(&mut p).activity, Activity::Busy);
+
+        let mut p = parser();
+        p.process("Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No".as_bytes());
+        assert_eq!(scan(&mut p).activity, Activity::Waiting);
+
+        let mut p = parser();
+        p.process("\x1b]0;⠐ Fix the bug\x07".as_bytes());
+        assert_eq!(scan(&mut p).activity, Activity::Busy, "spinner title");
+        p.process("\x1b]0;✳ Fix the bug\x07".as_bytes());
+        assert_eq!(scan(&mut p).activity, Activity::Idle);
+
+        let mut p = parser();
+        p.process("  ⎿  API Error: 529 Overloaded\r\n> ".as_bytes());
+        assert!(scan(&mut p).error);
+    }
+
+    #[test]
+    fn scan_ignores_scrolled_view() {
+        let mut p = parser();
+        p.process(b"esc to interrupt");
+        for _ in 0..100 {
+            p.process(b"\r\nline");
+        }
+        assert_eq!(scan(&mut p).activity, Activity::Idle, "scrolled off");
+        p.process(b"\r\nesc to interrupt");
+        p.screen_mut().set_scrollback(20);
+        assert_eq!(scan(&mut p).activity, Activity::Busy);
+        assert_eq!(p.screen().scrollback(), 20, "view kept");
+    }
+
+    #[test]
+    fn turn_finishes_after_settling() {
+        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from("/"));
+        let t0 = Instant::now();
+        show(&mut s, b"esc to interrupt", t0);
+        assert_eq!(s.settle(t0), Some(Change::Started));
+        assert!(s.working());
+
+        show(&mut s, b"> ", t0);
+        s.attention = true; // The bell Claude rings as it finishes.
+        assert_eq!(s.settle(t0 + SETTLE / 2), None, "a half-drawn frame");
+        assert!(s.working());
+        assert_eq!(s.settle(t0 + SETTLE), Some(Change::Finished(Outcome::Done)));
+        assert_eq!(s.last_turn, Some(Outcome::Done));
+        assert!(!s.attention, "the finished turn replaces the bell");
+        assert!(!s.working());
+
+        show(&mut s, b"esc to interrupt", t0);
+        assert_eq!(s.settle(t0), Some(Change::Started));
+        assert_eq!(s.last_turn, None, "a new turn clears the old outcome");
+        show(&mut s, "⎿  API Error: 500\r\n> ".as_bytes(), t0);
+        assert_eq!(
+            s.settle(t0 + SETTLE),
+            Some(Change::Finished(Outcome::Error))
+        );
+    }
+
+    #[test]
+    fn question_is_reported_at_once() {
+        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from("/"));
+        let t0 = Instant::now();
+        show(&mut s, b"esc to interrupt", t0);
+        s.settle(t0);
+        show(
+            &mut s,
+            "Do you want to make this edit?\r\n❯ 1. Yes".as_bytes(),
+            t0,
+        );
+        assert_eq!(s.settle(t0), Some(Change::Waiting));
+        show(&mut s, b"> ", t0);
+        assert_eq!(
+            s.settle(t0 + SETTLE),
+            None,
+            "cancelled: not a finished turn"
+        );
+    }
+
+    #[test]
+    fn scrolls_within_history() {
+        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from("/"));
+        for i in 0..100 {
+            s.lock().process(format!("line {i}\r\n").as_bytes());
+        }
+        let history = s.history_len();
+        assert!(history > 0);
+        s.scroll(5);
+        assert_eq!(s.lock().screen().scrollback(), 5);
+        assert_eq!(s.history_len(), history, "length read keeps the view");
+        s.scroll(isize::MAX);
+        assert_eq!(s.lock().screen().scrollback(), history);
+        s.scroll(-3);
+        assert_eq!(s.lock().screen().scrollback(), history - 3);
+        s.scroll_to_bottom();
+        assert_eq!(s.lock().screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn text_between_spans_history() {
+        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from("/"));
+        for i in 0..40 {
+            s.lock().process(format!("line {i}   \r\n").as_bytes());
+        }
+        // 24 rows: "line 17" is the top row of the live screen.
+        assert_eq!(s.text_between((0, 0), (0, 6)), "line 17");
+        assert_eq!(s.text_between((-1, 5), (1, 3)), "16\nline 17\nline");
+        s.scroll(4);
+        assert_eq!(
+            s.text_between((0, 0), (0, 6)),
+            "line 17",
+            "view-independent"
+        );
+        assert_eq!(s.lock().screen().scrollback(), 4, "view kept");
+
+        let (s, _rx) = PaneSession::fake(2, PathBuf::from("/"));
+        s.lock()
+            .process(format!("{}tail", "x".repeat(80)).as_bytes());
+        assert_eq!(
+            s.text_between((0, 78), (1, 3)),
+            "xxtail",
+            "wrapped rows join"
+        );
     }
 
     #[test]
