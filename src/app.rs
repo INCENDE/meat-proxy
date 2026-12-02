@@ -588,7 +588,7 @@ impl App {
         }
         self.loaded_at = Some(loaded.at);
         let mut selected = self.selected_path();
-        let mut shown = self.selected_target().ok().flatten();
+        let shown = self.selected_target().ok().flatten();
         // Each session's worktree as last read: its repo and branch, to
         // follow it if it's moved.
         let homes: Vec<(PathBuf, PathBuf, String)> = self
@@ -632,11 +632,16 @@ impl App {
         }
         self.details.clear();
         self.rebuild_rows();
-        for (from, to) in self.follow_moves(&homes) {
-            for p in [&mut selected, &mut shown] {
-                if p.as_ref() == Some(&from) {
-                    *p = Some(to.clone());
-                }
+        let moves = self.find_moves(&homes);
+        for (from, to) in &moves {
+            // The same worktree: the selection and its remove popup follow.
+            if selected.as_ref() == Some(from) {
+                selected = Some(to.clone());
+            }
+            if let Mode::ConfirmRemove { path, .. } = &mut self.mode
+                && path == from
+            {
+                *path = to.clone();
             }
         }
         // The popup changed under the user (Claude's turn ended, say): a
@@ -676,7 +681,7 @@ impl App {
         // The Claude being shown went with its worktree: as after removing
         // it here, the keyboard doesn't go on to whichever is shown next.
         // Always, whatever is shown.
-        let (orphans, stopped) = self.stop_orphans();
+        let (orphans, stopped, note) = self.stop_orphans(&moves);
         if shown.is_some_and(|p| orphans.contains(&p)) {
             self.return_to_pane = false;
             self.set_focus(Focus::Sidebar);
@@ -694,66 +699,56 @@ impl App {
             && self.find_worktree(path).is_none()
         {
             // One message with both facts, in place of the orphan one,
-            // unless that one names others too.
-            let others = orphans.iter().any(|p| p != path);
-            let text = removed_meanwhile(path, stopped.contains(path));
+            // unless that one names others too: then both.
+            let path = path.clone();
+            let others = orphans.iter().any(|p| *p != path);
+            let mut text = removed_meanwhile(&path, stopped.contains(&path));
             self.mode = Mode::Normal;
-            if !others {
-                self.info(text);
+            if others && let Some(note) = &note {
+                text = if orphans.contains(&path) {
+                    note.clone()
+                } else {
+                    format!("{text}; {note}")
+                };
             }
+            self.info(text);
+        } else if let Some(note) = note {
+            self.info(note);
         }
         self.ensure_focus_valid();
     }
 
-    /// Sessions whose worktree was moved outside (`git worktree move`)
-    /// follow it, by its branch in the same repo: its Claude runs on in
-    /// the moved folder. `homes` are their (path, repo, branch) as last
-    /// read. Returns the moves.
-    fn follow_moves(&mut self, homes: &[(PathBuf, PathBuf, String)]) -> Vec<(PathBuf, PathBuf)> {
-        let mut moves = vec![];
-        for (from, root, branch) in homes {
-            if self.find_worktree(from).is_some() {
-                continue;
-            }
-            let Some(to) = self.repos.iter().find(|r| &r.root == root).and_then(|r| {
-                r.worktrees
+    /// Worktrees with sessions that were moved outside (`git worktree
+    /// move`), found by their branch in the same repo, as (from, to).
+    /// `homes` are the sessions' (path, repo, branch) as last read. Their
+    /// Claude can't follow (it keeps its folder's path), so they're
+    /// stopped as orphans, but said to be moved rather than removed.
+    fn find_moves(&self, homes: &[(PathBuf, PathBuf, String)]) -> Vec<(PathBuf, PathBuf)> {
+        homes
+            .iter()
+            .filter(|(from, ..)| self.find_worktree(from).is_none())
+            .filter_map(|(from, root, branch)| {
+                let repo = self.repos.iter().find(|r| &r.root == root)?;
+                let to = repo
+                    .worktrees
                     .iter()
-                    .find(|w| w.branch.as_ref() == Some(branch))
-                    .map(|w| w.path.clone())
-            }) else {
-                continue;
-            };
-            if self.sessions.contains_key(&to) {
-                continue;
-            }
-            let Some(mut s) = self.sessions.remove(from) else {
-                continue;
-            };
-            s.path = to.clone();
-            self.sessions.insert(to.clone(), s);
-            match &mut self.mode {
-                Mode::ConfirmRemove { path, .. } | Mode::ConfirmStop { path } if path == from => {
-                    *path = to.clone();
-                }
-                _ => {}
-            }
-            self.info(format!(
-                "{} was moved to {}; its Claude went with it",
-                path_name(from),
-                path_name(&to)
-            ));
-            moves.push((from.clone(), to));
-        }
-        moves
+                    .find(|w| w.branch.as_ref() == Some(branch))?;
+                Some((from.clone(), to.path.clone()))
+            })
+            .collect()
     }
 
     /// Stop the sessions of worktrees that git no longer lists (removed
     /// outside meat-proxy), which no row could reach any more. Not while
     /// a repository can't be read: its worktrees are unknown, not gone.
-    /// Returns them all, stopped now or not, and those stopped now.
-    fn stop_orphans(&mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    /// Those in `moves` were moved rather than removed. Returns them all,
+    /// stopped now or not, those stopped now, and what to say of them.
+    fn stop_orphans(
+        &mut self,
+        moves: &[(PathBuf, PathBuf)],
+    ) -> (Vec<PathBuf>, Vec<PathBuf>, Option<String>) {
         if self.repos.iter().any(|r| r.error.is_some()) {
-            return (vec![], vec![]);
+            return (vec![], vec![], None);
         }
         let mut orphans: Vec<PathBuf> = self
             .sessions
@@ -763,10 +758,10 @@ impl App {
             .collect();
         orphans.sort();
         // One already stopping was stopped here (by a removal), which said so.
-        let news: Vec<String> = orphans
+        let news: Vec<PathBuf> = orphans
             .iter()
             .filter(|p| !matches!(self.sessions[*p].state, State::Stopping))
-            .map(|p| path_name(p))
+            .cloned()
             .collect();
         let stopped: Vec<PathBuf> = orphans
             .iter()
@@ -775,23 +770,43 @@ impl App {
             .collect();
         // Every one goes, Claude running or not (an exited one is just
         // dropped): say so for each, and how many were stopped.
-        let names = news;
-        let stopped_note = match stopped.len() {
-            0 => String::new(),
-            1 => " · Claude stopped".into(),
-            n => format!(" · {} stopped", count(n, "Claude session")),
-        };
-        match names.as_slice() {
+        let moved_to = |p: &PathBuf| moves.iter().find(|(f, _)| f == p).map(|(_, t)| t);
+        let mut parts: Vec<String> = news
+            .iter()
+            .filter_map(|p| {
+                moved_to(p).map(|t| {
+                    format!(
+                        "{} was moved to {} outside meat-proxy",
+                        path_name(p),
+                        path_name(t)
+                    )
+                })
+            })
+            .collect();
+        let removed: Vec<String> = news
+            .iter()
+            .filter(|p| moved_to(p).is_none())
+            .map(|p| path_name(p))
+            .collect();
+        match removed.as_slice() {
             [] => {}
-            [one] => self.info(format!(
-                "{one} was removed outside meat-proxy{stopped_note}"
-            )),
-            many => self.info(format!(
-                "{} were removed outside meat-proxy{stopped_note}",
+            [one] => parts.push(format!("{one} was removed outside meat-proxy")),
+            many => parts.push(format!(
+                "{} were removed outside meat-proxy",
                 many.join(", ")
             )),
         }
-        (orphans, stopped)
+        let mut note = parts.join("; ");
+        match stopped.len() {
+            0 => {}
+            1 => note.push_str(" · Claude stopped"),
+            n => note.push_str(&format!(" · {} stopped", count(n, "Claude session"))),
+        }
+        // Claude keeps the folder's old path, so it can't go along.
+        if stopped.iter().any(|p| moved_to(p).is_some()) {
+            note.push_str(" (Claude can't follow a move; ⏎ starts a new one)");
+        }
+        (orphans, stopped, (!note.is_empty()).then_some(note))
     }
 
     /// The (repo, worktree) indices of the worktree at `path`.
@@ -3355,7 +3370,7 @@ mod tests {
     }
 
     #[test]
-    fn a_worktree_moved_outside_keeps_its_claude() {
+    fn a_worktree_moved_outside_stops_its_claude_and_says_moved() {
         let tmp = TempDir::new("moved");
         let root = repo_with_worktrees(tmp.path(), &["a"]);
         let a = tmp.path().join("wts/a");
@@ -3374,18 +3389,18 @@ mod tests {
         );
         app.request_reload();
         let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
-        assert!(!app.sessions.contains_key(&a));
-        assert_eq!(app.sessions[&moved].state, State::Running);
-        assert_eq!(app.sessions[&moved].path, moved);
+        // Claude keeps its folder's old path, so it can't follow.
+        assert_eq!(app.sessions[&a].state, State::Stopping);
+        assert!(!app.sessions.contains_key(&moved));
         assert_eq!(
             app.selected_path(),
             Some(moved.clone()),
             "the selection follows"
         );
-        assert!(
-            app.status.text.contains("was moved to"),
-            "{}",
-            app.status.text
+        assert_eq!(
+            app.status.text,
+            "a was moved to a-moved outside meat-proxy · Claude stopped \
+             (Claude can't follow a move; ⏎ starts a new one)"
         );
     }
 
@@ -3400,8 +3415,8 @@ mod tests {
             .position(|w| w.path == wt_a())
             .unwrap();
         app.repos[0].worktrees.remove(a);
-        app.stop_orphans();
-        assert_eq!(app.status.text, "a was removed outside meat-proxy");
+        let (_, _, note) = app.stop_orphans(&[]);
+        assert_eq!(note.as_deref(), Some("a was removed outside meat-proxy"));
     }
 
     #[test]
