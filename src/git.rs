@@ -42,7 +42,12 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let err = err.trim();
-        bail!("{}", err.strip_prefix("fatal: ").unwrap_or(err));
+        // One line for the status bar or a popup.
+        let err = err
+            .strip_prefix("fatal: ")
+            .unwrap_or(err)
+            .replace('\n', " ");
+        bail!("{err}");
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

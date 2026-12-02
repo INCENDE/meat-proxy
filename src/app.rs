@@ -550,6 +550,7 @@ impl App {
         }
         self.loaded_at = Some(loaded.at);
         let selected = self.selected_path();
+        let shown = self.selected_target().ok().flatten();
         let repo_row = matches!(self.selected_row(), Some(Row::Repo(_)));
         let creating = self.creating_at.lock().unwrap().clone();
         for mut new in loaded.repos {
@@ -560,7 +561,12 @@ impl App {
         }
         self.details.clear();
         self.rebuild_rows();
-        self.stop_orphans();
+        // The Claude being shown went with its worktree: as after removing
+        // it here, the keyboard doesn't go on to whichever is shown next.
+        if shown.is_some_and(|p| self.stop_orphans().contains(&p)) {
+            self.return_to_pane = false;
+            self.set_focus(Focus::Sidebar);
+        }
         if let Some(p) = selected {
             self.select_path_as(&p, repo_row);
         }
@@ -583,16 +589,18 @@ impl App {
     /// Stop the sessions of worktrees that git no longer lists (removed
     /// outside meat-proxy), which no row could reach any more. Not while
     /// a repository can't be read: its worktrees are unknown, not gone.
-    fn stop_orphans(&mut self) {
+    /// Returns them all, stopped now or not.
+    fn stop_orphans(&mut self) -> Vec<PathBuf> {
         if self.repos.iter().any(|r| r.error.is_some()) {
-            return;
+            return vec![];
         }
-        let orphans: Vec<PathBuf> = self
+        let mut orphans: Vec<PathBuf> = self
             .sessions
             .keys()
             .filter(|p| self.find_worktree(p).is_none())
             .cloned()
             .collect();
+        orphans.sort();
         let stopped: Vec<String> = orphans
             .iter()
             .filter(|p| self.stop_session(p))
@@ -609,6 +617,7 @@ impl App {
                 count(many.len(), "Claude session")
             )),
         }
+        orphans
     }
 
     /// The (repo, worktree) indices of the worktree at `path`.
@@ -2233,7 +2242,7 @@ impl App {
             }
             KeyCode::Char('d') => match self.selected_row() {
                 Some(Row::Worktree(r, w)) if self.repos[r].worktrees[w].is_main => {
-                    self.info("Can't remove the main worktree")
+                    self.info("Can't remove the main worktree · d on its repository untracks it")
                 }
                 Some(Row::Worktree(r, w)) => self.confirm(Mode::ConfirmRemove {
                     path: self.repos[r].worktrees[w].path.clone(),
@@ -4021,8 +4030,11 @@ mod tests {
         let b = app.repos[0].worktrees[2].path.clone();
         add_fake(&mut app, &a);
         add_fake(&mut app, &b);
+        app.select_path(&a);
+        app.set_focus(Focus::Pane);
         run_git(&root, &["worktree", "remove", a.to_str().unwrap()]);
         app.apply_loaded(load_all(vec![root.clone()]));
+        assert_eq!(app.focus, Focus::Sidebar, "not on to b's Claude");
         assert_eq!(app.sessions[&a].state, State::Stopping);
         assert!(app.sessions[&a].close_on_exit);
         assert_eq!(app.sessions[&b].state, State::Running, "b untouched");

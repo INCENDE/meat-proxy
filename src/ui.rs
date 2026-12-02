@@ -111,7 +111,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 label,
                 input,
                 // Typing clears both, and Tab the error.
-                error_note(error.as_deref()).or_else(|| matches_note(matches)),
+                error_note(error.as_deref())
+                    .or_else(|| matches_note(matches, input_inner_width(f.area().width))),
                 hint,
                 5,
             );
@@ -1132,27 +1133,53 @@ fn draw_popup(f: &mut Frame, title: &str, mut lines: Vec<Line>, hint: &[(&str, &
 /// content, and a prompt wraps less in a wider box.
 const INPUT_WIDTH: u16 = 70;
 
+/// An input box's width on a screen `screen_width` wide.
+fn input_width(screen_width: u16) -> u16 {
+    INPUT_WIDTH.min(screen_width.saturating_sub(2))
+}
+
+/// The room for text inside an input box.
+fn input_inner_width(screen_width: u16) -> u16 {
+    input_width(screen_width).saturating_sub(POPUP_CHROME)
+}
+
 /// Under an input: why it was refused.
 fn error_note(error: Option<&str>) -> Option<Paragraph<'static>> {
     error.map(|e| Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }))
 }
 
-/// Under the path input: the folders Tab couldn't choose between.
-fn matches_note(matches: &[String]) -> Option<Paragraph<'static>> {
+/// Under the path input: the folders Tab couldn't choose between, laid
+/// out whole, two spaces apart, in rows `width` wide.
+fn matches_note(matches: &[String], width: u16) -> Option<Paragraph<'static>> {
     const MAX: usize = 40;
+    const GAP: &str = "  ";
     if matches.is_empty() {
         return None;
     }
-    let mut shown = matches
+    let width = usize::from(width);
+    let mut entries: Vec<String> = matches
         .iter()
         .take(MAX)
-        .map(String::as_str)
-        .collect::<Vec<_>>()
-        .join("  ");
+        .map(|m| ellipsize_end(m, width))
+        .collect();
     if matches.len() > MAX {
-        shown.push_str(&format!("  … {} more", matches.len() - MAX));
+        entries.push(format!("… {} more", matches.len() - MAX));
     }
-    Some(Paragraph::new(shown.dim()).wrap(Wrap { trim: false }))
+    let mut rows: Vec<String> = vec![];
+    for entry in entries {
+        match rows.last_mut() {
+            Some(row) if row.width() + GAP.len() + entry.width() <= width => {
+                row.push_str(GAP);
+                row.push_str(&entry);
+            }
+            _ => rows.push(entry),
+        }
+    }
+    Some(Paragraph::new(
+        rows.into_iter()
+            .map(|r| Line::from(r.dim()))
+            .collect::<Vec<_>>(),
+    ))
 }
 
 /// A text input box that grows with its content up to 60% of the screen
@@ -1168,8 +1195,8 @@ fn draw_input(
     min_height: u16,
 ) {
     let screen = f.area();
-    let width = INPUT_WIDTH.min(screen.width.saturating_sub(2));
-    let inner_width = width.saturating_sub(POPUP_CHROME);
+    let width = input_width(screen.width);
+    let inner_width = input_inner_width(screen.width);
     // The input wraps itself, one column short of the box: a row may end
     // in the space it broke at, or the cursor after a line's end.
     let cols = usize::from(inner_width.saturating_sub(1));
@@ -1437,6 +1464,23 @@ mod tests {
                 .map_or("█".to_string(), String::from);
             assert_eq!(buf.content()[i].symbol(), expected, "at {at}");
         }
+    }
+
+    #[test]
+    fn tab_matches_are_laid_out_whole() {
+        let names: Vec<String> = ["AWD", "Address Book Plug-Ins", "Colors", "CoreServices"]
+            .iter()
+            .map(|n| n.to_string())
+            .collect();
+        let p = matches_note(&names, 30).unwrap();
+        let mut t = Terminal::new(TestBackend::new(30, 3)).unwrap();
+        t.draw(|f| f.render_widget(p, f.area())).unwrap();
+        let buf = t.backend().buffer();
+        let rows: Vec<String> = (0..3)
+            .map(|y| (0..30).map(|x| buf[(x, y)].symbol()).collect::<String>())
+            .collect();
+        assert_eq!(rows[0].trim_end(), "AWD  Address Book Plug-Ins");
+        assert_eq!(rows[1].trim_end(), "Colors  CoreServices", "no leading gap");
     }
 
     #[test]
