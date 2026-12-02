@@ -657,7 +657,9 @@ impl App {
         }
         // The Claude being shown went with its worktree: as after removing
         // it here, the keyboard doesn't go on to whichever is shown next.
-        if shown.is_some_and(|p| self.stop_orphans().contains(&p)) {
+        // Always, whatever is shown.
+        let (orphans, stopped) = self.stop_orphans();
+        if shown.is_some_and(|p| orphans.contains(&p)) {
             self.return_to_pane = false;
             self.set_focus(Focus::Sidebar);
         }
@@ -673,7 +675,8 @@ impl App {
         } = &self.mode
             && self.find_worktree(path).is_none()
         {
-            let text = removed_meanwhile(path);
+            // One message with both facts, in place of the orphan one.
+            let text = removed_meanwhile(path, stopped.contains(path));
             self.mode = Mode::Normal;
             self.info(text);
         }
@@ -683,10 +686,10 @@ impl App {
     /// Stop the sessions of worktrees that git no longer lists (removed
     /// outside meat-proxy), which no row could reach any more. Not while
     /// a repository can't be read: its worktrees are unknown, not gone.
-    /// Returns them all, stopped now or not.
-    fn stop_orphans(&mut self) -> Vec<PathBuf> {
+    /// Returns them all, stopped now or not, and those stopped now.
+    fn stop_orphans(&mut self) -> (Vec<PathBuf>, Vec<PathBuf>) {
         if self.repos.iter().any(|r| r.error.is_some()) {
-            return vec![];
+            return (vec![], vec![]);
         }
         let mut orphans: Vec<PathBuf> = self
             .sessions
@@ -695,12 +698,13 @@ impl App {
             .cloned()
             .collect();
         orphans.sort();
-        let stopped: Vec<String> = orphans
+        let stopped: Vec<PathBuf> = orphans
             .iter()
             .filter(|p| self.stop_session(p))
-            .map(|p| path_name(p))
+            .cloned()
             .collect();
-        match stopped.as_slice() {
+        let names: Vec<String> = stopped.iter().map(|p| path_name(p)).collect();
+        match names.as_slice() {
             [] => {}
             [one] => self.info(format!(
                 "{one} was removed outside meat-proxy · Claude stopped"
@@ -711,7 +715,7 @@ impl App {
                 count(many.len(), "Claude session")
             )),
         }
-        orphans
+        (orphans, stopped)
     }
 
     /// The (repo, worktree) indices of the worktree at `path`.
@@ -1949,7 +1953,8 @@ impl App {
                 let failed = error.is_some();
                 let Some((r, w)) = self.find_worktree(&path) else {
                     self.mode = Mode::Normal;
-                    self.info(removed_meanwhile(&path));
+                    let stopped = self.stop_session(&path);
+                    self.info(removed_meanwhile(&path, stopped));
                     return Action::None;
                 };
                 // When removing loses work, or the worktree is locked, only
@@ -2196,6 +2201,24 @@ impl App {
     /// Git has answered a removal. A session there is stopped only once
     /// git has removed the worktree. On failure the popup (if still open)
     /// shows the reason, so the user can force it with `f`.
+    /// Drop the row of a worktree git no longer lists, ahead of the
+    /// background re-read, keeping the selection in the same repository.
+    fn drop_row(&mut self, path: &Path) {
+        if let Some((r, w)) = self.find_worktree(path) {
+            let selected = self.selected_path().as_deref() == Some(path);
+            self.repos[r].worktrees.remove(w);
+            self.rebuild_rows();
+            // The next worktree, or the one before it if this was the last.
+            if selected && let Some(i) = self.list.selected() {
+                let next = matches!(self.rows.get(i), Some(Row::Worktree(nr, _)) if *nr == r);
+                if !next {
+                    self.list.select(Some(i - 1));
+                }
+            }
+        }
+        self.details.remove(path);
+    }
+
     fn after_remove(&mut self, path: &Path, result: anyhow::Result<()>) {
         // Any error it shows now is git's answer, not our explanation.
         self.popup_explained = false;
@@ -2226,22 +2249,7 @@ impl App {
                     ""
                 };
                 self.info(format!("{done} {name}{kept}{stopped}"));
-                // Drop the row now; git is re-read in the background.
-                if let Some((r, w)) = self.find_worktree(path) {
-                    let selected = self.selected_path().as_deref() == Some(path);
-                    self.repos[r].worktrees.remove(w);
-                    self.rebuild_rows();
-                    // Stay in the same repository: the next worktree, or
-                    // the one before it if this was the last.
-                    if selected && let Some(i) = self.list.selected() {
-                        let next =
-                            matches!(self.rows.get(i), Some(Row::Worktree(nr, _)) if *nr == r);
-                        if !next {
-                            self.list.select(Some(i - 1));
-                        }
-                    }
-                }
-                self.details.remove(path);
+                self.drop_row(path);
                 self.loaded_at = Some(Instant::now());
                 self.request_reload();
                 // The Claude it was opened from is gone: the keyboard
@@ -2252,6 +2260,11 @@ impl App {
             // Not git's refusal: it's gone from git's list, so the popup
             // closes and the next read drops its row.
             Err(e) if e.is::<git::Gone>() || e.is::<git::HalfDone>() => {
+                // Its Claude goes as with a removal, here rather than as
+                // an orphan on the next read (which would say the removal
+                // happened outside), and so does its row.
+                let stopped = self.stop_session(path);
+                self.drop_row(path);
                 self.request_reload();
                 if waiting {
                     self.mode = Mode::Normal;
@@ -2259,12 +2272,15 @@ impl App {
                 match e.downcast_ref::<git::HalfDone>() {
                     Some(h) => {
                         let h = h.0.replace(&*path.to_string_lossy(), &name);
+                        let s = if stopped { " · Claude stopped" } else { "" };
                         self.error(format!(
-                            "Removed {name} from git, but its folder is left: {h}"
+                            "Removed {name} from git{s}, but its folder is left: {h}"
                         ));
                     }
-                    None => self.info(removed_meanwhile(path)),
+                    None => self.info(removed_meanwhile(path, stopped)),
                 }
+                self.return_to_pane = false;
+                self.ensure_focus_valid();
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -2619,12 +2635,13 @@ fn base64(bytes: &[u8]) -> String {
 }
 
 /// What to say of a worktree git stopped listing behind our back.
-fn removed_meanwhile(path: &Path) -> String {
+fn removed_meanwhile(path: &Path, stopped: bool) -> String {
     let name = path_name(path);
+    let stopped = if stopped { " · Claude stopped" } else { "" };
     if path.exists() {
-        format!("{name} was removed from git meanwhile; its folder is still there")
+        format!("{name} was removed from git meanwhile; its folder is still there{stopped}")
     } else {
-        format!("{name} was removed meanwhile")
+        format!("{name} was removed meanwhile{stopped}")
     }
 }
 
@@ -3237,6 +3254,23 @@ mod tests {
         app.on_pty(PtyEvent::Exited(id, exit(1, Some("Hangup"))));
         assert!(app.sessions.is_empty());
         assert_eq!(app.status.text, "Removed a · branch kept · Claude stopped");
+    }
+
+    #[test]
+    fn half_done_and_gone_messages_outlast_their_session_stopping() {
+        for (result, text) in [
+            (
+                git::HalfDone("failed".into()).into(),
+                "Removed a from git · Claude stopped, but its folder is left: failed",
+            ),
+            (git::Gone.into(), "a was removed meanwhile · Claude stopped"),
+        ] {
+            let mut app = pane_app();
+            let (id, _rx) = add_fake(&mut app, &wt_a());
+            app.after_remove(&wt_a(), Err(result));
+            app.on_pty(PtyEvent::Exited(id, exit(1, Some("Hangup"))));
+            assert_eq!(app.status.text, text);
+        }
     }
 
     #[test]
@@ -4975,6 +5009,29 @@ mod tests {
         assert_eq!(
             app.status.text,
             "a was removed from git meanwhile; its folder is still there"
+        );
+    }
+
+    #[test]
+    fn a_half_done_removal_with_a_session_says_so_and_stops_it() {
+        let tmp = TempDir::new("halfsess");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        let (mut app, rx) = git_app(&root);
+        add_fake(&mut app, &a);
+        app.after_remove(&a, Err(git::HalfDone("failed to delete".into()).into()));
+        assert_eq!(app.sessions[&a].state, State::Stopping);
+        assert_eq!(
+            app.status.text,
+            "Removed a from git · Claude stopped, but its folder is left: failed to delete"
+        );
+        // Git's re-read, which no longer lists it, says nothing over it.
+        std::fs::remove_dir_all(root.join(".git/worktrees/a")).unwrap();
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        assert!(
+            app.status.text.starts_with("Removed a from git"),
+            "{}",
+            app.status.text
         );
     }
 
