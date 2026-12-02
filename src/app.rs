@@ -2121,14 +2121,16 @@ impl App {
                     let wt = &mut self.repos[r].worktrees[w];
                     wt.unkept = true;
                     wt.head = head.clone();
-                    // Its commit line too.
-                    self.details.remove(path);
-                    self.request_reload();
                 }
+                // Whatever git refused for (changes, commits, a lock) may
+                // be newer than the last read: read it again, so the
+                // popup's warnings, its f and the details catch up.
+                self.details.remove(path);
+                self.request_reload();
                 let error = if unkept.is_some() {
-                    "It has commits on no branch now. Press f to lose them.".into()
+                    "Committed since this opened.".into()
                 } else if msg.contains("contains modified or untracked files") {
-                    "Git refused: it has uncommitted changes. Press f to discard them.".into()
+                    "Git refused: it has uncommitted changes now.".into()
                 } else {
                     msg.replace(&*path.to_string_lossy(), &name)
                 };
@@ -4375,6 +4377,30 @@ mod tests {
             Some("Removing it loses work: press f if you mean to.")
         );
         assert!(d.exists());
+    }
+
+    #[test]
+    fn changes_made_while_the_popup_was_open_show_once_git_refuses() {
+        let tmp = TempDir::new("latedirt");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        let (mut app, rx) = git_app(&root);
+        app.list.select(Some(2));
+        let path = app.selected_path().unwrap();
+        app.on_key(key(KeyCode::Char('d')));
+        app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
+        assert!(screen(&mut app).contains("y remove"));
+        std::fs::write(a.join("dirt.txt"), "x").unwrap();
+        let result = git::remove_worktree(&root, &path, false);
+        app.after_remove(&path, result);
+        app.handle(AppEvent::Reload(next_reload(&rx))).unwrap();
+        let shown = screen(&mut app);
+        assert!(
+            shown.contains("uncommitted changes (1 file) will be lost"),
+            "{shown}"
+        );
+        assert!(shown.contains("f discard changes & remove"), "{shown}");
+        assert!(!shown.contains("y remove"), "{shown}");
     }
 
     #[test]

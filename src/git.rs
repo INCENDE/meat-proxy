@@ -321,7 +321,7 @@ pub fn set_branch_description(repo: &Path, branch: &str, desc: &str) -> Result<(
 pub fn last_commit(path: &Path) -> Option<String> {
     git(path, &["log", "-1", "--format=%s (%cr)"])
         .ok()
-        .map(|s| s.trim().to_string())
+        .map(|s| s.trim().replace(" (0 seconds ago)", " (just now)"))
 }
 
 #[cfg(test)]
