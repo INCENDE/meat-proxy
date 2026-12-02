@@ -2174,7 +2174,7 @@ impl App {
                 self.details.remove(path);
                 self.request_reload();
                 let error = if unkept.is_some() {
-                    "It has new commits on no branch.".into()
+                    "Its HEAD on no branch moved since this opened.".into()
                 } else if e.downcast_ref::<git::NewChanges>().is_some()
                     || msg.contains("contains modified or untracked files")
                 {
@@ -4638,6 +4638,29 @@ mod tests {
             app.mode,
             Mode::ConfirmRemove { removing: true, .. }
         ));
+    }
+
+    #[test]
+    fn staging_or_deleting_a_listed_file_is_nothing_new_for_f() {
+        let tmp = TempDir::new("fstaged");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        std::fs::write(a.join("new.txt"), "x").unwrap();
+        std::fs::create_dir(a.join("out")).unwrap();
+        std::fs::write(a.join("out/1"), "x").unwrap();
+        let (app, _rx) = git_app(&root);
+        let wt = &app.repos[0].worktrees[1];
+        assert_eq!(
+            wt.changed,
+            Some(2),
+            "an untracked folder counts once, as in git"
+        );
+        let listed = wt.losing();
+        // Its Claude stages one, and adds to the untracked folder.
+        run_git(&a, &["add", "new.txt"]);
+        std::fs::write(a.join("out/2"), "x").unwrap();
+        git::remove_worktree(&root, &wt.path, Some(listed)).unwrap();
+        assert!(!a.exists());
     }
 
     #[test]

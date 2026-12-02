@@ -16,7 +16,7 @@ pub struct Worktree {
     pub prunable: bool,
     /// Number of changed files, filled in by the caller (`None` if unknown).
     pub changed: Option<usize>,
-    /// Those files, as `git status --porcelain` lines: what `f` loses.
+    /// Their paths, as [`changes`] gives them: what `f` loses.
     pub changes: Vec<String>,
     /// Detached on a commit no branch or tag holds: removing the worktree
     /// loses its commits.
@@ -306,7 +306,7 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
 /// listed, so nothing that turned up since goes with it.
 #[derive(Debug, Clone, Default)]
 pub struct Losing {
-    /// `git status --porcelain` lines (status and path) of its changes.
+    /// The paths of its changes, as [`changes`] gives them.
     pub changes: Vec<String>,
     /// Its HEAD (short), when that's on no branch.
     pub head: Option<String>,
@@ -349,7 +349,16 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Resul
         }
     }
     // Without force git refuses changes itself.
-    if forced && path.exists() && changes(path)?.iter().any(|c| !losing.changes.contains(c)) {
+    // A file staged or deleted since is no new loss; one at a new path
+    // is, unless it's in an untracked folder that was listed (whose
+    // files go with it, as the popup said).
+    let listed = |c: &String| {
+        losing
+            .changes
+            .iter()
+            .any(|l| l == c || (l.ends_with('/') && c.starts_with(l.as_str())))
+    };
+    if forced && path.exists() && changes(path)?.iter().any(|c| !listed(c)) {
         return Err(NewChanges.into());
     }
     let path = path.to_string_lossy();
@@ -363,20 +372,20 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Resul
     Ok(())
 }
 
-/// A worktree's changed/untracked files, as `git status --porcelain`
-/// lines (status and path). Without optional locks, so it never takes
-/// `index.lock` (to write back refreshed stat info) under a Claude
-/// session running `git add` or `git commit` there.
+/// The paths of a worktree's changed/untracked files, as `git status`
+/// lists them (an untracked folder as one path ending in `/`). Without
+/// optional locks, so it never takes `index.lock` (to write back
+/// refreshed stat info) under a Claude session running `git add` or
+/// `git commit` there.
 pub fn changes(path: &Path) -> Result<Vec<String>> {
-    // Each untracked file, not just its folder: one added to an untracked
-    // folder is a new change.
-    let args = [
-        "--no-optional-locks",
-        "status",
-        "--porcelain",
-        "--untracked-files=all",
-    ];
-    Ok(git(path, &args)?.lines().map(String::from).collect())
+    Ok(
+        git(path, &["--no-optional-locks", "status", "--porcelain"])?
+            .lines()
+            // "XY path", or "XY old -> new" for a rename.
+            .filter_map(|l| l.get(3..))
+            .map(|p| p.rsplit(" -> ").next().unwrap_or(p).to_string())
+            .collect(),
+    )
 }
 
 /// The prompt a worktree was created with is stored as the git branch
