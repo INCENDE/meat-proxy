@@ -4,14 +4,16 @@ A small terminal UI (built for [Ghostty](https://ghostty.org) on macOS) for a
 worktree-based workflow with the [Claude Code](https://claude.com/claude-code) CLI.
 
 ```
-╭ Worktrees ───────────────╮┏ Claude · add-dark-mode +2 ━━━━━━━━━━━━━━━ working ┓
-│ my-app (3)               │┃ ✻ Adding a dark mode toggle…                      ┃
-│   ◇◉ main                │┃                                                   ┃
-│▌  ●⠹ add-dark-mode +2    │┃   Edit src/settings.tsx                           ┃
-│   ○  fix-login-redirect  │┃                                                   ┃
-│ api-server (1)           │┃ > _                                               ┃
-│   ◆! main                │┃                                                   ┃
-╰──────────────────────────╯┗ ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? help ━━━━━┛
+╭ Worktrees ─────────╮┏ add-dark-mode +2 · Dark mode toggle ━━━━━━━━ ⠹ working ┓
+│  my-app (3)        │┃ ✻ Adding a dark mode toggle…                           ┃
+│  ◉ main            │┃                                                        ┃
+│▌ ⠹ add-dark-mo… +2 │┃   Edit src/settings.tsx                                ┃
+│  ○ fix-login-redi… │┃                                                        ┃
+│  api-server (1)    │┃ > _                                                    ┃
+│  ! main +1         │┃                                                        ┃
+│                    │┃                                                        ┃
+╰────────────────────╯┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+                                                                        ⌥? help
 ```
 
 - **Sidebar grouped by git repository**, listing every worktree of each repo.
@@ -36,11 +38,18 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   ("missing"; press `d` to clean it up, which only makes git forget it).
   `+N` after a name is its number of changed files. `✗` always means an
   error: after a repository's name, git couldn't read it (the details pane
-  says why). The help (`?`) has a legend of these icons and the session
-  badges below.
-- Key hints (on panel borders, popups, the status bar and the details
-  pane) show each key in bold and its action in plain text, so they stay
-  readable on light as well as dark themes.
+  says why). A worktree with a Claude session shows that session's badge
+  (below) in place of these icons, so each row has one icon. The help (`?`)
+  has a legend of the icons and badges.
+- The Claude pane is kept minimal: no key hints on its border, just the
+  help key (`?`, or `⌥?` from the pane) in the status bar. Its header names
+  the worktree and its changed files, then its branch if that differs and
+  the topic Claude gives its window (each left out whole when there's no
+  room), and on the right the session's state. Once Claude exits, the
+  pane's last line names its keys (`⏎` restart, `x` close).
+- Key hints (on popups, the status bar and the details pane) show each key
+  in bold and its action in plain text, so they stay readable on light as
+  well as dark themes.
 
 ## Install
 
@@ -72,7 +81,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `o`                    | open Claude in a new Ghostty window                      |
 | `w`                    | toggle what Enter does: Claude in the pane vs. a new Ghostty window |
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
-| `d`                    | remove worktree (asks first; branch is kept — `y` remove, or `f` discard & remove if it has changes; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
+| `d`                    | remove worktree (asks first; branch is kept; `y` remove, or `f` discard changes & remove if it has changes; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
 | `a`                    | add a repository by path                                 |
 | `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
@@ -128,14 +137,14 @@ read](#how-statuses-are-read)):
 
 | Sidebar badge | Pane header   | Meaning                                                        |
 | ------------- | ------------- | -------------------------------------------------------------- |
-| spinner       | `working`     | Claude is working on a turn (it shows "esc to interrupt")      |
-| `!`           | `needs you`   | Claude asks a question, such as a permission prompt (the badge also shows when it rang the bell) |
-| `✓` (green)   | `done`        | Claude finished a turn while you were looking elsewhere        |
-| `✗` (red)     | `error`       | the turn ended on an API error                                 |
-| `◉`           | `ready` or `done` | Claude waits at its prompt                                 |
-| `◌`           | `stopping…`   | Claude is stopping                                             |
-| `■`           | `exited`      | Claude exited normally                                         |
-| `✗` (red)     | `exited with code N`, `stopped (…)` | Claude exited with an error or was stopped from outside |
+| spinner       | `⠹ working`   | Claude is working on a turn (it shows "esc to interrupt")      |
+| `!`           | `! needs you` | Claude asks a question, such as a permission prompt (the badge also shows when it rang the bell) |
+| `✓` (green)   | `✓ done`      | Claude finished a turn while you were looking elsewhere        |
+| `✗` (red)     | `✗ error`     | the turn ended on an API error                                 |
+| `◉` (green)   | `◉ ready`, or a seen `✓ done` / `✗ error` | Claude waits at its prompt                     |
+| `◌`           | `◌ stopping…` | Claude is stopping                                             |
+| `■`           | `■ exited`    | Claude exited normally                                         |
+| `✗` (red)     | `✗ exited with code N`, `✗ stopped (…)` | Claude exited with an error or was stopped from outside |
 
 The `✓` and `✗` badges for a finished turn stay until you focus that
 session. The status bar also tells you when a session in the background is
@@ -237,7 +246,7 @@ history. To scroll the Claude pane:
 - In the sidebar, press `PgUp` / `PgDn`.
 
 While scrolled back, a scrollbar shows on the pane's right edge and the
-bottom border shows how many lines back you are. Typing or pasting into
+header shows how many lines back you are. Typing or pasting into
 Claude returns to the live screen.
 
 Claude Code's fullscreen renderer keeps the transcript itself, so there is

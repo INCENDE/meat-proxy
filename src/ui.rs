@@ -8,14 +8,23 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Scrollbar,
-    ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, Padding, Paragraph,
+    Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use std::path::Path;
 use tui_term::widget::{Cursor, PseudoTerminal};
+use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ACCENT: Color = Color::Cyan;
+/// A session waiting at its prompt with nothing new to report, in the
+/// sidebar and the pane's header alike.
+const READY: Style = Style::new().fg(Color::Green);
+
+/// The spinner's current frame.
+fn spinner(app: &App) -> &'static str {
+    SPINNER[app.spinner_frame() % SPINNER.len()]
+}
 
 /// The screen's regions. The sidebar is always there; the right side
 /// whenever there's room for a border and a cell.
@@ -29,9 +38,9 @@ pub fn layout(area: Rect) -> Areas {
     let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let w = main.width;
     let sidebar_w = if w >= 80 {
-        (w / 4).clamp(24, 34)
+        (w / 5).clamp(22, 30)
     } else {
-        (w * 3 / 10).clamp(16, 24).min(w)
+        (w / 4).clamp(16, 20).min(w)
     };
     let [sidebar, right] =
         Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(0)]).areas(main);
@@ -96,7 +105,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 input,
                 error.as_deref(),
                 hint,
-                7,
+                5,
             );
         }
         Mode::ConfirmRemove {
@@ -104,9 +113,8 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             removing: true,
             ..
         } => {
-            let spinner = SPINNER[app.spinner_frame() % SPINNER.len()];
             let lines = vec![Line::from(vec![
-                Span::styled(spinner, Style::new().fg(ACCENT)),
+                Span::styled(spinner(app), Style::new().fg(ACCENT)),
                 " Removing worktree ".into(),
                 crate::app::path_name(path).bold(),
                 "…".into(),
@@ -125,9 +133,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             };
             let w = &app.repos[r].worktrees[wi];
             let branch = w.branch.as_deref().unwrap_or("(detached)");
+            // The path stays on one line, losing its start first.
+            let room = usize::from(popup_width(f.area().width).saturating_sub(POPUP_CHROME));
             let mut lines = vec![
                 Line::from(vec!["Remove worktree ".into(), w.name().bold(), "?".into()]),
-                Line::from(tilde(&w.path).dim()),
+                Line::from(ellipsize_start(&tilde(&w.path), room).dim()),
                 Line::default(),
             ];
             if w.prunable {
@@ -137,15 +147,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
             lines.push(Line::from(format!("Branch {branch} is kept.")));
             if let Some(n) = w.changed.filter(|&n| n > 0) {
-                let warn = Style::new().yellow();
                 lines.push(Line::styled(
                     format!(
-                        "⚠ Its uncommitted changes ({}) will be lost.",
+                        "⚠ Its uncommitted changes ({}) will be lost for good.",
                         count(n, "file")
                     ),
-                    warn,
+                    Style::new().yellow(),
                 ));
-                lines.push(Line::styled("  This can't be undone.", warn));
             }
             if running_at(app, &w.path) {
                 lines.push(Line::from("Its Claude session will be stopped."));
@@ -159,7 +167,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             let hint: &[(&str, &str)] = if w.is_dirty() {
                 &[("f", "discard changes & remove"), CANCEL]
             } else if error.is_some() {
-                &[("y", "remove"), ("f", "discard & remove"), CANCEL]
+                &[("y", "remove"), ("f", "discard changes & remove"), CANCEL]
             } else {
                 &[("y", "remove"), CANCEL]
             };
@@ -276,15 +284,19 @@ const PANE_KEYS: &[(&str, &str)] = &[
 const LEGEND: &[(&str, &str)] = &[
     ("● ○  ◆ ◇", "changes · clean (◆ ◇: main worktree)"),
     ("⊘  ✗", "folder missing · error"),
-    ("⠹  !", "Claude is working · needs you"),
+    ("⠹  !  ◌", "working · needs you · stopping"),
     ("✓  ◉  ■", "turn done · ready · exited"),
     ("y  f", "confirm · discard changes & remove"),
     ("", "other keys cancel · y f work after 0.4 s"),
 ];
 
+/// The width of the help's key column.
+const HELP_KEY_WIDTH: usize = 12;
+
 /// The help text: the sidebar's keys, the pane's, the icons and the
-/// prompt's keys.
-fn help_lines(focus_key: &str, open_in_window: bool) -> Vec<Line<'static>> {
+/// prompt's keys. Descriptions wider than `width` less the key column wrap
+/// under themselves, keeping the two columns.
+fn help_lines(focus_key: &str, open_in_window: bool, width: usize) -> Vec<Line<'static>> {
     let accent = Style::new().fg(ACCENT).bold();
     let key_text = |key: &str| key.replace("{key}", focus_key);
     let opens = if open_in_window {
@@ -292,13 +304,19 @@ fn help_lines(focus_key: &str, open_in_window: bool) -> Vec<Line<'static>> {
     } else {
         "in the pane"
     };
-    let row = |&(key, desc): &(&str, &str)| {
-        Line::from(vec![
-            Span::styled(format!("{:<12}", key_text(key)), accent),
-            Span::raw(desc.replace("{opens}", opens)),
-        ])
+    let desc_width = width.saturating_sub(HELP_KEY_WIDTH).max(1);
+    let rows = |&(key, desc): &(&str, &str)| {
+        let desc = desc.replace("{opens}", opens);
+        let mut key = Some(format!("{:<HELP_KEY_WIDTH$}", key_text(key)));
+        wrap_words(&desc, desc_width)
+            .into_iter()
+            .map(|part| {
+                let key = key.take().unwrap_or_else(|| " ".repeat(HELP_KEY_WIDTH));
+                Line::from(vec![Span::styled(key, accent), Span::raw(part)])
+            })
+            .collect::<Vec<_>>()
     };
-    let mut lines: Vec<Line> = KEYS.iter().map(row).collect();
+    let mut lines: Vec<Line> = KEYS.iter().flat_map(rows).collect();
     for (title, keys) in [
         ("In the Claude pane", PANE_KEYS),
         ("Icons and confirmations", LEGEND),
@@ -306,7 +324,25 @@ fn help_lines(focus_key: &str, open_in_window: bool) -> Vec<Line<'static>> {
     ] {
         lines.push(Line::default());
         lines.push(Line::from(title.bold()));
-        lines.extend(keys.iter().map(row));
+        lines.extend(keys.iter().flat_map(rows));
+    }
+    lines
+}
+
+/// `text` in lines of at most `width` columns, broken between words. A
+/// word wider than that gets a line of its own (and is cut when drawn).
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    for word in text.split(' ') {
+        let line = lines.last_mut().expect("never empty");
+        if line.is_empty() {
+            line.push_str(word);
+        } else if Line::from(format!("{line} {word}")).width() <= width {
+            line.push(' ');
+            line.push_str(word);
+        } else {
+            lines.push(word.to_string());
+        }
     }
     lines
 }
@@ -315,10 +351,19 @@ fn help_lines(focus_key: &str, open_in_window: bool) -> Vec<Line<'static>> {
 /// `App::help_scroll`) and shows a scrollbar on its right border.
 fn draw_help(f: &mut Frame, app: &mut App) {
     let screen = f.area();
-    let lines = help_lines(app.focus_key.label(), app.open_in_window);
-    let width = popup_fit_width(screen.width, &lines, HELP_HINT);
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let total = text.line_count(width.saturating_sub(POPUP_CHROME)) as u16;
+    let (focus_key, window) = (app.focus_key.label(), app.open_in_window);
+    let width = popup_fit_width(
+        screen.width,
+        &help_lines(focus_key, window, usize::MAX),
+        HELP_HINT,
+    );
+    let lines = help_lines(
+        focus_key,
+        window,
+        usize::from(width.saturating_sub(POPUP_CHROME)),
+    );
+    let total = lines.len() as u16;
+    let text = Paragraph::new(lines);
     // Borders, and a margin row above and below.
     let height = (total + 2).min(screen.height.saturating_sub(2));
     let rows = height.saturating_sub(2);
@@ -328,7 +373,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
     let hint = if max > 0 { HELP_SCROLL_HINT } else { HELP_HINT };
     let area = centered(screen, width, height);
     f.render_widget(Clear, area);
-    let block = popup_block(" Help ", hint).padding(Padding::horizontal(1));
+    let block = popup_block(" Help ", hint, area.width).padding(Padding::horizontal(1));
     f.render_widget(text.scroll((app.help_scroll, 0)).block(block), area);
     if max > 0 {
         let mut bar = ScrollbarState::new(usize::from(max) + 1)
@@ -358,49 +403,51 @@ fn running_at(app: &App, path: &Path) -> bool {
     app.sessions.get(path).is_some_and(PaneSession::is_running)
 }
 
-/// One cell showing a session's state, after the git icon.
-fn badge(app: &App, s: Option<&PaneSession>) -> Span<'static> {
-    let Some(s) = s else {
-        return Span::raw(" ");
-    };
-    match &s.state {
-        State::Running if s.working() => Span::styled(
-            SPINNER[app.spinner_frame() % SPINNER.len()],
-            Style::new().fg(ACCENT),
-        ),
-        // How it ended matters more than an old bell or unseen start.
-        State::Exited(info) if info.success => Span::styled("■", Style::new().dim()),
-        State::Exited(_) => Span::styled("✗", Style::new().red().bold()),
-        _ if s.attention => Span::styled("!", Style::new().yellow().bold()),
-        State::Running if s.unseen => match s.last_turn {
-            Some(Outcome::Error) => Span::styled("✗", Style::new().red().bold()),
-            _ => Span::styled("✓", Style::new().green().bold()),
-        },
-        State::Running => Span::styled("◉", Style::new().green()),
-        State::Stopping => Span::styled("◌", Style::new().dim()),
+/// The sidebar's one-cell version of `session_state`, which takes the
+/// git icon's place. Two things differ: a bell rung while elsewhere
+/// (`attention`) shows as "needs you" too, and a finished turn's ✓ or ✗
+/// goes back to ◉ once seen, so the badge only calls for what's new. How
+/// a session ended, or that it's working, comes first.
+fn badge(app: &App, s: &PaneSession) -> Span<'static> {
+    let ended = matches!(s.state, State::Exited(_));
+    if s.attention && !ended && !s.working() {
+        Span::styled("!", Style::new().yellow().bold())
+    } else if s.is_running() && s.activity == Activity::Idle && !s.unseen {
+        Span::styled("◉", READY)
+    } else {
+        let (glyph, _, style) = session_state(app, s);
+        Span::styled(glyph, style)
     }
 }
 
+/// Marks the sidebar's selected row, a space after it; other rows get as
+/// many spaces.
+const SELECTED: &str = "▌";
+
 fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
-    let compact = area.width < 24;
-    // Borders and the highlight symbol.
-    let room = usize::from(area.width).saturating_sub(3);
+    let compact = area.width < 22;
+    // Borders, the highlight symbol and its space, and a column of gutter
+    // on the right.
+    let room = usize::from(area.width).saturating_sub(2 + SELECTED.width() + 1 + 1);
     let items: Vec<ListItem> = app
         .rows
         .iter()
         .map(|row| match *row {
             Row::Repo(r) => {
                 let repo = &app.repos[r];
-                let count = format!(" ({})", repo.worktrees.len());
-                let count = if compact { String::new() } else { count };
+                let suffix = if compact {
+                    String::new()
+                } else {
+                    format!(" ({})", repo.worktrees.len())
+                };
                 let flag = if repo.error.is_some() { 2 } else { 0 };
-                let name_room = room.saturating_sub(count.chars().count() + flag);
+                let name_room = room.saturating_sub(suffix.width() + flag);
                 let mut spans = vec![
                     Span::styled(
                         ellipsize_end(&repo.name(), name_room),
                         Style::new().fg(ACCENT).bold(),
                     ),
-                    Span::styled(count, Style::new().dim()),
+                    Span::styled(suffix, Style::new().dim()),
                 ];
                 if repo.error.is_some() {
                     // ✗ means "error" everywhere; ! means "needs you".
@@ -418,7 +465,8 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 };
                 // Filled when it has changes, hollow when clean, so this
                 // doesn't rest on the colour (or on the +N, which compact
-                // sidebars drop). ✗ is kept for errors.
+                // sidebars drop unless a session badge hides the icon). ✗
+                // is kept for errors.
                 let (icon, style) = if wt.prunable {
                     ("⊘", Style::new().red())
                 } else if wt.is_main && dirty {
@@ -435,20 +483,26 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     wt.name()
                 };
-                let plus = match wt.changed.filter(|_| dirty && !compact) {
+                // One icon: Claude's state while it has a session, else git's.
+                let session = app.sessions.get(&wt.path);
+                // A badge hides the filled icon, so the +N stays to show
+                // the changes.
+                let show_plus = !compact || session.is_some();
+                let suffix = match wt.changed.filter(|_| dirty && show_plus) {
                     Some(n) => format!(" +{n}"),
                     None if wt.prunable && !compact => " missing".into(),
                     None => String::new(),
                 };
-                // "  " icon badge " " label plus
-                let label_room = room.saturating_sub(5 + plus.chars().count());
+                let icon = match session {
+                    Some(s) => badge(app, s),
+                    None => Span::styled(icon, style),
+                };
+                let label_room = room.saturating_sub(2 + suffix.width());
                 let spans = vec![
-                    Span::raw("  "),
-                    Span::styled(icon, style),
-                    badge(app, app.sessions.get(&wt.path)),
+                    icon,
                     Span::raw(" "),
                     Span::raw(ellipsize_end(&label, label_room)),
-                    Span::styled(plus, Style::new().dim()),
+                    Span::styled(suffix, Style::new().dim()),
                 ];
                 ListItem::new(Line::from(spans))
             }
@@ -460,27 +514,33 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
 
     if items.is_empty() {
         let p = Paragraph::new(vec![
-            Line::from("No repositories yet."),
+            Line::from("No repositories"),
             Line::default(),
-            Line::from(vec!["Press ".into(), "a".fg(ACCENT), " to add one,".into()]),
-            Line::from("or launch from inside a repo."),
+            hint_line(&[("a", "add one")], false),
         ])
-        .block(block)
+        .block(block.padding(Padding::horizontal(1)))
         .wrap(Wrap { trim: false });
         f.render_widget(p, area);
         return;
     }
 
     // While the pane has the keys, the selection stays visible but quiet.
-    let (highlight, symbol) = if focused {
-        (Modifier::REVERSED | Modifier::BOLD, Span::raw("▌"))
+    // The marker itself is never reversed, which would notch it.
+    let (highlight, mark) = if focused {
+        (
+            Modifier::REVERSED | Modifier::BOLD,
+            Style::new().not_reversed(),
+        )
     } else {
-        (Modifier::BOLD, Span::styled("▌", Style::new().dim()))
+        (Modifier::BOLD, Style::new().dim())
     };
+    let symbol = Line::from(vec![Span::styled(SELECTED, mark), Span::raw(" ")]);
+    // Always: rows keep their place whether or not one is selected.
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::new().add_modifier(highlight))
-        .highlight_symbol(symbol);
+        .highlight_symbol(symbol)
+        .highlight_spacing(HighlightSpacing::Always);
     f.render_stateful_widget(list, area, &mut app.list);
 }
 
@@ -499,7 +559,27 @@ fn panel(focused: bool) -> Block<'static> {
         .border_style(style)
 }
 
-/// The shown Claude session in a bordered terminal.
+/// The pane's title within `room` columns: `name` and its `plus` (the
+/// changed files) first, cutting the name if need be, then each of
+/// `extras` after a "·" while they fit whole.
+fn pane_title(name: &str, plus: &str, extras: &[String], room: usize) -> String {
+    let plus_width = plus.width();
+    // Cut the name rather than the +N, unless that leaves too little of it.
+    let mut title = if name.width() + plus_width <= room || room < plus_width + 4 {
+        ellipsize_end(&format!("{name}{plus}"), room)
+    } else {
+        format!("{}{plus}", ellipsize_end(name, room - plus_width))
+    };
+    for extra in extras {
+        let part = format!(" · {extra}");
+        if title.width() + part.width() > room {
+            break;
+        }
+        title.push_str(&part);
+    }
+    title
+}
+
 /// What a session's window title says it's about, for the pane's header.
 /// Claude starts its title with a status glyph (a spinner while working),
 /// which the header's state label already covers, and says just "Claude
@@ -511,12 +591,12 @@ fn topic(title: &str) -> Option<&str> {
     (!t.is_empty() && t != "Claude Code").then_some(t)
 }
 
+/// The shown Claude session in a bordered terminal.
 fn draw_session(f: &mut Frame, app: &App, area: Rect) {
     let Some(s) = app.shown_session() else {
         return;
     };
     let focused = app.focus == Focus::Pane;
-    let key = app.focus_key.label();
     let wt = app
         .repos
         .iter()
@@ -526,58 +606,53 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
     let parser = s.lock();
     let screen = parser.screen();
 
-    let mut title = format!("Claude · {}", crate::app::path_name(&s.path));
-    if let Some(wt) = wt {
-        if let Some(b) = &wt.branch
-            && b != &wt.name()
-        {
-            title.push_str(&format!(" · {b}"));
-        }
-        if let Some(n) = wt.changed.filter(|&n| n > 0) {
-            title.push_str(&format!(" +{n}"));
-        }
+    let name = crate::app::path_name(&s.path);
+    let plus = wt
+        .and_then(|wt| wt.changed)
+        .filter(|&n| n > 0)
+        .map(|n| format!(" +{n}"))
+        .unwrap_or_default();
+    // Less important parts come later and are only shown whole.
+    let mut extras = vec![];
+    if let Some(b) = wt.and_then(|wt| wt.branch.as_ref()).filter(|&b| *b != name) {
+        extras.push(b.clone());
     }
     if let Some(t) = parser.callbacks().title.as_deref().and_then(topic) {
-        title.push_str(&format!(" — {t}"));
+        extras.push(t.to_string());
     }
-    let (state, state_style) = session_state(app, s);
-    let width = usize::from(area.width);
-    // The state label gives way first when the title needs the room.
-    let mut state = format!(" {state} ");
     let scrolled = screen.scrollback();
-    let mut title_room = width.saturating_sub(state.chars().count() + 4);
-    if title_room < 12 {
-        state.clear();
-        title_room = width.saturating_sub(3);
-    }
-    let back = format!("{} back", count(scrolled, "line"));
-    let enter_or_key = format!("⏎ {key}");
-    let hint: &[(&str, &str)] = match (&s.state, focused) {
-        _ if scrolled > 0 => &[("↑", &back), ("⇧PgDn", "down"), ("⇧End", "live")],
-        (State::Exited(_), true) => &[("⏎", "restart"), ("x", "close"), ("esc", "sidebar")],
-        (_, true) => &[
-            ("⌥H", "sidebar"),
-            ("⌥J ⌥K", "switch"),
-            ("⌥N", "new"),
-            ("⌥?", "help"),
-        ],
-        (State::Running, false) => &[(&enter_or_key, "focus"), ("x", "stop")],
-        (State::Stopping, false) => &[(key, "focus")],
-        (State::Exited(_), false) => &[("⏎", "restart"), ("x", "close"), (key, "focus")],
+    // While scrolled back, the label says how far; typing returns to live.
+    let (glyph, label, state_style) = if scrolled > 0 {
+        (
+            "↑",
+            format!("{} back", count(scrolled, "line")),
+            Style::new().fg(ACCENT).bold(),
+        )
+    } else {
+        session_state(app, s)
     };
+    // The state label gives way when the title needs the room: to its
+    // glyph, then entirely. The title gets the rest, less the corners, a
+    // space either side of it and at least one ─ before the state.
+    const HEADER_CHROME: usize = 2 + 2 + 1;
+    const MIN_TITLE: usize = 12;
+    let width = usize::from(area.width);
+    let room = |state: &str| width.saturating_sub(HEADER_CHROME + state.width());
+    let state = [format!(" {glyph} {label} "), format!(" {glyph} ")]
+        .into_iter()
+        .find(|state| room(state) >= MIN_TITLE)
+        .unwrap_or_default();
+    // No key hints on the border: the pane stays minimal, and the status
+    // bar's help lists the keys.
+    let title = pane_title(&name, &plus, &extras, room(&state));
     let block = panel(focused)
-        .title(Span::styled(
-            ellipsize_end(&format!(" {title} "), title_room),
-            Style::new().bold(),
-        ))
-        .title_top(Line::from(Span::styled(state, state_style)).right_aligned())
-        .title_bottom(fit_line(hint_line(hint, true), width.saturating_sub(2)));
+        .title(Span::styled(format!(" {title} "), Style::new().bold()))
+        .title_top(Line::from(Span::styled(state, state_style)).right_aligned());
     let inner = block.inner(area);
     f.render_widget(block, area);
 
     if !fits(&inner) {
-        let note =
-            Paragraph::new("Too narrow for Claude — widen the window").wrap(Wrap { trim: true });
+        let note = Paragraph::new("Too small - enlarge the window").wrap(Wrap { trim: true });
         f.render_widget(note, inner);
         return;
     }
@@ -621,9 +696,8 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     if let State::Exited(info) = &s.state {
-        // The keys are in the hint right below, which follows the focus.
-        let mark = if info.success { "■" } else { "✗" };
-        let banner = format!(" {mark} Claude {} ", info.describe());
+        // The header says how it ended; the pane has no key hints, so the
+        // banner names what can be done now.
         let last = Rect {
             y: inner.y + inner.height - 1,
             height: 1,
@@ -634,33 +708,36 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::new().on_red().white()
         };
+        // Patched onto each span, whose own colour would otherwise win.
+        let mut banner = hint_line(&[("⏎", "restart"), ("x", "close")], true);
+        for span in &mut banner.spans {
+            span.style = span.style.patch(style);
+        }
         f.render_widget(Clear, last);
-        f.render_widget(
-            Paragraph::new(ellipsize_end(&banner, usize::from(inner.width))).style(style),
-            last,
-        );
+        f.render_widget(Paragraph::new(banner).style(style), last);
     }
 }
 
-/// The pane's state label and its colour: what Claude is doing, or how
-/// its last turn or the session ended.
-fn session_state(app: &App, s: &PaneSession) -> (String, Style) {
+/// The pane's state: a glyph, a label and their colour, for what Claude
+/// is doing, or how its last turn or the session ended.
+fn session_state(app: &App, s: &PaneSession) -> (&'static str, String, Style) {
     match &s.state {
         State::Running => match s.activity {
             Activity::Busy => (
-                format!("{} working", SPINNER[app.spinner_frame() % SPINNER.len()]),
+                spinner(app),
+                "working".into(),
                 Style::new().fg(ACCENT).bold(),
             ),
-            Activity::Waiting => ("! needs you".into(), Style::new().yellow().bold()),
+            Activity::Waiting => ("!", "needs you".into(), Style::new().yellow().bold()),
             Activity::Idle => match s.last_turn {
-                Some(Outcome::Done) => ("✓ done".into(), Style::new().green().bold()),
-                Some(Outcome::Error) => ("✗ error".into(), Style::new().red().bold()),
-                None => ("ready".into(), Style::new().dim()),
+                Some(Outcome::Done) => ("✓", "done".into(), Style::new().green().bold()),
+                Some(Outcome::Error) => ("✗", "error".into(), Style::new().red().bold()),
+                None => ("◉", "ready".into(), READY),
             },
         },
-        State::Stopping => ("◌ stopping…".into(), Style::new().dim()),
-        State::Exited(info) if info.success => (info.describe(), Style::new().dim()),
-        State::Exited(info) => (format!("✗ {}", info.describe()), Style::new().red().bold()),
+        State::Stopping => ("◌", "stopping…".into(), Style::new().dim()),
+        State::Exited(info) if info.success => ("■", info.describe(), Style::new().dim()),
+        State::Exited(info) => ("✗", info.describe(), Style::new().red().bold()),
     }
 }
 
@@ -677,13 +754,10 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     let mut lines: Vec<Line> = vec![];
 
     match app.selected_row() {
-        None if app.repos.is_empty() => lines.push(Line::from(vec![
-            "Add a repository with ".into(),
-            "a".fg(ACCENT),
-            ", then press ".into(),
-            "n".fg(ACCENT),
-            " to start a task.".into(),
-        ])),
+        None if app.repos.is_empty() => {
+            // The sidebar offers `a`; this says what comes after.
+            lines.push(Line::from("Then press n to start a task.".dim()));
+        }
         None => {}
         Some(Row::Repo(r)) => {
             let repo = &app.repos[r];
@@ -786,13 +860,9 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
-    let mode = if app.open_in_window { "window" } else { "pane" };
     let mut left = Line::from(" ");
     if let Some(msg) = &app.busy {
-        left.push_span(Span::styled(
-            SPINNER[app.spinner_frame() % SPINNER.len()],
-            Style::new().fg(ACCENT),
-        ));
+        left.push_span(Span::styled(spinner(app), Style::new().fg(ACCENT)));
         left.push_span(format!(" {msg}… "));
     }
     let status = &app.status;
@@ -804,50 +874,56 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let room = usize::from(area.width).saturating_sub(left.width());
     left.push_span(Span::styled(ellipsize_end(&text, room), style));
 
-    // The hint makes way for messages that need the room.
-    let opens = format!("opens: {mode}");
+    // Only offered where it opens help: popups and inputs take `?`
+    // themselves. It makes way for messages that need the room.
     let hint: &[(&str, &str)] = if app.focus == Focus::Pane {
-        &[(app.focus_key.label(), "sidebar"), ("⌥?", "help")]
+        &[("⌥?", "help")]
     } else {
-        // Same words as `w` in the help.
-        &[("⏎", &opens), ("?", "help")]
+        &[("?", "help")]
     };
     let right = hint_line(hint, true);
-    let fits = left.width() + right.width() <= usize::from(area.width);
+    let room_for_hint = left.width() + right.width() <= usize::from(area.width);
     f.render_widget(left, area);
-    if fits {
-        let [_, right_area] =
-            Layout::horizontal([Constraint::Min(0), Constraint::Length(right.width() as u16)])
-                .areas(area);
-        f.render_widget(right, right_area);
+    if room_for_hint && matches!(app.mode, Mode::Normal) {
+        f.render_widget(right.right_aligned(), area);
     }
 }
 
-/// Cut `s` to at most `max` characters, ending with "…" if shortened.
+/// Cut `s` to at most `max` columns, ending with "…" if shortened.
 fn ellipsize_end(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        return s.to_string();
-    }
-    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
-    if max > 0 {
-        out.push('…');
-    }
-    out
-}
-
-/// Cut `s` to at most `max` characters, keeping its end and starting with
-/// "…" if shortened. Used for paths, whose last part is the useful one.
-fn ellipsize_start(s: &str, max: usize) -> String {
-    let len = s.chars().count();
-    if len <= max {
+    if s.width() <= max {
         return s.to_string();
     }
     if max == 0 {
         return String::new();
     }
-    let mut out = String::from("…");
-    out.extend(s.chars().skip(len - (max - 1)));
+    let mut out = take_width(s.chars(), max - 1);
+    out.push('…');
     out
+}
+
+/// Cut `s` to at most `max` columns, keeping its end and starting with
+/// "…" if shortened. Used for paths, whose last part is the useful one.
+fn ellipsize_start(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let end: String = take_width(s.chars().rev(), max - 1).chars().rev().collect();
+    format!("…{end}")
+}
+
+/// The leading `chars` that fit in `max` columns.
+fn take_width(chars: impl Iterator<Item = char>, max: usize) -> String {
+    let mut width = 0;
+    chars
+        .take_while(|c| {
+            width += c.width().unwrap_or(0);
+            width <= max
+        })
+        .collect()
 }
 
 fn centered(area: Rect, width: u16, height: u16) -> Rect {
@@ -862,20 +938,41 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
-/// A popup's frame. Its hint isn't dimmed: a popup has the keyboard, and
-/// its keys (which confirm, which cancel) are what the user needs next.
-fn popup_block<'a>(title: &'a str, hint: &[(&str, &str)]) -> Block<'a> {
-    Block::bordered()
+/// A popup's frame, `width` columns wide. Its hint isn't dimmed: a popup
+/// has the keyboard, and its keys (which confirm, which cancel) are what
+/// the user needs next. A hint too wide for the border loses entries (see
+/// `fit_hints`).
+fn popup_block<'a>(title: &'a str, hint: &[(&str, &str)], width: u16) -> Block<'a> {
+    let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(title.bold())
-        .title_bottom(hint_line(hint, true))
+        .title(title.bold());
+    let hint = fit_hints(hint, usize::from(width.saturating_sub(2)));
+    if hint.is_empty() {
+        block
+    } else {
+        block.title_bottom(hint_line(&hint, true))
+    }
+}
+
+/// The entries of `hints` that fit on a border `width` columns wide, each
+/// whole: all of them, else the first and last (confirm and cancel) with
+/// as many middle ones as fit, else just the first.
+fn fit_hints<'a>(hints: &[(&'a str, &'a str)], width: usize) -> Vec<(&'a str, &'a str)> {
+    let mut kept = hints.to_vec();
+    while kept.len() > 2 && hint_line(&kept, true).width() > width {
+        kept.remove(kept.len() - 2);
+    }
+    if hint_line(&kept, true).width() > width {
+        kept.truncate(1);
+    }
+    kept
 }
 
 /// Key hints, "key action · key action": keys bold, actions in the
-/// normal text colour and only the separators dim, so they stay legible on light themes too
-/// (where dim text fades). A hint with no key is just its words. `pad`
-/// adds a space at each end, for a border.
+/// normal text colour and only the separators dim, so they stay legible on
+/// light themes too (where dim text fades). A hint with no key is just its
+/// words. `pad` adds a space at each end, for a border.
 fn hint_line(hints: &[(&str, &str)], pad: bool) -> Line<'static> {
     // On a border, a title takes the border's style (dim, or the accent
     // colour) unless its spans say otherwise.
@@ -900,26 +997,6 @@ fn hint_line(hints: &[(&str, &str)], pad: bool) -> Line<'static> {
     Line::from(spans)
 }
 
-/// `line` cut to `max` columns, ending with "…" if shortened.
-fn fit_line(line: Line<'static>, max: usize) -> Line<'static> {
-    if line.width() <= max {
-        return line;
-    }
-    let mut out = Line::default();
-    let mut room = max;
-    for span in line.spans {
-        let w = span.content.chars().count();
-        if w < room {
-            room -= w;
-            out.push_span(span);
-        } else {
-            out.push_span(Span::styled(ellipsize_end(&span.content, room), span.style));
-            break;
-        }
-    }
-    out
-}
-
 /// A popup's borders plus one column of padding on each side.
 const POPUP_CHROME: u16 = 4;
 
@@ -937,16 +1014,28 @@ fn popup_fit_width(screen_width: u16, lines: &[Line], hint: &[(&str, &str)]) -> 
 }
 
 /// A popup sized to fit its content (wrapping on narrow screens), with key
-/// hints on the bottom border.
-fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, hint: &[(&str, &str)]) {
+/// hints on the bottom border. Every one of a confirmation's keys matters,
+/// so a hint too wide for the border goes under the content instead.
+fn draw_popup(f: &mut Frame, title: &str, mut lines: Vec<Line>, hint: &[(&str, &str)]) {
     let width = popup_fit_width(f.area().width, &lines, hint);
+    let hint = if hint_line(hint, true).width() > usize::from(width.saturating_sub(2)) {
+        lines.push(Line::default());
+        lines.push(hint_line(hint, false));
+        &[]
+    } else {
+        hint
+    };
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     let height = text.line_count(width.saturating_sub(POPUP_CHROME)) as u16 + 2;
     let area = centered(f.area(), width, height);
     f.render_widget(Clear, area);
-    let block = popup_block(title, hint).padding(Padding::horizontal(1));
+    let block = popup_block(title, hint, area.width).padding(Padding::horizontal(1));
     f.render_widget(text.block(block), area);
 }
+
+/// An input's width, wider than `popup_width`: inputs don't fit their
+/// content, and a prompt wraps less in a wider box.
+const INPUT_WIDTH: u16 = 70;
 
 /// A text input box that grows with its content up to 60% of the screen
 /// height, scrolled so the cursor (at the end) stays visible. `error` is shown
@@ -973,18 +1062,19 @@ fn draw_input(
     let error = error.map(|e| Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }));
 
     let screen = f.area();
-    // Borders plus one column of padding on each side.
-    let inner_width = 70.min(screen.width.saturating_sub(2)).saturating_sub(4);
+    let width = INPUT_WIDTH.min(screen.width.saturating_sub(2));
+    let inner_width = width.saturating_sub(POPUP_CHROME);
     let text_height = text.line_count(inner_width) as u16;
     let error_height = error
         .as_ref()
         .map_or(0, |e| e.line_count(inner_width) as u16);
     let max_height = (screen.height * 3 / 5).max(min_height);
+    // Borders, and the label with a blank line under it.
     let height = (text_height + error_height + 4).clamp(min_height, max_height);
 
-    let area = centered(screen, 70, height);
+    let area = centered(screen, width, height);
     f.render_widget(Clear, area);
-    let block = popup_block(title, hint).padding(Padding::horizontal(1));
+    let block = popup_block(title, hint, area.width).padding(Padding::horizontal(1));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -1017,6 +1107,10 @@ mod tests {
             "…trees/fix"
         );
         assert_eq!(ellipsize_start("~/code", 0), "");
+        // Wide characters count two columns each.
+        assert_eq!(ellipsize_end("日本語の名前", 6), "日本…");
+        assert_eq!(ellipsize_end("日本語の名前", 7), "日本語…");
+        assert_eq!(ellipsize_start("~/日本語/名前", 7), "…/名前");
     }
 
     use crate::app::Repo;
@@ -1036,11 +1130,11 @@ mod tests {
             (12, 12),
             (30, 16),
             (50, 16),
-            (60, 18),
-            (79, 23),
-            (80, 24),
-            (120, 30),
-            (200, 34),
+            (60, 16),
+            (79, 19),
+            (80, 22),
+            (120, 24),
+            (200, 30),
         ] {
             let a = layout(rect(w, 20));
             assert_eq!(a.sidebar.width, side, "width {w}");
@@ -1080,12 +1174,23 @@ mod tests {
         app
     }
 
+    /// The screen's rows as a terminal shows them: a wide character hides
+    /// the cell after it.
     fn render(app: &mut App, w: u16, h: u16) -> Vec<String> {
         let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
         t.draw(|f| draw(f, app)).unwrap();
         let buf = t.backend().buffer();
         (0..h)
-            .map(|y| (0..w).map(|x| buf[(x, y)].symbol()).collect())
+            .map(|y| {
+                let mut row = String::new();
+                let mut x = 0;
+                while x < w {
+                    let symbol = buf[(x, y)].symbol();
+                    row.push_str(symbol);
+                    x += symbol.width().max(1) as u16;
+                }
+                row
+            })
             .collect()
     }
 
@@ -1098,7 +1203,6 @@ mod tests {
         let right: String = first.chars().skip(usize::from(inner.x)).collect();
         assert!(right.starts_with("hello"), "{right:?}");
         assert!(rows[0].contains("Worktrees"));
-        assert!(rows[0].contains("Claude · a-rather-long-worktree-name"));
     }
 
     #[test]
@@ -1107,7 +1211,7 @@ mod tests {
         let rows = render(&mut app, 30, 12);
         assert!(rows[0].starts_with("┏ Worktrees"), "{:?}", rows[0]);
         let all = rows.join("\n");
-        assert!(all.contains("Too narrow"), "{all}");
+        assert!(all.contains("Too small"), "{all}");
         assert!(!all.contains("hello"));
     }
 
@@ -1151,23 +1255,20 @@ mod tests {
         let mut app = app_with_session(b"");
         let s = app.sessions.get_mut(Path::new(WT)).unwrap();
         s.attention = true;
-        assert_eq!(badge(&app, app.sessions.get(Path::new(WT))).content, "!");
+        assert_eq!(badge(&app, &app.sessions[Path::new(WT)]).content, "!");
         let s = app.sessions.get_mut(Path::new(WT)).unwrap();
         s.state = State::Exited(ExitInfo {
             code: 1,
             signal: None,
             success: false,
         });
-        assert_eq!(badge(&app, app.sessions.get(Path::new(WT))).content, "✗");
+        assert_eq!(badge(&app, &app.sessions[Path::new(WT)]).content, "✗");
     }
 
     #[test]
     fn pane_header_shows_turn_state_and_scroll() {
         use crate::pane::Outcome;
         let mut app = app_with_session(b"");
-        let rows = render(&mut app, 100, 20);
-        assert!(rows[0].contains(" ready "), "{}", rows[0]);
-
         let s = app.sessions.get_mut(Path::new(WT)).unwrap();
         s.activity = Activity::Busy;
         let rows = render(&mut app, 100, 20);
@@ -1179,7 +1280,7 @@ mod tests {
         s.unseen = true;
         let rows = render(&mut app, 100, 20);
         assert!(rows[0].contains("✗ error"), "{}", rows[0]);
-        assert!(rows.iter().any(|r| r.contains("○✗ a-rather")), "{rows:#?}");
+        assert!(rows.iter().any(|r| r.contains(" ✗ a-rather")), "{rows:#?}");
 
         let s = app.sessions.get_mut(Path::new(WT)).unwrap();
         for i in 0..50 {
@@ -1187,7 +1288,7 @@ mod tests {
         }
         s.scroll(4);
         let rows = render(&mut app, 100, 20);
-        assert!(rows[18].contains("↑ 4 lines back"), "{}", rows[18]);
+        assert!(rows[0].contains(" ↑ 4 lines back "), "{}", rows[0]);
     }
 
     #[test]
@@ -1216,59 +1317,70 @@ mod tests {
     }
 
     #[test]
-    fn stopping_pane_hint_offers_only_focus() {
+    fn pane_border_has_no_key_hints() {
         let mut app = app_with_session(b"");
-        app.sessions.get_mut(Path::new(WT)).unwrap().state = State::Stopping;
-        let rows = render(&mut app, 100, 20);
-        let bottom = &rows[18];
-        assert!(bottom.contains("⌃\\ focus"), "{bottom}");
-        assert!(
-            !bottom.contains("restart") && !bottom.contains("close"),
-            "{bottom}"
-        );
+        let areas = layout(rect(100, 20));
+        for focus in [Focus::Sidebar, Focus::Pane] {
+            app.set_focus(focus);
+            for state in [State::Running, State::Stopping] {
+                app.sessions.get_mut(Path::new(WT)).unwrap().state = state;
+                let rows = render(&mut app, 100, 20);
+                let bottom = &rows[usize::from(areas.right.unwrap().bottom() - 1)];
+                let pane = bottom.rsplit_once(['╰', '┗']).unwrap().1;
+                assert!(pane.chars().all(|c| "─━╯┛".contains(c)), "{bottom}");
+                // Only help is offered, in the status bar.
+                let status = &rows[usize::from(areas.status.y)];
+                assert!(status.trim().ends_with("? help"), "{status}");
+                assert!(!status.contains("sidebar"), "{status}");
+            }
+        }
     }
+
     #[test]
     fn focused_panel_is_drawn_thick() {
         let mut app = app_with_session(b"");
         let rows = render(&mut app, 100, 20);
         assert!(rows[0].starts_with("┏ Worktrees"), "{}", rows[0]);
-        assert!(rows[0].contains("╭ Claude"), "{}", rows[0]);
+        assert!(rows[0].contains("╭ a-rather"), "{}", rows[0]);
         app.set_focus(Focus::Pane);
         let rows = render(&mut app, 100, 20);
         assert!(rows[0].starts_with("╭ Worktrees"), "{}", rows[0]);
-        assert!(rows[0].contains("┏ Claude"), "{}", rows[0]);
+        assert!(rows[0].contains("┏ a-rather"), "{}", rows[0]);
     }
 
     #[test]
-    fn exited_pane_hint_follows_focus() {
+    fn exited_pane_banner_names_its_keys() {
         use crate::pane::ExitInfo;
         let mut app = app_with_session(b"");
-        app.set_focus(Focus::Pane);
         app.sessions.get_mut(Path::new(WT)).unwrap().state = State::Exited(ExitInfo {
             code: 1,
             signal: None,
             success: false,
         });
-        let rows = render(&mut app, 100, 20);
-        // The banner states what happened; the keys are in the hint below.
-        assert!(
-            rows[17].contains("✗ Claude exited with code 1"),
-            "{}",
-            rows[17]
-        );
-        assert!(!rows[17].contains("sidebar"), "{}", rows[17]);
-        assert!(
-            rows[18].contains("⏎ restart · x close · esc sidebar"),
-            "{}",
-            rows[18]
-        );
-        app.set_focus(Focus::Sidebar);
-        let rows = render(&mut app, 100, 20);
-        assert!(
-            rows[18].contains("⏎ restart · x close · ⌃\\ focus"),
-            "{}",
-            rows[18]
-        );
+        let inner = pane_inner(rect(100, 20)).unwrap();
+        let last = inner.bottom() - 1;
+        for focus in [Focus::Sidebar, Focus::Pane] {
+            app.set_focus(focus);
+            let rows = render(&mut app, 100, 20);
+            let (banner, border) = (&rows[usize::from(last)], &rows[usize::from(last + 1)]);
+            // The header says what happened; the banner, what to do.
+            assert!(rows[0].contains("✗ exited with code 1"), "{}", rows[0]);
+            assert!(banner.contains(" ⏎ restart · x close "), "{banner}");
+            assert!(!banner.contains("exited"), "{banner}");
+            assert!(!border.contains("restart"), "{border}");
+        }
+        // Its keys keep the banner's white on red, not the default colour.
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer();
+        for col in [1, 3] {
+            let cell = &buf[(inner.x + col, last)];
+            assert_eq!((cell.fg, cell.bg), (Color::White, Color::Red), "{col}");
+        }
+        assert!(buf[(inner.x + 1, last)].modifier.contains(Modifier::BOLD));
+        // Narrow: the header keeps the state's glyph.
+        let rows = render(&mut app, 40, 12);
+        assert!(rows[0].contains(" ✗ ┓"), "{}", rows[0]);
     }
 
     #[test]
@@ -1285,7 +1397,7 @@ mod tests {
     #[test]
     fn help_says_where_enter_starts_claude() {
         let text = |window| {
-            help_lines("⌃\\", window)
+            help_lines("⌃\\", window, 60)
                 .iter()
                 .map(|l| l.to_string())
                 .collect::<Vec<_>>()
@@ -1295,7 +1407,8 @@ mod tests {
         assert!(text(true).contains("or start it in a Ghostty window"));
         // Within the popup (64 wide, less borders and padding): no wrapping.
         for window in [false, true] {
-            assert!(help_lines("⌃\\", window).iter().all(|l| l.width() <= 60));
+            let lines = help_lines("⌃\\", window, usize::MAX);
+            assert!(lines.iter().all(|l| l.width() <= 60));
         }
         assert!(!text(true).contains("in the pane\n"));
     }
@@ -1308,16 +1421,70 @@ mod tests {
         app.repos[0].worktrees[1].prunable = true;
         app.repos[0].worktrees[1].changed = None;
         let rows = render(&mut app, 100, 20);
-        assert!(rows[2].contains("◆  repo +3"), "{}", rows[2]);
+        assert!(rows[2].contains("◆ repo +3"), "{}", rows[2]);
         // Prunable isn't the error mark, and says what's wrong.
-        assert!(rows[3].contains("⊘  a-rather"), "{}", rows[3]);
+        assert!(rows[3].contains("⊘ a-rath"), "{}", rows[3]);
         assert!(rows[3].contains(" missing"), "{}", rows[3]);
         // Compact: no +N, but the main worktree's shape still shows it.
         let rows = render(&mut app, 40, 12);
-        assert!(rows[2].contains("◆  repo"), "{}", rows[2]);
+        assert!(rows[2].contains("◆ repo"), "{}", rows[2]);
         app.repos[0].worktrees[0].changed = Some(0);
         let rows = render(&mut app, 40, 12);
-        assert!(rows[2].contains("◇  repo"), "{}", rows[2]);
+        assert!(rows[2].contains("◇ repo"), "{}", rows[2]);
+        // A badge hides the filled icon, so compact rows keep the +N then.
+        let mut app = app_with_session(b"");
+        app.repos[0].worktrees[1].changed = Some(2);
+        let rows = render(&mut app, 40, 12);
+        let row = rows.iter().find(|r| r.contains('◉')).expect("badge");
+        assert!(row.contains("… +2"), "{row:?}");
+    }
+
+    #[test]
+    fn sidebar_rows_align_and_keep_a_gutter() {
+        let mut app = app_with_session(b"");
+        for (w, sel) in [(100, 0), (100, 2), (40, 1), (40, 2)] {
+            app.list.select(Some(sel));
+            let rows = render(&mut app, w, 12);
+            let side = |y: usize| {
+                rows[y]
+                    .chars()
+                    .take(usize::from(layout(rect(w, 12)).sidebar.width))
+                    .collect::<String>()
+            };
+            // Every row's text starts after the symbol's two columns.
+            for y in 1..=3 {
+                let row = side(y);
+                let text: String = row.chars().skip(3).collect();
+                assert!(!text.starts_with(' '), "{w} {sel}: {row:?}");
+                // One blank column before the right border.
+                let gutter = row.chars().rev().nth(1).unwrap();
+                assert_eq!(gutter, ' ', "{w} {sel}: {row:?}");
+            }
+            assert!(
+                side(sel + 1).starts_with("│▌ ") || side(sel + 1).starts_with("┃▌ "),
+                "{:?}",
+                side(sel + 1)
+            );
+        }
+    }
+
+    #[test]
+    fn pane_title_keeps_its_spaces_when_cut() {
+        let mut app = app_with_session(b"");
+        let rows = render(&mut app, 40, 12);
+        assert!(rows[0].contains("╭ a-rather-long-w… ─"), "{}", rows[0]);
+    }
+
+    #[test]
+    fn empty_state_offers_add() {
+        let mut app = App::with_repos(vec![]);
+        for w in [100, 40] {
+            let all = render(&mut app, w, 12).join("\n");
+            assert!(all.contains("No"), "{all}");
+            assert!(all.contains(" a add one"), "{all}");
+            assert_eq!(all.matches(" add ").count(), 1, "offered once: {all}");
+            assert!(all.contains("Then press n to"), "{all}");
+        }
     }
 
     #[test]
@@ -1379,15 +1546,14 @@ mod tests {
             // Byte offset to column: count the chars before it.
             row[..col].chars().count() as u16
         };
-        // The pane's bottom border, and the status bar.
-        for (y, key, action) in [(18, "x", " stop"), (19, "?", " help")] {
-            let x = find(y, &format!("{key}{action}"));
-            let k = &buf[(x, y)];
-            assert!(k.modifier.contains(Modifier::BOLD), "{key} is bold");
-            assert!(!k.modifier.contains(Modifier::DIM), "{key} isn't dim");
-            let a = &buf[(x + 2, y)];
-            assert!(!a.modifier.contains(Modifier::DIM), "{action} isn't dim");
-        }
+        // The status bar's help.
+        let y = layout(rect(100, 20)).status.y;
+        let x = find(y, "? help");
+        let k = &buf[(x, y)];
+        assert!(k.modifier.contains(Modifier::BOLD), "the key is bold");
+        assert!(!k.modifier.contains(Modifier::DIM), "the key isn't dim");
+        let a = &buf[(x + 2, y)];
+        assert!(!a.modifier.contains(Modifier::DIM), "the action isn't dim");
     }
 
     #[test]
@@ -1401,13 +1567,14 @@ mod tests {
 
     #[test]
     fn help_has_a_legend() {
-        let full = help_lines("⌃\\", false)
+        let full = help_lines("⌃\\", false, usize::MAX)
             .iter()
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
         assert!(full.contains("Icons and confirmations"), "{full}");
-        for icon in ["●", "○", "◆", "◇", "⊘", "✗", "!", "✓", "◉", "■"] {
+        for icon in ["●", "○", "◆", "◇", "⊘", "✗", "⠹", "!", "◌", "✓", "◉", "■"]
+        {
             assert!(full.contains(icon), "{icon} in the legend");
         }
         assert!(full.contains("other keys cancel"), "{full}");
@@ -1447,5 +1614,209 @@ mod tests {
             "{all}"
         );
         assert!(!all.contains("o open"), "{all}");
+    }
+
+    #[test]
+    fn pane_title_keeps_plus_and_drops_extras_whole() {
+        let extras = ["feature/other-branch".to_string(), "Fixing it".to_string()];
+        let title = |room| pane_title("a-rather-long-worktree-name", " +3", &extras, room);
+        assert_eq!(
+            title(80),
+            "a-rather-long-worktree-name +3 · feature/other-branch · Fixing it"
+        );
+        assert_eq!(
+            title(60),
+            "a-rather-long-worktree-name +3 · feature/other-branch"
+        );
+        assert_eq!(title(40), "a-rather-long-worktree-name +3");
+        assert_eq!(title(20), "a-rather-long-wo… +3");
+        assert_eq!(title(5), "a-ra…");
+        // On screen, with a branch that differs from the folder's name.
+        let mut app = app_with_session(b"");
+        app.repos[0].worktrees[1].branch = Some("feature/other-branch".into());
+        app.repos[0].worktrees[1].changed = Some(3);
+        for w in [40, 60, 80] {
+            let top = &render(&mut app, w, 12)[0];
+            assert!(top.contains(" +3 ─"), "{top}");
+            assert!(!top.contains("· …") && !top.contains("other-…"), "{top}");
+        }
+        let top = &render(&mut app, 120, 12)[0];
+        assert!(top.contains("name +3 · feature/other-branch ─"), "{top}");
+    }
+
+    #[test]
+    fn popup_hints_keep_whole_entries_and_cancel_on_a_narrow_screen() {
+        let mut app = app_with_session(b"");
+        app.repos[0].worktrees[1].changed = Some(3);
+        app.mode = Mode::NewWorktree {
+            repo: 0,
+            input: String::new(),
+            error: None,
+        };
+        let all = render(&mut app, 40, 20).join("\n");
+        assert!(
+            all.contains("╰ ⏎ create · ⇧⏎ newline · esc cancel ╯"),
+            "{all}"
+        );
+        app.mode = Mode::AddRepo {
+            input: String::new(),
+            error: None,
+        };
+        let all = render(&mut app, 40, 20).join("\n");
+        assert!(all.contains("╰ ⏎ add · esc cancel ─"), "{all}");
+        // A confirmation's keys all matter: too wide for the border, they
+        // go under the text instead.
+        app.mode = Mode::ConfirmRemove {
+            path: PathBuf::from(WT),
+            error: None,
+            removing: false,
+        };
+        let rows = render(&mut app, 40, 24);
+        let all = rows.join("\n");
+        assert!(
+            all.contains("│ f discard changes & remove · other ││"),
+            "{all}"
+        );
+        assert!(all.contains("│ keys cancel"), "{all}");
+        assert!(rows.iter().any(|r| r.contains("╰──────")), "{all}");
+        // The path keeps to one line, losing its start.
+        assert!(
+            all.contains("│ …trees/a-rather-long-worktree-name │"),
+            "{all}"
+        );
+        assert_eq!(
+            fit_hints(&[("a", "bb"), ("c", "dd"), ("e", "ff")], 13).len(),
+            2
+        );
+        assert_eq!(fit_hints(&[("a", "bb"), ("c", "dd")], 6), vec![("a", "bb")]);
+    }
+
+    #[test]
+    fn help_wraps_descriptions_under_themselves() {
+        let lines: Vec<String> = help_lines("⌃\\", false, 34)
+            .iter()
+            .map(|l| l.to_string())
+            .collect();
+        assert!(
+            lines.iter().all(|l| Line::from(l.as_str()).width() <= 34),
+            "{lines:#?}"
+        );
+        let at = lines.iter().position(|l| l.starts_with("o ")).unwrap();
+        assert_eq!(lines[at], "o           open Claude in a new");
+        assert_eq!(lines[at + 1], "            Ghostty window");
+        // On screen too: no description runs back to the key column.
+        let mut app = app_with_session(b"");
+        app.mode = Mode::Help;
+        let all = render(&mut app, 40, 24).join("\n");
+        assert!(all.contains("│             Ghostty window"), "{all}");
+    }
+
+    #[test]
+    fn focused_selection_marker_is_solid() {
+        let mut app = app_with_session(b"");
+        let sidebar = layout(rect(100, 20)).sidebar;
+        let selected = app.list.selected().unwrap() as u16;
+        for focus in [Focus::Sidebar, Focus::Pane] {
+            app.set_focus(focus);
+            let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+            t.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = t.backend().buffer();
+            // The selected row's marker, then its text after a space and
+            // the icon.
+            let (x, y) = (sidebar.x + 1, sidebar.y + 1 + selected);
+            let mark = &buf[(x, y)];
+            assert_eq!(mark.symbol(), "▌");
+            assert!(!mark.modifier.contains(Modifier::REVERSED), "{focus:?}");
+            let text = &buf[(x + 3, y)].modifier;
+            assert_eq!(text.contains(Modifier::REVERSED), focus == Focus::Sidebar);
+        }
+    }
+
+    #[test]
+    fn waiting_session_needs_you_in_sidebar_and_header() {
+        let mut app = app_with_session(b"");
+        app.sessions.get_mut(Path::new(WT)).unwrap().activity = Activity::Waiting;
+        assert_eq!(badge(&app, &app.sessions[Path::new(WT)]).content, "!");
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[0].contains("! needs you"), "{}", rows[0]);
+        let selected = 1 + app.list.selected().unwrap();
+        assert!(
+            rows[selected].contains("▌ ! a-rather"),
+            "{}",
+            rows[selected]
+        );
+    }
+
+    #[test]
+    fn header_states_all_have_a_glyph() {
+        use crate::pane::ExitInfo;
+        let mut app = app_with_session(b"");
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[0].contains(" ◉ ready "), "{}", rows[0]);
+        assert!(render(&mut app, 40, 12)[0].contains(" ◉ ╮"));
+        // One ◉ in one style, in the sidebar and the header.
+        let s = &app.sessions[Path::new(WT)];
+        assert_eq!(badge(&app, s), Span::styled("◉", READY));
+        assert_eq!(session_state(&app, s).2, READY);
+        app.sessions.get_mut(Path::new(WT)).unwrap().state = State::Exited(ExitInfo {
+            code: 0,
+            signal: None,
+            success: true,
+        });
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[0].contains(" ■ exited "), "{}", rows[0]);
+        assert!(render(&mut app, 40, 12)[0].contains(" ■ ╮"));
+    }
+
+    #[test]
+    fn help_hint_only_where_question_mark_opens_help() {
+        let mut app = app_with_session(b"");
+        let status = usize::from(layout(rect(100, 20)).status.y);
+        let help = |app: &mut App| render(app, 100, 20)[status].contains("? help");
+        assert!(help(&mut app));
+        for (name, mode) in [
+            ("help", Mode::Help),
+            (
+                "add repo",
+                Mode::AddRepo {
+                    input: String::new(),
+                    error: None,
+                },
+            ),
+            (
+                "confirm",
+                Mode::ConfirmStop {
+                    path: PathBuf::from(WT),
+                },
+            ),
+        ] {
+            app.mode = mode;
+            assert!(!help(&mut app), "{name}");
+        }
+    }
+
+    #[test]
+    fn wide_characters_are_cut_by_columns() {
+        let mut app = app_with_session(b"");
+        // 8 characters but 16 columns: the title has room for the first
+        // count, not the second.
+        app.sessions[Path::new(WT)]
+            .lock()
+            .process("\x1b]0;✳ 日本語のタイトル\x07".as_bytes());
+        app.sessions.insert(
+            PathBuf::from("/nonexistent/repo"),
+            PaneSession::fake(2, PathBuf::from("/nonexistent/repo")).0,
+        );
+        app.repos[0].worktrees[0].branch = Some("日本語の長いブランチ名です".into());
+        let rows = render(&mut app, 80, 20);
+        // The header's title leaves out what doesn't fit, so the state
+        // label keeps its place and the ─ before it.
+        assert!(rows[0].contains("name ─"), "{}", rows[0]);
+        assert!(rows[0].ends_with("─ ◉ ready ╮"), "{}", rows[0]);
+        // A wide name is cut with "…", keeping the gutter.
+        assert!(rows[2].contains("◉ 日本語の長いブ… ┃"), "{}", rows[2]);
+        // With the room, the topic shows whole.
+        let rows = render(&mut app, 120, 20);
+        assert!(rows[0].contains("name · 日本語のタイトル ─"), "{}", rows[0]);
     }
 }
