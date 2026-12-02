@@ -6,7 +6,7 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 ```
 ╭ Worktrees ───────────────╮┏ Claude · add-dark-mode +2 ━━━━━━━━━━━━━━━ working ┓
 │ my-app (3)               │┃ ✻ Adding a dark mode toggle…                      ┃
-│   ◆◉ main                │┃                                                   ┃
+│   ◇◉ main                │┃                                                   ┃
 │▌  ●⠹ add-dark-mode +2    │┃   Edit src/settings.tsx                           ┃
 │   ○  fix-login-redirect  │┃                                                   ┃
 │ api-server (1)           │┃ > _                                               ┃
@@ -30,10 +30,12 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   --continue` if it has a previous conversation); on a repository it opens
   Claude in its main worktree (the same session as the main worktree's row).
 - The prompt is saved as the git branch description, so it shows in the details pane.
-- Icons: `●` (yellow) has uncommitted changes, `○` is clean, `◆` is the main
-  worktree, `✗` is prunable (its directory is gone; press `d` to clean it up).
-  `+N` after a name is its number of changed files. A `✗` after a repository's name means
-  git couldn't read it (the details pane says why).
+- Icons: `●` (yellow) has uncommitted changes, `○` is clean; the main
+  worktree is `◆` with changes and `◇` when clean (filled means changes, so
+  it doesn't rest on colour). `⊘` is prunable: its directory is gone
+  ("missing"; press `d` to clean it up). `+N` after a name is its number of
+  changed files. `✗` always means an error: after a repository's name, git
+  couldn't read it (the details pane says why).
 
 ## Install
 
@@ -65,12 +67,21 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `o`                    | open Claude in a new Ghostty window                      |
 | `w`                    | toggle what Enter does: Claude in the pane vs. a new Ghostty window |
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
-| `d`                    | remove worktree (asks first; branch is kept — `y` remove, or `f` discard & remove if it has changes; its Claude is stopped); on a repo: stop tracking it (asks first, nothing deleted) |
+| `d`                    | remove worktree (asks first; branch is kept — `y` remove, or `f` discard & remove if it has changes; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
 | `a`                    | add a repository by path                                 |
 | `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
 | `?`                    | help                                                     |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created) |
+
+**Confirmations** (stop Claude, remove a worktree, untrack a repository,
+quit) name their keys on the popup's bottom border: `y` (or `f`, to discard
+changes) confirms and any other key, `Enter` included, cancels; the status
+bar then says what was kept. For 0.4 seconds after a popup opens its
+confirming keys are ignored, so a `y` typed on to Claude right after an
+accidental `⌥X` or `⌥D` doesn't answer it. Git removes a worktree in the
+background: the popup shows a spinner until it's done, and shows git's
+reason if it refuses.
 
 In the prompt and path inputs: `Ctrl-U` clear, `Ctrl-W` / `Alt-Backspace`
 delete word, `Esc` cancel. In the prompt, `Shift-Enter` adds a newline (in

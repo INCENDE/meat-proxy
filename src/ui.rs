@@ -94,8 +94,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 7,
             );
         }
+        Mode::ConfirmRemove {
+            path,
+            removing: true,
+            ..
+        } => {
+            let spinner = SPINNER[app.spinner_frame() % SPINNER.len()];
+            let lines = vec![Line::from(vec![
+                Span::styled(spinner, Style::new().fg(ACCENT)),
+                " Removing worktree ".into(),
+                crate::app::path_name(path).bold(),
+                "…".into(),
+            ])];
+            draw_popup(f, " Remove worktree ", lines, "please wait: git is at work");
+        }
         // `App::apply_loaded` closes the popup if the worktree has gone.
-        Mode::ConfirmRemove { path, error } => {
+        Mode::ConfirmRemove { path, error, .. } => {
             let Some((r, wi)) = app.find_worktree(path) else {
                 return;
             };
@@ -127,11 +141,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             }
             // Must match the keys accepted in `App::on_key`.
             let hint = if w.is_dirty() {
-                "f discard changes & remove · esc cancel"
+                "f discard changes & remove · other keys cancel"
             } else if error.is_some() {
-                "y remove · f discard & remove · esc cancel"
+                "y remove · f discard & remove · other keys cancel"
             } else {
-                "y remove · esc cancel"
+                "y remove · other keys cancel"
             };
             draw_popup(f, " Remove worktree ", lines, hint);
         }
@@ -140,19 +154,20 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 return;
             };
             let mut lines = vec![
-                Line::from(vec![
-                    "Stop tracking ".into(),
-                    repo.name().bold(),
-                    "?".into(),
-                ]),
-                Line::from("Nothing on disk is deleted."),
+                Line::from(vec!["Untrack ".into(), repo.name().bold(), "?".into()]),
+                Line::from("It leaves the sidebar; nothing on disk is deleted."),
             ];
             if running_at(app, &repo.root)
                 || repo.worktrees.iter().any(|w| running_at(app, &w.path))
             {
                 lines.push(Line::from("Its Claude sessions will be stopped."));
             }
-            draw_popup(f, " Stop tracking ", lines, "y stop tracking · esc cancel");
+            draw_popup(
+                f,
+                " Untrack repository ",
+                lines,
+                "y untrack · other keys cancel",
+            );
         }
         Mode::ConfirmQuit { running, creating } => {
             let sessions = format!("{} running", count(*running, "Claude session"));
@@ -165,7 +180,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 ),
             };
             let lines = vec![Line::from(text), Line::from(question)];
-            draw_popup(f, " Quit ", lines, "y quit · esc cancel");
+            draw_popup(f, " Quit ", lines, "y quit · other keys cancel");
         }
         Mode::ConfirmStop { path } => {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
@@ -174,21 +189,22 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 name.into_owned().bold(),
                 "?".into(),
             ])];
-            draw_popup(f, " Stop Claude ", lines, "y stop · esc cancel");
+            draw_popup(f, " Stop Claude ", lines, "y stop · other keys cancel");
         }
         Mode::Help => {
-            let lines = help_lines(f.area().height, app.focus_key.label());
+            let lines = help_lines(f.area().height, app.focus_key.label(), app.open_in_window);
             draw_popup(f, " Help ", lines, "any key to close");
         }
         Mode::Normal => {}
     }
 }
 
-/// Key, description. `{key}` is replaced by the focus key.
+/// Key, description. `{key}` is replaced by the focus key, `{opens}` by
+/// where Enter starts Claude.
 const KEYS: &[(&str, &str)] = &[
     ("j k  ↑ ↓", "move · g G first / last"),
     ("J K  ⇥ ⇧⇥", "next / previous repo"),
-    ("⏎  l  →", "Claude here, in the pane"),
+    ("⏎  l  →", "focus Claude, or start it {opens}"),
     ("{key}", "switch focus: sidebar ⇄ pane"),
     ("n", "new worktree from a prompt"),
     ("o", "open in a new Ghostty window"),
@@ -220,13 +236,18 @@ const PANE_KEYS: &[(&str, &str)] = &[
 
 /// The help text. On shorter screens the prompt and pane sections are
 /// squeezed to a line each, and on very short ones left out.
-fn help_lines(screen_height: u16, focus_key: &str) -> Vec<Line<'static>> {
+fn help_lines(screen_height: u16, focus_key: &str, open_in_window: bool) -> Vec<Line<'static>> {
     let accent = Style::new().fg(ACCENT);
     let key_text = |key: &str| key.replace("{key}", focus_key);
-    let row = |&(key, desc): &(&str, &'static str)| {
+    let opens = if open_in_window {
+        "in a Ghostty window"
+    } else {
+        "in the pane"
+    };
+    let row = |&(key, desc): &(&str, &str)| {
         Line::from(vec![
             Span::styled(format!("{:<11}", key_text(key)), accent),
-            Span::raw(desc),
+            Span::raw(desc.replace("{opens}", opens)),
         ])
     };
     let squeezed = |title: &'static str, keys: &[(&str, &str)]| {
@@ -320,10 +341,15 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 } else {
                     Style::new().dim()
                 };
+                // Filled when it has changes, hollow when clean, so this
+                // doesn't rest on the colour (or on the +N, which compact
+                // sidebars drop). ✗ is kept for errors.
                 let (icon, style) = if wt.prunable {
-                    ("✗", Style::new().red())
-                } else if wt.is_main {
+                    ("⊘", Style::new().red())
+                } else if wt.is_main && dirty {
                     ("◆", shade)
+                } else if wt.is_main {
+                    ("◇", shade)
                 } else if dirty {
                     ("●", shade)
                 } else {
@@ -336,6 +362,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 };
                 let plus = match wt.changed.filter(|_| dirty && !compact) {
                     Some(n) => format!(" +{n}"),
+                    None if wt.prunable && !compact => " missing".into(),
                     None => String::new(),
                 };
                 // "  " icon badge " " label plus
@@ -464,8 +491,8 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(block, area);
 
     if !fits(&inner) {
-        let note = Paragraph::new("Too narrow for Claude — widen the window".dim())
-            .wrap(Wrap { trim: true });
+        let note =
+            Paragraph::new("Too narrow for Claude — widen the window").wrap(Wrap { trim: true });
         f.render_widget(note, inner);
         return;
     }
@@ -588,7 +615,14 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             }
             lines.push(Line::default());
             lines.push(Line::from("n start a new task in this repository".dim()));
-            lines.push(Line::from("⏎ open Claude in its main worktree".dim()));
+            lines.push(Line::from(
+                if app.open_in_window {
+                    "⏎ open Claude in its main worktree, in a new Ghostty window"
+                } else {
+                    "⏎ open Claude in its main worktree"
+                }
+                .dim(),
+            ));
         }
         Some(Row::Worktree(r, w)) => {
             let wt = app.repos[r].worktrees[w].clone();
@@ -730,12 +764,14 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
     }
 }
 
+/// A popup's frame. Its hint isn't dimmed: a popup has the keyboard, and
+/// its keys (which confirm, which cancel) are what the user needs next.
 fn popup_block<'a>(title: &'a str, hint: &'a str) -> Block<'a> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .title(title.bold())
-        .title_bottom(Line::from(format!(" {hint} ")).dim())
+        .title_bottom(Line::from(format!(" {hint} ")))
 }
 
 /// A popup sized to fit its content (wrapping on narrow screens), with key
@@ -801,7 +837,7 @@ fn draw_input(
         Constraint::Length(error_height),
     ])
     .areas(inner);
-    f.render_widget(Paragraph::new(label.dim()), label_area);
+    f.render_widget(Paragraph::new(label), label_area);
     let scroll = text_height.saturating_sub(input_area.height);
     f.render_widget(text.scroll((scroll, 0)), input_area);
     if let Some(e) = error {
@@ -931,9 +967,9 @@ mod tests {
 
     #[test]
     fn help_fits_short_screen() {
-        assert!(help_lines(16, "⌃\\").len() + 4 <= 16);
-        assert!(help_lines(18, "⌃\\").len() + 4 <= 18);
-        let full: Vec<String> = help_lines(40, "⌃\\")
+        assert!(help_lines(16, "⌃\\", false).len() + 4 <= 16);
+        assert!(help_lines(18, "⌃\\", false).len() + 4 <= 18);
+        let full: Vec<String> = help_lines(40, "⌃\\", false)
             .iter()
             .map(|l| l.to_string())
             .collect();
@@ -1077,5 +1113,77 @@ mod tests {
         assert!(rows[1].contains("repo (2) ✗"), "{}", rows[1]);
         let all = rows.join("\n");
         assert!(all.contains("✗ not a git repository"), "{all}");
+    }
+
+    #[test]
+    fn help_says_where_enter_starts_claude() {
+        let text = |window| {
+            help_lines(40, "⌃\\", window)
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        assert!(text(false).contains("or start it in the pane"));
+        assert!(text(true).contains("or start it in a Ghostty window"));
+        // Within the popup (64 wide, less borders and padding): no wrapping.
+        for window in [false, true] {
+            assert!(
+                help_lines(40, "⌃\\", window)
+                    .iter()
+                    .all(|l| l.width() <= 60)
+            );
+        }
+        assert!(!text(true).contains("in the pane\n"));
+    }
+
+    #[test]
+    fn icons_tell_states_apart_without_colour() {
+        let mut app = app_with_session(b"");
+        app.sessions.clear();
+        app.repos[0].worktrees[0].changed = Some(3);
+        app.repos[0].worktrees[1].prunable = true;
+        app.repos[0].worktrees[1].changed = None;
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[2].contains("◆  repo +3"), "{}", rows[2]);
+        // Prunable isn't the error mark, and says what's wrong.
+        assert!(rows[3].contains("⊘  a-rather"), "{}", rows[3]);
+        assert!(rows[3].contains(" missing"), "{}", rows[3]);
+        // Compact: no +N, but the main worktree's shape still shows it.
+        let rows = render(&mut app, 40, 12);
+        assert!(rows[2].contains("◆  repo"), "{}", rows[2]);
+        app.repos[0].worktrees[0].changed = Some(0);
+        let rows = render(&mut app, 40, 12);
+        assert!(rows[2].contains("◇  repo"), "{}", rows[2]);
+    }
+
+    #[test]
+    fn confirm_popups_state_their_keys() {
+        let mut app = app_with_session(b"");
+        app.mode = Mode::ConfirmStop {
+            path: PathBuf::from(WT),
+        };
+        let all = render(&mut app, 100, 20).join("\n");
+        assert!(all.contains("y stop · other keys cancel"), "{all}");
+
+        app.list.select(Some(0));
+        app.mode = Mode::ConfirmUntrack {
+            root: PathBuf::from("/nonexistent/repo"),
+        };
+        let all = render(&mut app, 100, 20).join("\n");
+        assert!(all.contains("Untrack repository"), "{all}");
+        assert!(all.contains("y untrack · other keys cancel"), "{all}");
+        assert!(!all.contains("Stop tracking"), "{all}");
+
+        app.mode = Mode::ConfirmRemove {
+            path: PathBuf::from(WT),
+            error: None,
+            removing: true,
+        };
+        let all = render(&mut app, 100, 20).join("\n");
+        assert!(
+            all.contains("Removing worktree a-rather-long-worktree-name…"),
+            "{all}"
+        );
     }
 }
