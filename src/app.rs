@@ -593,13 +593,21 @@ impl App {
             .filter(|p| self.find_worktree(p).is_none())
             .cloned()
             .collect();
-        for path in orphans {
-            if self.stop_session(&path) {
-                self.info(format!(
-                    "{} was removed outside meat-proxy · Claude stopped",
-                    path_name(&path)
-                ));
-            }
+        let stopped: Vec<String> = orphans
+            .iter()
+            .filter(|p| self.stop_session(p))
+            .map(|p| path_name(p))
+            .collect();
+        match stopped.as_slice() {
+            [] => {}
+            [one] => self.info(format!(
+                "{one} was removed outside meat-proxy · Claude stopped"
+            )),
+            many => self.info(format!(
+                "{} were removed outside meat-proxy · {} stopped",
+                many.join(", "),
+                count(many.len(), "Claude session")
+            )),
         }
     }
 
@@ -1852,6 +1860,8 @@ impl App {
                             let stopped = paths.iter().filter(|p| self.stop_session(p)).count();
                             let repo = self.repos.remove(r);
                             self.rebuild_rows();
+                            // As after removing a worktree.
+                            self.return_to_pane = false;
                             let stopped = match stopped {
                                 0 => String::new(),
                                 1 => " · Claude stopped".into(),
@@ -2047,6 +2057,9 @@ impl App {
                 self.details.remove(path);
                 self.loaded_at = Some(Instant::now());
                 self.request_reload();
+                // The Claude it was opened from is gone: the keyboard
+                // stays here rather than go to whichever is shown now.
+                self.return_to_pane = false;
                 self.ensure_focus_valid();
             }
             Err(e) => {
@@ -2130,6 +2143,8 @@ impl App {
         if self.focus_key.matches(&key) {
             if self.shown_session().is_some() {
                 self.set_focus(Focus::Pane);
+            } else if let Err(why) = self.selected_target() {
+                self.error(why);
             } else {
                 self.info(if self.open_in_window {
                     "No Claude session here · ⏎ opens one in a Ghostty window"
@@ -2835,6 +2850,41 @@ mod tests {
         app.on_pty(PtyEvent::Exited(id, exit(1, Some("Hangup"))));
         assert!(app.sessions.is_empty());
         assert!(app.shown_session().is_none());
+    }
+
+    #[test]
+    fn removing_from_the_pane_leaves_the_keyboard_in_the_sidebar() {
+        let (mut app, _, _rx_a) = focused_app();
+        let (_, rx_b) = add_fake(&mut app, Path::new("/nonexistent/repo.worktrees/b"));
+        app.on_key(alt('d'));
+        app.on_key(key(KeyCode::Char('y')));
+        app.after_remove(&wt_a(), Ok(()));
+        assert!(app.shown_session().is_some(), "b is shown now");
+        assert_eq!(app.focus, Focus::Sidebar, "but wasn't chosen");
+        app.on_key(key(KeyCode::Char('k')));
+        assert!(rx_b.try_recv().is_err(), "nothing typed into b");
+
+        // Untracking, likewise.
+        let (mut app, _, _rx) = focused_app();
+        app.list.select(Some(0));
+        add_fake(&mut app, Path::new(ROOT));
+        app.set_focus(Focus::Pane);
+        app.on_key(alt('d'));
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(app.repos.is_empty());
+        assert_eq!(app.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn focus_key_on_a_missing_folder_says_so() {
+        let mut app = pane_app();
+        app.repos[0].worktrees[1].prunable = true;
+        app.list.select(Some(2));
+        app.on_key(ctrl('\\'));
+        assert_eq!(
+            app.status.text,
+            "Its folder is missing · press d to clean it up"
+        );
     }
 
     #[test]
