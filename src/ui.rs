@@ -1267,7 +1267,7 @@ const INPUT_WIDTH: u16 = 70;
 
 /// An input box's width on a screen `screen_width` wide.
 fn input_width(screen_width: u16) -> u16 {
-    INPUT_WIDTH.min(screen_width.saturating_sub(2))
+    INPUT_WIDTH.min(popup_width(screen_width))
 }
 
 /// The room for text inside an input box.

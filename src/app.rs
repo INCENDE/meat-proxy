@@ -669,29 +669,13 @@ impl App {
         if let Mode::ConfirmRemove {
             path,
             removing: false,
-            error,
+            ..
         } = &self.mode
             && self.find_worktree(path).is_none()
         {
-            let name = path_name(path);
-            match error {
-                // Our own removal failed half-way: git forgot it, but
-                // (some of) its folder is left.
-                Some(e) if path.exists() && !self.popup_explained => {
-                    let e = format!("Removed {name} from git, but its folder is left: {e}");
-                    self.mode = Mode::Normal;
-                    self.error(e);
-                }
-                _ => {
-                    let text = if path.exists() {
-                        format!("{name} was removed from git meanwhile; its folder is still there")
-                    } else {
-                        format!("{name} was removed meanwhile")
-                    };
-                    self.mode = Mode::Normal;
-                    self.info(text);
-                }
-            }
+            let text = removed_meanwhile(path);
+            self.mode = Mode::Normal;
+            self.info(text);
         }
         self.ensure_focus_valid();
     }
@@ -1965,7 +1949,7 @@ impl App {
                 let failed = error.is_some();
                 let Some((r, w)) = self.find_worktree(&path) else {
                     self.mode = Mode::Normal;
-                    self.info(format!("{} was removed meanwhile", path_name(&path)));
+                    self.info(removed_meanwhile(&path));
                     return Action::None;
                 };
                 // When removing loses work, or the worktree is locked, only
@@ -2264,6 +2248,23 @@ impl App {
                 // stays here rather than go to whichever is shown now.
                 self.return_to_pane = false;
                 self.ensure_focus_valid();
+            }
+            // Not git's refusal: it's gone from git's list, so the popup
+            // closes and the next read drops its row.
+            Err(e) if e.is::<git::Gone>() || e.is::<git::HalfDone>() => {
+                self.request_reload();
+                if waiting {
+                    self.mode = Mode::Normal;
+                }
+                match e.downcast_ref::<git::HalfDone>() {
+                    Some(h) => {
+                        let h = h.0.replace(&*path.to_string_lossy(), &name);
+                        self.error(format!(
+                            "Removed {name} from git, but its folder is left: {h}"
+                        ));
+                    }
+                    None => self.info(removed_meanwhile(path)),
+                }
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -2615,6 +2616,16 @@ fn base64(bytes: &[u8]) -> String {
         }
     }
     out
+}
+
+/// What to say of a worktree git stopped listing behind our back.
+fn removed_meanwhile(path: &Path) -> String {
+    let name = path_name(path);
+    if path.exists() {
+        format!("{name} was removed from git meanwhile; its folder is still there")
+    } else {
+        format!("{name} was removed meanwhile")
+    }
 }
 
 #[cfg(test)]
@@ -4917,6 +4928,50 @@ mod tests {
         app.request_reload();
         let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
         assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(
+            app.status.text,
+            "a was removed from git meanwhile; its folder is still there"
+        );
+    }
+
+    #[test]
+    fn y_after_git_forgot_the_worktree_outside_isnt_our_removal() {
+        let tmp = TempDir::new("yforgot");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::ZERO;
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        std::fs::remove_dir_all(root.join(".git/worktrees/a")).unwrap();
+        app.on_key(key(KeyCode::Char('y')));
+        finish_removal(&mut app, &rx);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(
+            app.status.text,
+            "a was removed from git meanwhile; its folder is still there"
+        );
+    }
+
+    #[test]
+    fn a_refusal_then_an_outside_forget_isnt_our_removal() {
+        let tmp = TempDir::new("refforgot");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::ZERO;
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        std::fs::write(a.join("new.txt"), "x").unwrap();
+        app.on_key(key(KeyCode::Char('y')));
+        finish_removal(&mut app, &rx);
+        assert!(screen(&mut app).contains("It has new uncommitted changes."));
+        // The refusal's own re-read lands; then git forgets it outside.
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        std::fs::remove_dir_all(root.join(".git/worktrees/a")).unwrap();
+        app.request_reload();
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
         assert_eq!(
             app.status.text,
             "a was removed from git meanwhile; its folder is still there"

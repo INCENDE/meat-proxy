@@ -349,6 +349,30 @@ impl std::fmt::Display for NewChanges {
 
 impl std::error::Error for NewChanges {}
 
+/// Git had already forgotten the worktree (removed outside meanwhile).
+#[derive(Debug)]
+pub struct Gone;
+
+impl std::fmt::Display for Gone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str("git no longer lists it")
+    }
+}
+
+impl std::error::Error for Gone {}
+
+/// Git forgot the worktree but failed to delete (all of) its folder.
+#[derive(Debug)]
+pub struct HalfDone(pub String);
+
+impl std::fmt::Display for HalfDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for HalfDone {}
+
 /// Refuses to lose commits only the worktree has ([`Unkept`]), or with
 /// `force` changes ([`NewChanges`]), beyond those `force` agreed to.
 pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Result<()> {
@@ -356,6 +380,11 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Resul
     // Claude may have committed or changed files since the last read.
     let forced = force.is_some();
     let losing = force.unwrap_or_default();
+    let listed_now =
+        || -> Result<bool> { Ok(list_worktrees(repo)?.iter().any(|w| w.path == path)) };
+    if !listed_now()? {
+        return Err(Gone.into());
+    }
     {
         let unkept = if path.exists() {
             head_unkept(path)
@@ -385,15 +414,19 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Resul
     if forced && path.exists() && changes(path)?.iter().any(|c| !listed(c)) {
         return Err(NewChanges.into());
     }
-    let path = path.to_string_lossy();
+    let shown = path.to_string_lossy();
     let mut args = vec!["worktree", "remove"];
     if forced {
         // Twice: once for changes, again for a lock.
         args.extend(["--force", "--force"]);
     }
-    args.push(&path);
-    git(repo, &args)?;
-    Ok(())
+    args.push(&shown);
+    match git(repo, &args) {
+        Ok(_) => Ok(()),
+        // It got as far as forgetting it, then failed on its folder.
+        Err(e) if !listed_now().unwrap_or(true) => Err(HalfDone(format!("{e:#}")).into()),
+        Err(e) => Err(e),
+    }
 }
 
 /// The paths of a worktree's changed/untracked files, as `git status`
