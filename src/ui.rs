@@ -290,7 +290,8 @@ const PROMPT_KEYS: &[(&str, &str)] = &[
 ];
 
 const PANE_KEYS: &[(&str, &str)] = &[
-    ("⌥ + key", "j k J K g G l n x d a r ? q; ⌥J ⌥K skip repos"),
+    ("⌥J  ⌥K", "next / previous worktree, past repo rows"),
+    ("⌥ + key", "J K g G l n x d a r ? q, as in the list"),
     ("⌥H  {key}", "back to the sidebar"),
     ("⇧⏎  ⌥⏎  \\⏎", "newline (⌃⏎ arrives as ⏎)"),
     ("⇧PgUp PgDn", "scroll back · forward (or the wheel)"),

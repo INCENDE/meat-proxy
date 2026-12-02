@@ -41,13 +41,19 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .context("failed to run git (is it installed?)")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
-        let err = err.trim();
-        // One line for the status bar or a popup.
-        let err = err
-            .strip_prefix("fatal: ")
-            .unwrap_or(err)
-            .replace('\n', " ");
-        bail!("{err}");
+        // One line for the status bar or a popup, without git's progress
+        // ("Preparing worktree …", "HEAD is now at …").
+        let err: Vec<&str> = err
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with("Preparing worktree")
+                    && !l.starts_with("HEAD is now at")
+            })
+            .map(|l| l.strip_prefix("fatal: ").unwrap_or(l))
+            .collect();
+        bail!("{}", err.join(" "));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

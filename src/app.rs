@@ -217,6 +217,9 @@ pub struct Status {
     pub about: Option<PathBuf>,
 }
 
+/// What keys that need a repository say when there's none.
+const NO_REPOS: &str = "Add a repository first: press a";
+
 /// How long a message that isn't an error stays on the status line, so
 /// it doesn't read as news long after the fact. Errors stay until
 /// replaced, dismissed by a key in the sidebar, or (for a session's)
@@ -290,6 +293,8 @@ fn counts_as_answer(key: &KeyEvent) -> bool {
 struct CreateResult {
     /// The repository it was created in.
     root: PathBuf,
+    /// What git complained of, though it made the worktree.
+    warning: Option<String>,
     prompt: String,
     result: anyhow::Result<PathBuf>,
     /// The repos as read after a successful creation.
@@ -1544,6 +1549,10 @@ impl App {
                 } else {
                     self.info(format!("Claude started in {name} · select it and press ⏎"));
                 }
+                if let Some(warning) = done.warning {
+                    // Not about the session, which starting it would clear.
+                    self.error(format!("Created {name}, but git said: {warning}"));
+                }
                 Action::StartPane {
                     path,
                     session,
@@ -1575,11 +1584,15 @@ impl App {
         let creating_at = self.creating_at.clone();
         std::thread::spawn(move || {
             let announce = |path: PathBuf| *creating_at.lock().unwrap() = Some(path);
-            let result = create_worktree(&root, &prompt, announce);
+            let (result, warning) = match create_worktree(&root, &prompt, announce) {
+                Ok((path, warning)) => (Ok(path), warning),
+                Err(e) => (Err(e), None),
+            };
             // Read git here too, so the new row is there when it's shown.
             let loaded = (reload && result.is_ok()).then(|| load_all(roots));
             let _ = tx.send(CreateResult {
                 root,
+                warning,
                 prompt,
                 result,
                 loaded,
@@ -1605,7 +1618,7 @@ impl App {
                 error: None,
             };
         } else {
-            self.info("Add a repository first: press a");
+            self.info(NO_REPOS);
         }
     }
 
@@ -2152,6 +2165,8 @@ impl App {
         if self.focus_key.matches(&key) {
             if self.shown_session().is_some() {
                 self.set_focus(Focus::Pane);
+            } else if self.repos.is_empty() {
+                self.info(NO_REPOS);
             } else if let Err(why) = self.selected_target() {
                 self.error(why);
             } else {
@@ -2214,7 +2229,12 @@ impl App {
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('o') | KeyCode::Char('l') => {
                 let path = match self.selected_target() {
                     Ok(Some(path)) => path,
-                    Ok(None) => return Action::None,
+                    Ok(None) => {
+                        if self.repos.is_empty() {
+                            self.info(NO_REPOS);
+                        }
+                        return Action::None;
+                    }
                     Err(e) => {
                         self.error(e);
                         return Action::None;
@@ -2227,7 +2247,11 @@ impl App {
             }
             KeyCode::Char('x') => {
                 let Ok(Some(path)) = self.selected_target() else {
-                    self.info("No Claude session here");
+                    self.info(if self.repos.is_empty() {
+                        NO_REPOS
+                    } else {
+                        "No Claude session here"
+                    });
                     return Action::None;
                 };
                 match self.sessions.get(&path).map(|s| &s.state) {
@@ -2307,7 +2331,7 @@ fn create_worktree(
     root: &Path,
     prompt: &str,
     announce: impl FnOnce(PathBuf),
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<(PathBuf, Option<String>)> {
     let base = naming::generate(prompt, root);
     create_named(
         root,
@@ -2322,13 +2346,15 @@ fn create_worktree(
 /// Returns its canonical path, as git lists it: sessions are keyed by the
 /// path rows show, and `MEAT_PROXY_WORKTREE_DIR` may be relative or go
 /// through a symlink. That path is `announce`d before git starts on it.
+/// Also returns what went wrong if git made the worktree but still
+/// failed, as when a post-checkout hook fails.
 fn create_named(
     root: &Path,
     prompt: &str,
     base: &str,
     path_for: impl Fn(&str) -> PathBuf,
     announce: impl FnOnce(PathBuf),
-) -> anyhow::Result<PathBuf> {
+) -> anyhow::Result<(PathBuf, Option<String>)> {
     let mut name = base.to_string();
     let mut n = 2;
     while git::branch_exists(root, &name) || path_for(&name).exists() {
@@ -2340,9 +2366,14 @@ fn create_named(
         std::fs::create_dir_all(parent)?;
         announce(std::fs::canonicalize(parent)?.join(&name));
     }
-    git::add_worktree(root, &name, &path)?;
+    // Neither existed before: if both do now, git made the worktree.
+    let warning = match git::add_worktree(root, &name, &path) {
+        Ok(()) => None,
+        Err(e) if path.exists() && git::branch_exists(root, &name) => Some(format!("{e:#}")),
+        Err(e) => return Err(e),
+    };
     git::set_branch_description(root, &name, prompt)?;
-    Ok(std::fs::canonicalize(&path)?)
+    Ok((std::fs::canonicalize(&path)?, warning))
 }
 
 /// Standard base64 with padding, for OSC 52.
@@ -2968,6 +2999,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(CreateResult {
             root: PathBuf::from(ROOT),
+            warning: None,
             prompt: "do it".into(),
             result: Ok(PathBuf::from(path)),
             loaded: None,
@@ -3276,10 +3308,15 @@ mod tests {
         assert!(app.repos.is_empty());
         assert_eq!(app.sessions[&wt_a()].state, State::Stopping);
         assert!(app.shown_session().is_none());
-        // The focus key finds nothing to focus.
+        // The focus key finds nothing to focus, and says what to do.
         app.on_key(ctrl('\\'));
         assert_eq!(app.focus, Focus::Sidebar);
-        assert!(app.status.text.contains("No Claude session here"));
+        assert_eq!(app.status.text, NO_REPOS);
+        for k in [KeyCode::Enter, KeyCode::Char('l'), KeyCode::Char('x')] {
+            app.status.text.clear();
+            app.on_key(key(k));
+            assert_eq!(app.status.text, NO_REPOS, "{k:?}");
+        }
     }
 
     #[test]
@@ -3965,6 +4002,29 @@ mod tests {
 
     use crate::testutil::{TempDir, git as run_git, repo_with_worktrees};
 
+    #[test]
+    fn worktree_made_despite_a_failing_hook_is_kept() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("hookfail");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let hook = root.join(".git/hooks/post-checkout");
+        std::fs::write(&hook, "#!/bin/sh\necho went wrong >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let wts = tmp.path().join("wts");
+        let (path, warning) =
+            create_named(&root, "break it", "break", |n| wts.join(n), drop).unwrap();
+        assert!(path.ends_with("break"));
+        assert_eq!(
+            warning.as_deref(),
+            Some("went wrong"),
+            "without git's progress"
+        );
+        assert_eq!(
+            git::branch_description(&root, "break").as_deref(),
+            Some("break it")
+        );
+    }
+
     /// An app over a real repository, reloading through `rx`.
     fn git_app(root: &Path) -> (App, Receiver<AppEvent>) {
         let mut app = App::with_repos(vec![Repo::load(root.to_path_buf())]);
@@ -4297,7 +4357,7 @@ mod tests {
         let link = tmp.path().join("link");
         let announced = std::cell::RefCell::new(None);
         let announce = |p| *announced.borrow_mut() = Some(p);
-        let path = create_named(&root, "zap it", "zap", |n| link.join(n), announce).unwrap();
+        let (path, _) = create_named(&root, "zap it", "zap", |n| link.join(n), announce).unwrap();
         assert_eq!(path, tmp.path().join("real/zap"));
         assert_eq!(announced.take(), Some(path.clone()), "as git lists it");
         let listed = git::list_worktrees(&root).unwrap();
@@ -4311,6 +4371,7 @@ mod tests {
             let (tx, rx) = mpsc::channel();
             tx.send(CreateResult {
                 root: root.clone(),
+                warning: None,
                 prompt: "zap it".into(),
                 result: Ok(path.clone()),
                 loaded: Some(load_all(vec![root.clone()])),
@@ -4325,7 +4386,7 @@ mod tests {
         assert_eq!(app.focus, Focus::Pane);
 
         // A taken name gets a suffix.
-        let again = create_named(&root, "zap", "zap", |n| link.join(n), drop).unwrap();
+        let (again, _) = create_named(&root, "zap", "zap", |n| link.join(n), drop).unwrap();
         assert_eq!(again, tmp.path().join("real/zap-2"));
     }
 
