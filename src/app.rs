@@ -1738,11 +1738,13 @@ impl App {
 
     /// What `key` does in the open confirmation popup, whose own keys are
     /// `confirm`: they count only once the guard time is over, and any
-    /// other key cancels (so Enter, the reflex key, never confirms).
+    /// other key cancels (so Enter, the reflex key, never confirms). With
+    /// ⌃ or ⌥ held they cancel too: ⌥F and ⌥Y are Claude's word-forward
+    /// and yank, pressed by habit while a popup opened from the pane.
     fn answer(&self, key: &KeyEvent, confirm: &str) -> Answer {
         match key.code {
             KeyCode::Char(c)
-                if confirm.contains(c) && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+                if confirm.contains(c) && (key.modifiers - KeyModifiers::SHIFT).is_empty() =>
             {
                 if self.confirm_opened.elapsed() < self.confirm_guard {
                     Answer::TooSoon(c)
@@ -2961,6 +2963,24 @@ mod tests {
         app.on_pty(PtyEvent::Exited(id, exit(0, None)));
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.status.text, "Claude in a exited");
+    }
+
+    #[test]
+    fn option_keys_never_confirm() {
+        let mut app = pane_app();
+        add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        app.set_focus(Focus::Pane);
+        // ⌥X then Claude's yank, ⌥Y.
+        app.on_key(alt('x'));
+        assert!(matches!(app.mode, Mode::ConfirmStop { .. }));
+        app.on_key(alt('y'));
+        assert!(matches!(app.mode, Mode::Normal), "cancelled");
+        assert_eq!(app.sessions[&wt_a()].state, State::Running);
+        // A plain y still confirms.
+        app.on_key(alt('x'));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.sessions[&wt_a()].state, State::Stopping);
     }
 
     #[test]

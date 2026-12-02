@@ -70,6 +70,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
+    // After a carriage return, the next text drawn redraws the line: only
+    // its last drawing counts.
+    let mut redraw = false;
     while let Some(c) = chars.next() {
         match c {
             '\x1b' => match chars.next() {
@@ -91,14 +94,18 @@ fn plain(text: &str) -> String {
                 }
                 _ => {}
             },
-            '\t' => out.push(' '),
-            '\n' => out.push('\n'),
-            // A line redrawn in place: only its last drawing counts.
-            '\r' if chars.peek().is_some_and(|&c| c != '\n') => {
-                out.truncate(out.rfind('\n').map_or(0, |i| i + 1));
+            '\n' => {
+                redraw = false;
+                out.push('\n');
             }
-            c if c.is_control() => {}
-            c => out.push(c),
+            '\r' => redraw = true,
+            c if c.is_control() && c != '\t' => {}
+            c => {
+                if std::mem::take(&mut redraw) {
+                    out.truncate(out.rfind('\n').map_or(0, |i| i + 1));
+                }
+                out.push(if c == '\t' { ' ' } else { c });
+            }
         }
     }
     out
@@ -245,6 +252,10 @@ mod tests {
             "red ok\n100%\nwarning: x\n"
         );
         assert_eq!(plain("\x1b]0;title\x07done"), "done");
+        // A carriage return with nothing drawn after it keeps the line.
+        assert_eq!(plain("lockfile\r\r\n"), "lockfile\n");
+        assert_eq!(plain("lockfile\r\x1b[0m\n"), "lockfile\n");
+        assert_eq!(plain("10%\r\x1b[K100%\n"), "100%\n");
     }
     use crate::testutil::{TempDir, repo_with_worktrees};
     use std::time::{Duration, SystemTime};

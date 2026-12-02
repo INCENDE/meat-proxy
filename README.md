@@ -95,7 +95,8 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
 quit) name their keys on the popup's bottom border: `y` (or `f`, to discard
-changes) confirms and any other key, `Enter` included, cancels; the status
+changes; `q` again, to quit) confirms and any other key, `Enter` or one
+held with `⌥` or `Ctrl` included, cancels; the status
 bar then says what was kept. For 0.4 seconds after a popup opens its
 confirming keys are ignored, so a `y` typed on to Claude right after an
 accidental `⌥X` or `⌥D` doesn't answer it; the popup then says the key came

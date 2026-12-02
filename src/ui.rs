@@ -234,7 +234,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             };
             let mut lines = vec![Line::from(text), Line::from(question)];
             push_too_soon(&mut lines, app);
-            draw_popup(f, " Quit ", lines, &[("y", "quit"), CANCEL]);
+            draw_popup(f, " Quit ", lines, &[("y q", "quit"), CANCEL]);
         }
         Mode::ConfirmStop { path } => {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
