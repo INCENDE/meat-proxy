@@ -2242,7 +2242,7 @@ impl App {
             }
             KeyCode::Char('d') => match self.selected_row() {
                 Some(Row::Worktree(r, w)) if self.repos[r].worktrees[w].is_main => {
-                    self.info("Can't remove the main worktree · d on its repository untracks it")
+                    self.info("Can't remove the main worktree · untrack its repository instead")
                 }
                 Some(Row::Worktree(r, w)) => self.confirm(Mode::ConfirmRemove {
                     path: self.repos[r].worktrees[w].path.clone(),

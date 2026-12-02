@@ -93,7 +93,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 &title,
                 "What should Claude work on?",
                 input,
-                error_note(error.as_deref()),
+                error.as_deref().map(Below::Error),
                 hint,
                 8,
             );
@@ -111,8 +111,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 label,
                 input,
                 // Typing clears both, and Tab the error.
-                error_note(error.as_deref())
-                    .or_else(|| matches_note(matches, input_inner_width(f.area().width))),
+                error
+                    .as_deref()
+                    .map(Below::Error)
+                    .or((!matches.is_empty()).then_some(Below::Matches(matches))),
                 hint,
                 5,
             );
@@ -1143,43 +1145,46 @@ fn input_inner_width(screen_width: u16) -> u16 {
     input_width(screen_width).saturating_sub(POPUP_CHROME)
 }
 
-/// Under an input: why it was refused.
-fn error_note(error: Option<&str>) -> Option<Paragraph<'static>> {
-    error.map(|e| Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }))
+/// What an input shows under itself.
+enum Below<'a> {
+    /// Why it was refused.
+    Error(&'a str),
+    /// The folders Tab couldn't choose between.
+    Matches(&'a [String]),
 }
 
-/// Under the path input: the folders Tab couldn't choose between, laid
-/// out whole, two spaces apart, in rows `width` wide.
-fn matches_note(matches: &[String], width: u16) -> Option<Paragraph<'static>> {
-    const MAX: usize = 40;
+/// Tab's `matches` laid out whole, two spaces apart, in at most `rows`
+/// rows `width` wide; when they don't all fit, the last row says how
+/// many more there are.
+fn matches_note(matches: &[String], width: u16, rows: u16) -> Paragraph<'static> {
     const GAP: &str = "  ";
-    if matches.is_empty() {
-        return None;
-    }
     let width = usize::from(width);
-    let mut entries: Vec<String> = matches
-        .iter()
-        .take(MAX)
-        .map(|m| ellipsize_end(m, width))
-        .collect();
-    if matches.len() > MAX {
-        entries.push(format!("… {} more", matches.len() - MAX));
-    }
-    let mut rows: Vec<String> = vec![];
-    for entry in entries {
-        match rows.last_mut() {
-            Some(row) if row.width() + GAP.len() + entry.width() <= width => {
+    let rows = usize::from(rows);
+    // Each row and how many entries it holds.
+    let mut laid: Vec<(String, usize)> = vec![];
+    for m in matches {
+        let entry = ellipsize_end(m, width);
+        match laid.last_mut() {
+            Some((row, n)) if row.width() + GAP.len() + entry.width() <= width => {
                 row.push_str(GAP);
                 row.push_str(&entry);
+                *n += 1;
             }
-            _ => rows.push(entry),
+            _ => laid.push((entry, 1)),
         }
     }
-    Some(Paragraph::new(
-        rows.into_iter()
-            .map(|r| Line::from(r.dim()))
+    if laid.len() > rows {
+        laid.truncate(rows.saturating_sub(1));
+        let shown: usize = laid.iter().map(|(_, n)| n).sum();
+        if rows > 0 {
+            laid.push((format!("… {} more", matches.len() - shown), 0));
+        }
+    }
+    Paragraph::new(
+        laid.into_iter()
+            .map(|(row, _)| Line::from(row.dim()))
             .collect::<Vec<_>>(),
-    ))
+    )
 }
 
 /// A text input box that grows with its content up to 60% of the screen
@@ -1190,7 +1195,7 @@ fn draw_input(
     title: &str,
     label: &str,
     input: &TextInput,
-    below: Option<Paragraph>,
+    below: Option<Below>,
     hint: &[(&str, &str)],
     min_height: u16,
 ) {
@@ -1202,10 +1207,18 @@ fn draw_input(
     let cols = usize::from(inner_width.saturating_sub(1));
     let rows = input.rows(cols);
     let text_height = rows.len() as u16;
+    let max_height = (screen.height * 3 / 5).max(min_height);
+    // What's below gets the room the input (up to 3 rows of it), the
+    // label and the borders leave.
+    let below_room = max_height.saturating_sub(4 + text_height.clamp(1, 3));
+    let below = below.map(|b| match b {
+        Below::Error(e) => Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }),
+        Below::Matches(m) => matches_note(m, inner_width, below_room),
+    });
     let below_height = below
         .as_ref()
-        .map_or(0, |e| e.line_count(inner_width) as u16);
-    let max_height = (screen.height * 3 / 5).max(min_height);
+        .map_or(0, |b| b.line_count(inner_width) as u16)
+        .min(below_room);
     // Borders, and the label with a blank line under it.
     let height = (text_height + below_height + 4).clamp(min_height, max_height);
 
@@ -1472,7 +1485,7 @@ mod tests {
             .iter()
             .map(|n| n.to_string())
             .collect();
-        let p = matches_note(&names, 30).unwrap();
+        let p = matches_note(&names, 30, 3);
         let mut t = Terminal::new(TestBackend::new(30, 3)).unwrap();
         t.draw(|f| f.render_widget(p, f.area())).unwrap();
         let buf = t.backend().buffer();
@@ -1481,6 +1494,16 @@ mod tests {
             .collect();
         assert_eq!(rows[0].trim_end(), "AWD  Address Book Plug-Ins");
         assert_eq!(rows[1].trim_end(), "Colors  CoreServices", "no leading gap");
+
+        // Short of room: the last row says how many aren't shown.
+        let p = matches_note(&names, 20, 2);
+        let mut t = Terminal::new(TestBackend::new(20, 3)).unwrap();
+        t.draw(|f| f.render_widget(p, f.area())).unwrap();
+        let buf = t.backend().buffer();
+        let row = |y| (0..20).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        assert_eq!(row(0).trim_end(), "AWD");
+        assert_eq!(row(1).trim_end(), "… 3 more");
+        assert_eq!(row(2).trim_end(), "");
     }
 
     #[test]
