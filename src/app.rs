@@ -207,6 +207,21 @@ struct CreateOrigin {
 pub struct Status {
     pub text: String,
     pub is_error: bool,
+    /// When it was set.
+    pub at: Instant,
+}
+
+/// How long a message that isn't an error stays on the status line, so
+/// it doesn't read as news long after the fact. Errors stay until
+/// replaced or dismissed with `Esc`.
+pub const STATUS_FOR: Duration = Duration::from_secs(6);
+
+impl Status {
+    /// Whether the status line still shows it at `now`.
+    pub fn shown(&self, now: Instant) -> bool {
+        !self.text.is_empty()
+            && (self.is_error || now.saturating_duration_since(self.at) < STATUS_FOR)
+    }
 }
 
 /// Lazily computed info for the details pane.
@@ -396,6 +411,7 @@ impl App {
             status: Status {
                 text: String::new(),
                 is_error: false,
+                at: Instant::now(),
             },
             busy: None,
             open_in_window: std::env::var("MEAT_PROXY_LAUNCH").is_ok_and(|v| v == "ghostty"),
@@ -445,6 +461,7 @@ impl App {
         self.status = Status {
             text: text.into(),
             is_error: false,
+            at: Instant::now(),
         };
     }
 
@@ -452,6 +469,7 @@ impl App {
         self.status = Status {
             text: text.into(),
             is_error: true,
+            at: Instant::now(),
         };
     }
 

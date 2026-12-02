@@ -12,6 +12,7 @@ use ratatui::widgets::{
     Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use std::path::Path;
+use std::time::Instant;
 use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
@@ -696,6 +697,25 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     if let State::Exited(info) = &s.state {
+        let keys = [("⏎", "restart"), ("x", "close")];
+        // Claude clears its screen when it exits normally: rather than an
+        // empty pane, say what happened, with the keys underneath.
+        if screen.contents().trim().is_empty() {
+            let (glyph, label, style) = session_state(app, s);
+            let lines = vec![
+                Line::from(Span::styled(format!("{glyph} Claude {label}"), style)),
+                Line::default(),
+                hint_line(&keys, false),
+            ];
+            let y = inner.y + inner.height.saturating_sub(lines.len() as u16) / 2;
+            let area = Rect {
+                y,
+                height: (lines.len() as u16).min(inner.bottom() - y),
+                ..inner
+            };
+            f.render_widget(Paragraph::new(lines).centered(), area);
+            return;
+        }
         // The header says how it ended; the pane has no key hints, so the
         // banner names what can be done now.
         let last = Rect {
@@ -709,7 +729,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
             Style::new().on_red().white()
         };
         // Patched onto each span, whose own colour would otherwise win.
-        let mut banner = hint_line(&[("⏎", "restart"), ("x", "close")], true);
+        let mut banner = hint_line(&keys, true);
         for span in &mut banner.spans {
             span.style = span.style.patch(style);
         }
@@ -866,7 +886,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         left.push_span(format!(" {msg}… "));
     }
     let status = &app.status;
-    let (text, style) = if status.is_error {
+    let (text, style) = if !status.shown(Instant::now()) {
+        (String::new(), Style::new())
+    } else if status.is_error {
         (format!("✗ {}", status.text), Style::new().red())
     } else {
         (status.text.clone(), Style::new())
@@ -1216,6 +1238,38 @@ mod tests {
     }
 
     #[test]
+    fn status_message_fades_but_an_error_stays() {
+        let mut app = app_with_session(b"");
+        let long_ago = Instant::now() - crate::app::STATUS_FOR;
+        app.info("Created a");
+        assert!(render(&mut app, 100, 20)[19].contains("Created a"));
+        app.status.at = long_ago;
+        assert!(!render(&mut app, 100, 20)[19].contains("Created a"));
+
+        app.error("Couldn't create worktree");
+        app.status.at = long_ago;
+        assert!(render(&mut app, 100, 20)[19].contains("✗ Couldn't create worktree"));
+    }
+
+    #[test]
+    fn cleared_exited_pane_says_so_in_the_middle() {
+        use crate::pane::ExitInfo;
+        let mut app = app_with_session(b"");
+        app.sessions.get_mut(Path::new(WT)).unwrap().state = State::Exited(ExitInfo {
+            code: 0,
+            signal: None,
+            success: true,
+        });
+        let rows = render(&mut app, 100, 20);
+        let inner = pane_inner(rect(100, 20)).unwrap();
+        let mid = usize::from(inner.y + (inner.height - 3) / 2);
+        assert!(rows[mid].contains("■ Claude exited"), "{rows:#?}");
+        assert!(rows[mid + 2].contains("⏎ restart · x close"), "{rows:#?}");
+        let last = &rows[usize::from(inner.bottom() - 1)];
+        assert!(!last.contains("restart"), "no banner as well: {last}");
+    }
+
+    #[test]
     fn badge_visible_in_compact_sidebar() {
         let mut app = app_with_session(b"");
         let rows = render(&mut app, 30, 12);
@@ -1351,7 +1405,7 @@ mod tests {
     #[test]
     fn exited_pane_banner_names_its_keys() {
         use crate::pane::ExitInfo;
-        let mut app = app_with_session(b"");
+        let mut app = app_with_session(b"Goodbye!");
         app.sessions.get_mut(Path::new(WT)).unwrap().state = State::Exited(ExitInfo {
             code: 1,
             signal: None,

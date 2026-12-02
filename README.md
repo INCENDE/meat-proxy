@@ -46,7 +46,12 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   the worktree and its changed files, then its branch if that differs and
   the topic Claude gives its window (each left out whole when there's no
   room), and on the right the session's state. Once Claude exits, the
-  pane's last line names its keys (`⏎` restart, `x` close).
+  pane's last line names its keys (`⏎` restart, `x` close); if Claude
+  cleared its screen on the way out, the empty pane says it exited, with
+  those keys, in its middle.
+- Status-bar messages fade after 6 seconds, so an old one doesn't read as
+  news. Errors (`✗`) stay until something replaces them or you press
+  `Esc` in the sidebar.
 - Key hints (on popups, the status bar and the details pane) show each key
   in bold and its action in plain text, so they stay readable on light as
   well as dark themes.
