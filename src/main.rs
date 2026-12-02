@@ -134,10 +134,18 @@ fn main() -> Result<()> {
 fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
     let (tx, rx) = mpsc::channel::<AppEvent>();
     app.events = tx.clone();
+    let hooks_on = match hook::hooks_enabled(std::env::var("MEAT_PROXY_HOOKS").ok().as_deref()) {
+        Ok(on) => on,
+        Err(warning) => {
+            app.info(warning);
+            true
+        }
+    };
     // Dropped (removing the socket) when this returns.
-    let hooks = hook::HookServer::start(tx.clone()).ok();
+    let hooks = hooks_on
+        .then(|| hook::HookServer::start(tx.clone()).ok())
+        .flatten();
     if let Some(server) = &hooks
-        && !std::env::var("MEAT_PROXY_HOOKS").is_ok_and(|v| v.trim().eq_ignore_ascii_case("off"))
         && let Ok(exe) = std::env::current_exe()
         && exe.to_str().is_some()
     {

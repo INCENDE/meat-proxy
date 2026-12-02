@@ -265,20 +265,27 @@ impl Drop for HookServer {
 
 /// A new directory only we can enter: `$TMPDIR/meat-proxy-<pid>-<nanos>`,
 /// or under `/tmp` if the socket's path would be too long (macOS allows
-/// 104 bytes).
+/// 104 bytes). Directories left there by meat-proxy processes that have
+/// gone are removed first.
 #[cfg(unix)]
 fn private_dir() -> io::Result<PathBuf> {
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::DirBuilderExt;
+    let mut base = std::env::temp_dir();
+    let longest = base.join(format!(
+        "meat-proxy-{}-{}/hooks.sock",
+        u32::MAX,
+        999_999_999
+    ));
+    if longest.as_os_str().as_bytes().len() > 100 {
+        base = PathBuf::from("/tmp");
+    }
+    sweep(&base);
     for _ in 0..100 {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos());
-        let name = format!("meat-proxy-{}-{nanos}", std::process::id());
-        let mut dir = std::env::temp_dir().join(&name);
-        if dir.join("hooks.sock").as_os_str().as_bytes().len() > 100 {
-            dir = Path::new("/tmp").join(&name);
-        }
+        let dir = base.join(format!("meat-proxy-{}-{nanos}", std::process::id()));
         match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
             Ok(()) => return Ok(dir),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -286,6 +293,71 @@ fn private_dir() -> io::Result<PathBuf> {
         }
     }
     Err(io::Error::other("no free directory for the hook socket"))
+}
+
+/// Remove the socket directories in `base` that belong to this user and
+/// whose meat-proxy process is gone. Quitting removes its own, but closing
+/// the terminal window kills the process first, leaving its directory
+/// until the next start.
+#[cfg(unix)]
+fn sweep(base: &Path) {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(entries) = std::fs::read_dir(base) else {
+        return;
+    };
+    // SAFETY: geteuid has no preconditions and can't fail.
+    let uid = unsafe { libc::geteuid() };
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_str().and_then(socket_dir_pid) else {
+            continue;
+        };
+        let dir = entry.path();
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else {
+            continue;
+        };
+        if !meta.is_dir() || meta.uid() != uid || pid_alive(pid) {
+            continue;
+        }
+        let _ = std::fs::remove_file(dir.join("hooks.sock"));
+        let _ = std::fs::remove_dir(&dir);
+    }
+}
+
+/// The pid in a socket directory's name, `meat-proxy-<pid>-<nanos>`.
+fn socket_dir_pid(name: &str) -> Option<u32> {
+    let (pid, nanos) = name.strip_prefix("meat-proxy-")?.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    (digits(pid) && digits(nanos))
+        .then(|| pid.parse().ok())
+        .flatten()
+}
+
+/// The process exists (even if it isn't ours to signal).
+#[cfg(unix)]
+fn pid_alive(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return true;
+    };
+    if pid <= 0 {
+        return true;
+    }
+    // SAFETY: signal 0 sends nothing; it only checks the pid.
+    let r = unsafe { libc::kill(pid, 0) };
+    r == 0 || io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH)
+}
+
+/// Parse a `MEAT_PROXY_HOOKS` value (case-insensitive): on (also empty or
+/// unset, `1`) or off (also `0`, `none`). `Err` holds a note for the
+/// status line; hooks stay on then.
+pub fn hooks_enabled(value: Option<&str>) -> Result<bool, String> {
+    match value.unwrap_or("").trim().to_lowercase().as_str() {
+        "" | "on" | "1" => Ok(true),
+        "off" | "0" | "none" => Ok(false),
+        _ => Err(format!(
+            "MEAT_PROXY_HOOKS={:?} isn't supported (use on or off); using on",
+            value.unwrap_or("")
+        )),
+    }
 }
 
 /// `meat-proxy --hook <socket> <session id> <event>`, run by a Claude Code
@@ -523,6 +595,53 @@ mod tests {
         let out = run(&tmp.path().join("missing"));
         assert!(out.status.success());
         assert!(out.stdout.is_empty() && out.stderr.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn hooks_enabled_values() {
+        for v in [None, Some(""), Some("on"), Some("ON"), Some("1")] {
+            assert_eq!(hooks_enabled(v), Ok(true), "{v:?}");
+        }
+        for v in ["off", "Off", "0", "none", " off "] {
+            assert_eq!(hooks_enabled(Some(v)), Ok(false), "{v}");
+        }
+        let err = hooks_enabled(Some("nope")).unwrap_err();
+        assert!(err.contains("MEAT_PROXY_HOOKS=\"nope\""), "{err}");
+    }
+
+    #[test]
+    fn socket_dir_names() {
+        assert_eq!(socket_dir_pid("meat-proxy-123-456"), Some(123));
+        assert_eq!(socket_dir_pid("meat-proxy-test-x-1-2"), None);
+        assert_eq!(socket_dir_pid("meat-proxy-+1-2"), None);
+        assert_eq!(socket_dir_pid("meat-proxy-1-"), None);
+        assert_eq!(socket_dir_pid("other-1-2"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sweep_removes_dead_processes_dirs() {
+        use crate::testutil::TempDir;
+        let tmp = TempDir::new("sweep");
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let dead = child.id();
+        child.wait().unwrap();
+        let make = |name: String| {
+            let dir = tmp.path().join(name);
+            std::fs::create_dir(&dir).unwrap();
+            std::fs::write(dir.join("hooks.sock"), "").unwrap();
+            dir
+        };
+        let gone = make(format!("meat-proxy-{dead}-1"));
+        let live = make(format!("meat-proxy-{}-2", std::process::id()));
+        let other = make("meat-proxy-test-3".into());
+        sweep(tmp.path());
+        assert!(!gone.exists(), "dead pid's directory removed");
+        assert!(
+            live.join("hooks.sock").exists(),
+            "a live process keeps its own"
+        );
+        assert!(other.exists());
     }
 
     #[cfg(unix)]

@@ -633,6 +633,7 @@ name = "meat-proxy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "portable-pty",
  "ratatui",
  "tui-term",

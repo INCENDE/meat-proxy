@@ -297,8 +297,6 @@ pub struct PaneSession {
     /// The error kind a StopFailure hook reported for the last turn.
     pub last_error: Option<String>,
     hooks: HookTrack,
-    /// When the screen last showed Claude busy.
-    last_busy_frame: Option<Instant>,
 }
 
 /// What the session's Claude Code hooks (see `hook`) have said.
@@ -310,6 +308,8 @@ struct HookTrack {
     last_at: Option<Instant>,
     /// The current Waiting came from a hook.
     ask: bool,
+    /// Busy frames overruled the last hook, an Ask.
+    overruled: bool,
     /// The screen agreed with `activity` after `last_at` (see
     /// `screen_agrees`).
     confirmed: bool,
@@ -453,7 +453,6 @@ impl PaneSession {
             unseen: false,
             last_error: None,
             hooks: HookTrack::default(),
-            last_busy_frame: None,
         })
     }
 
@@ -496,7 +495,6 @@ impl PaneSession {
             unseen: false,
             last_error: None,
             hooks: HookTrack::default(),
-            last_busy_frame: None,
         };
         (session, rx)
     }
@@ -564,9 +562,6 @@ impl PaneSession {
             }
             scan(&mut p)
         };
-        if scan.activity == Activity::Busy {
-            self.last_busy_frame = Some(now);
-        }
         if scan.activity != self.seen.0.activity {
             self.seen = (scan, now);
         } else {
@@ -611,6 +606,7 @@ impl PaneSession {
         }
         self.hooks.last_at = Some(now);
         self.hooks.confirmed = false;
+        self.hooks.overruled = false;
         self.hooks.ask = kind == HookKind::Ask;
         let prev = self.activity;
         match kind {
@@ -686,15 +682,19 @@ impl PaneSession {
             }
             return None;
         }
-        // An Ask is wrong if Claude keeps drawing busy frames after it.
+        // An Ask is wrong if Claude starts drawing busy frames well after
+        // it (the user answered first, or another hook allowed it). A
+        // spinner that never stopped proves nothing: another slow hook may
+        // still run before the dialog shows.
         if prev == Activity::Waiting
             && self.hooks.ask
-            && let (Some(busy), Some(t)) = (self.last_busy_frame, last_at)
-            && busy > t + ASK_GRACE
+            && scan.activity == Activity::Busy
+            && last_at.is_some_and(|t| since > t + ASK_GRACE)
         {
             self.activity = Activity::Busy;
             self.attention = false;
             self.hooks.ask = false;
+            self.hooks.overruled = true;
             self.hooks.confirmed = true;
             return None;
         }
@@ -726,6 +726,15 @@ impl PaneSession {
             return None;
         }
         let answered = input_at.is_some_and(|i| last_at.is_none_or(|t| i > t));
+        // A hook's question ends only with an answer: a dialog the scan
+        // doesn't recognise reads as the prompt.
+        if prev == Activity::Waiting
+            && self.hooks.ask
+            && scan.activity == Activity::Idle
+            && !answered
+        {
+            return None;
+        }
         let hold = match (prev, scan.activity) {
             (_, Activity::Waiting) => Duration::ZERO,
             // The Stop hook should have come.
@@ -738,6 +747,15 @@ impl PaneSession {
         }
         self.hooks.ask = false;
         self.hooks.confirmed = true;
+        // After an overruled Ask, the prompt without an answer may be that
+        // question after all: not a finished turn.
+        if self.hooks.overruled
+            && !answered
+            && (prev, scan.activity) == (Activity::Busy, Activity::Idle)
+        {
+            self.activity = Activity::Idle;
+            return None;
+        }
         self.screen_change(prev, scan)
     }
 
@@ -1175,15 +1193,76 @@ mod tests {
         let t1 = t0 + SETTLE * 2;
         assert_eq!(s.on_hook(HookKind::Ask, "Bash", t1), Some(Change::Waiting));
         s.attention = true; // As the app sets it.
-        show(&mut s, BUSY, t1 + Duration::from_millis(100));
-        assert_eq!(s.settle(t1 + Duration::from_millis(100)), None);
+        let ms = Duration::from_millis;
+        // The spinner pauses for the dialog and comes back soon after.
+        show(&mut s, DIALOG, t1 + ms(50));
+        show(&mut s, BUSY, t1 + ms(100));
+        assert_eq!(s.settle(t1 + ms(100)), None);
         assert_eq!(s.activity, Activity::Waiting);
 
-        let late = t1 + ASK_GRACE + Duration::from_millis(1);
+        // It comes back well after the hook.
+        show(&mut s, DIALOG, t1 + ms(200));
+        let late = t1 + ASK_GRACE + ms(1);
         show(&mut s, BUSY, late);
         assert_eq!(s.settle(late), None);
         assert_eq!(s.activity, Activity::Busy);
         assert!(!s.attention);
+
+        // That may have been another dialog: the prompt without an answer
+        // isn't a finished turn.
+        let idle = late + SETTLE;
+        show(&mut s, DIALOG, idle);
+        for t in [idle + SETTLE, idle + HOOK_GRACE, idle + HOOK_GRACE * 2] {
+            assert_eq!(s.settle(t), None);
+        }
+        assert_eq!(s.activity, Activity::Idle);
+        assert_eq!(s.last_turn, None);
+    }
+
+    /// A question Claude asks that the screen scan doesn't recognise.
+    const DIALOG: &[u8] = b"Which approach?\r\n  1. Fast\r\n  2. Safe";
+
+    #[test]
+    fn ask_dialog_drawn_after_hook() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t1 = t0 + SETTLE * 2;
+        assert_eq!(s.on_hook(HookKind::Ask, "", t1), Some(Change::Waiting));
+        let drawn = t1 + Duration::from_millis(20);
+        show(&mut s, DIALOG, drawn);
+        for t in [drawn + SETTLE, drawn + HOOK_GRACE, drawn + HOOK_GRACE * 20] {
+            assert_eq!(s.settle(t), None);
+            assert_eq!(s.activity, Activity::Waiting, "still open");
+        }
+        // Only an answer ends it.
+        let t2 = drawn + HOOK_GRACE * 20;
+        s.note_input(t2);
+        assert_eq!(s.settle(t2 + SETTLE), None);
+        assert_eq!(s.activity, Activity::Idle);
+    }
+
+    #[test]
+    fn slow_user_hook_then_dialog() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t1 = t0 + SETTLE * 2;
+        s.on_hook(HookKind::Ask, "Bash", t1);
+        // Another hook runs alongside ours: the spinner goes on.
+        let busy = t1 + Duration::from_millis(500);
+        show(&mut s, BUSY, busy);
+        assert_eq!(s.settle(busy), None);
+        let drawn = busy + Duration::from_millis(100);
+        show(&mut s, DIALOG, drawn);
+        for t in [
+            drawn,
+            drawn + SETTLE,
+            drawn + HOOK_GRACE,
+            drawn + HOOK_GRACE * 2,
+        ] {
+            assert_eq!(s.settle(t), None, "no false done");
+            assert_eq!(s.activity, Activity::Waiting);
+        }
+        assert_eq!(s.last_turn, None);
     }
 
     #[test]

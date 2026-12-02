@@ -140,7 +140,9 @@ Each pane session is started as `claude --settings '<json>'`, which adds a few
 hooks for that session only. Your own settings files and the repo's are not
 touched, and your own hooks still run. Claude's `/hooks` menu shows these as
 coming from the command line. Each hook runs `meat-proxy --hook …`, which
-sends one line to a private socket in `$TMPDIR` and prints nothing.
+sends one line to a private socket in `$TMPDIR` and prints nothing. Quitting
+removes the socket's folder; closing the terminal window leaves it behind
+until meat-proxy next starts, which clears out folders left by earlier runs.
 
 With the hooks working:
 
@@ -149,9 +151,11 @@ With the hooks working:
   don't end the turn, and "API Error" text on the screen is ignored.
 - "Needs you" comes from a permission request, from Claude's multiple-choice
   questions, or from an MCP server asking for input. A question seen on the
-  screen also counts at once. If Claude keeps showing its working spinner
-  just after a permission request (another hook allowed it, or you answered
-  first), "needs you" is dropped.
+  screen also counts at once. It lasts until you answer: `Esc`, `Enter`, a
+  digit, `Ctrl-C` or a paste, then 0.8 seconds without the question (moving
+  through the choices with the arrows doesn't count). If Claude starts its
+  working spinner again more than 0.3 seconds after a permission request
+  (another hook allowed it, or you answered first), "needs you" is dropped.
 - The screen still covers what hooks don't report: working again after you
   answer (0.8 seconds of spinner), a question you cancel with `Esc`, an
   `Esc` interrupt (0.8 seconds each), and work with no prompt, such as
@@ -162,8 +166,8 @@ With the hooks working:
 - When hooks are working, a turn that only the screen shows starts after 0.8
   seconds rather than at once.
 
-Statuses come from the screen alone, as described above, in these cases: a
-folder Claude doesn't trust yet; `disableAllHooks` in your own settings, the
+Statuses come from the screen alone, as described above, in these cases:
+probably a folder Claude doesn't trust yet (not checked); `disableAllHooks` in your own settings, the
 project's (`.claude/settings.json`) or managed settings; managed settings that
 allow only managed hooks; `MEAT_PROXY_HOOKS=off`; and sessions opened in a
 Ghostty window, which meat-proxy doesn't track at all. If an older Claude
@@ -256,4 +260,4 @@ has it), `Esc` quickly followed by a letter reads as `⌥` + that letter.
 | `MEAT_PROXY_WORKTREE_DIR` | put worktrees in `$DIR/<repo>/<name>` (default `<repo>/../<repo>.worktrees/<name>`) |
 | `MEAT_PROXY_CLAUDE`       | path to the `claude` binary (also used for naming)                     |
 | `MEAT_PROXY_NOTIFY`       | desktop notifications: `auto` (default: OSC 9 in iTerm2, OSC 777 elsewhere), `off`, `osc777`, `osc9` or `bell` (a plain bell) |
-| `MEAT_PROXY_HOOKS=off`    | don't add hooks to Claude sessions; read their state from the screen only |
+| `MEAT_PROXY_HOOKS=off`    | don't add hooks to Claude sessions; read their state from the screen only (`off`, `0` or `none`; default `on`) |

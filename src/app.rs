@@ -843,12 +843,13 @@ impl App {
                 // Claude rings when it finishes a turn too: a finished
                 // turn not yet looked at says more than the bell (and one
                 // that settles later clears it, see `PaneSession::settle`).
-                let rang = (bell && !(is_shown && focused) && !(s.unseen && !s.working()))
-                    .then(|| path_name(&s.path));
+                let watched = is_shown && focused && window_focused;
+                let rang =
+                    (bell && !watched && !(s.unseen && !s.working())).then(|| path_name(&s.path));
                 if rang.is_some() {
                     s.attention = true;
                     // With hooks a bell never notifies: they say more.
-                    if !s.hooks_live() && !(window_focused && is_shown) {
+                    if !s.hooks_live() && !is_visible(window_focused, shown, id) {
                         let now = Instant::now();
                         let note = Self::note(&self.repos, s, notify::Kind::NeedsYou, None);
                         self.notifier.push(note, now + SETTLE + notify::HOLD);
@@ -929,7 +930,7 @@ impl App {
 
     /// The user can see this session: it's shown and the window has focus.
     fn visible(&self, id: SessionId) -> bool {
-        self.window_focused && self.shown_session().map(|s| s.id) == Some(id)
+        is_visible(self.window_focused, self.shown_session().map(|s| s.id), id)
     }
 
     /// Tell the user about a session's change, when they aren't watching
@@ -1006,7 +1007,7 @@ impl App {
             let Some(s) = sessions.values().find(|s| s.id == n.session) else {
                 return Verdict::Drop;
             };
-            if !s.is_running() || (window_focused && shown == Some(s.id)) {
+            if !s.is_running() || is_visible(window_focused, shown, s.id) {
                 return Verdict::Drop;
             }
             let outcome = match n.kind {
@@ -1820,6 +1821,11 @@ impl App {
         }
         Action::None
     }
+}
+
+/// Session `id` can be seen: it's the `shown` one and the window has focus.
+fn is_visible(window_focused: bool, shown: Option<SessionId>, id: SessionId) -> bool {
+    window_focused && shown == Some(id)
 }
 
 /// The last component of `path`, for status messages.
@@ -2905,6 +2911,8 @@ mod tests {
         hook(&mut app, other, HookKind::Ask, "Bash");
         let t = Instant::now();
         assert!(app.sessions[&root].attention);
+        // The spinner stops for a moment, then comes back well after.
+        show_at(&mut app, &root, b"> ", t + Duration::from_millis(10));
         let busy = t + ASK_GRACE + Duration::from_millis(1);
         show_at(&mut app, &root, b"esc to interrupt", busy);
         app.settle_sessions(busy);
@@ -3023,6 +3031,53 @@ mod tests {
         let s = app.shown_session().unwrap();
         assert!(!s.unseen && !s.attention);
         assert_eq!(app.notifier.next_deadline(), None);
+    }
+
+    #[test]
+    fn paste_answers_hook_ask() {
+        let (mut app, id, _rx) = focused_app();
+        hook(&mut app, id, HookKind::SessionStart, "");
+        hook(&mut app, id, HookKind::Ask, "");
+        app.on_paste("2");
+        let t = Instant::now();
+        app.settle_sessions(t + SETTLE);
+        assert_eq!(app.shown_session().unwrap().activity, Activity::Idle);
+    }
+
+    #[test]
+    fn queued_note_dropped_once_visible() {
+        let (mut app, _id, _rx) = focused_app();
+        app.notifier.method = Method::Osc777;
+        app.set_focus(Focus::Sidebar);
+        let root = PathBuf::from(ROOT);
+        let (other, _rx2) = add_fake(&mut app, &root);
+        hook(&mut app, other, HookKind::SessionStart, "");
+        hook(&mut app, other, HookKind::Ask, "");
+        let t = Instant::now();
+        assert!(app.notifier.next_deadline().is_some());
+        // Selected in the sidebar, with the window focused, before it's due.
+        app.list.select(Some(0));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.take_notification(t + notify::HOLD), None);
+        assert_eq!(app.notifier.next_deadline(), None, "dropped, not held");
+    }
+
+    #[test]
+    fn bell_counts_while_window_unfocused() {
+        let (mut app, id, _rx) = focused_app();
+        app.notifier.method = Method::Osc777;
+        app.shown_session().unwrap().lock().process(b"\x07");
+        app.on_pty(PtyEvent::Output(id));
+        assert!(!app.shown_session().unwrap().attention, "watched");
+        assert_eq!(app.notifier.next_deadline(), None);
+
+        app.handle(AppEvent::Term(Event::FocusLost)).unwrap();
+        app.shown_session().unwrap().lock().process(b"\x07");
+        app.on_pty(PtyEvent::Output(id));
+        assert!(app.shown_session().unwrap().attention);
+        let t = Instant::now();
+        let sent = text(app.take_notification(t + SETTLE + notify::HOLD));
+        assert_eq!(sent, "\x1b]777;notify;Claude · a;Needs you · repo\x07");
     }
 
     #[test]
