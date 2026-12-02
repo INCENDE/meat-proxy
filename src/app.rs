@@ -3,7 +3,7 @@
 use crate::claude::{self, Session};
 use crate::config::{FocusKey, expand_tilde, tilde};
 use crate::event::AppEvent;
-use crate::pane::{Change, Outcome, PaneSession, PtyEvent, SessionId, State};
+use crate::pane::{Activity, Change, Outcome, PaneSession, PtyEvent, SessionId, State};
 use crate::{config, git, keys, naming};
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -247,13 +247,14 @@ pub struct App {
     pub sessions: HashMap<PathBuf, PaneSession>,
     /// The spinner's clock.
     pub started: Instant,
-    /// OSC 52 clipboard writes from the shown session, for main to emit.
+    /// OSC 52 clipboard writes (base64) from the shown session or a mouse
+    /// selection, for main to emit.
     pub clipboard_out: Vec<Vec<u8>>,
     /// The pane's inner size (rows, cols) when it has room; set by main
     /// before each draw.
     pub pane_size: Option<(u16, u16)>,
-    /// Where the pane's terminal is on screen, for the mouse wheel; set by
-    /// main before each draw.
+    /// Where the pane's terminal is on screen when it has room, for the
+    /// mouse; set by main before each draw.
     pub pane_rect: Option<Rect>,
     /// Where the sidebar is on screen, for clicks; set by main.
     pub sidebar_rect: Option<Rect>,
@@ -769,21 +770,22 @@ impl App {
                 };
                 let is_shown = shown == Some(id);
                 // Claude rings when it finishes a turn too: a finished
-                // turn not yet looked at says more than the bell.
-                let bell = bell && !(is_shown && focused) && !(s.unseen && !s.working());
-                if bell {
+                // turn not yet looked at says more than the bell (and one
+                // that settles later clears it, see `PaneSession::settle`).
+                let rang = (bell && !(is_shown && focused) && !(s.unseen && !s.working()))
+                    .then(|| path_name(&s.path));
+                if rang.is_some() {
                     s.attention = true;
                 }
-                let path = s.path.clone();
                 if let Some(data) = clipboard
                     && is_shown
                 {
                     self.clipboard_out.push(data);
                 }
-                if bell {
-                    self.info(format!("Claude in {} needs you", path_name(&path)));
+                if let Some(name) = rang {
+                    self.info(format!("Claude in {name} needs you"));
                 }
-                self.settle_sessions();
+                self.settle_sessions(Instant::now());
             }
             PtyEvent::Exited(id, info) => {
                 let Some(path) = self
@@ -798,7 +800,7 @@ impl App {
                 let was = self.focus;
                 let s = self.sessions.get_mut(&path).expect("found above");
                 s.state = State::Exited(info.clone());
-                s.activity = crate::pane::Activity::Idle;
+                s.activity = Activity::Idle;
                 if s.close_on_exit {
                     self.sessions.remove(&path);
                     self.info(format!("Stopped Claude · {name}"));
@@ -821,11 +823,11 @@ impl App {
         }
     }
 
-    /// Settle each session's activity from its screen, and report turns
-    /// that finish or ask something while the user looks elsewhere. Called
-    /// on output and from `poll`, as a turn's end may print nothing more.
-    pub fn settle_sessions(&mut self) {
-        let now = Instant::now();
+    /// Settle each session's activity from its screen as of `now`, and
+    /// report turns that finish or ask something while the user looks
+    /// elsewhere (and every turn that ends on an error). Called on output
+    /// and from `poll`, as a turn's end may print nothing more.
+    pub fn settle_sessions(&mut self, now: Instant) {
         let shown = self.shown_session().map(|s| s.id);
         let focused = self.focus == Focus::Pane;
         let mut notes = vec![];
@@ -867,8 +869,13 @@ impl App {
 
     /// The mouse: the wheel scrolls the pane's history; in the pane a
     /// drag selects text and copies it on release; a click on a sidebar
-    /// row selects it.
+    /// row selects it. Under a popup only a release counts, so a drag
+    /// that a popup interrupted still ends.
     fn on_mouse(&mut self, m: MouseEvent) {
+        if m.kind == MouseEventKind::Up(MouseButton::Left) {
+            self.finish_selection();
+            return;
+        }
         if !matches!(self.mode, Mode::Normal) {
             return;
         }
@@ -879,20 +886,11 @@ impl App {
         let over_pane = self.pane_rect.is_some_and(|r| r.contains(at));
         let over_sidebar = self.sidebar_rect.is_some_and(|r| r.contains(at));
         match m.kind {
-            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if over_pane => {
-                let lines = if m.kind == MouseEventKind::ScrollUp {
-                    3
-                } else {
-                    -3
-                };
-                if let Some(s) = self.shown_session_mut() {
-                    s.scroll(lines);
-                }
-            }
+            MouseEventKind::ScrollUp if over_pane => self.scroll_shown(3),
+            MouseEventKind::ScrollDown if over_pane => self.scroll_shown(-3),
             MouseEventKind::Down(MouseButton::Left) if over_pane => {
                 self.selection = None;
-                if let Some(pos) = self.pane_position(m.column, m.row) {
-                    let session = self.shown_session().expect("pane_position").id;
+                if let Some((session, pos)) = self.pane_position(m.column, m.row) {
                     self.selection = Some(Selection {
                         session,
                         anchor: pos,
@@ -902,30 +900,42 @@ impl App {
                     self.set_focus(Focus::Pane);
                 }
             }
-            MouseEventKind::Drag(MouseButton::Left) => self.drag_selection(m.column, m.row),
-            MouseEventKind::Up(MouseButton::Left) => self.finish_selection(),
             MouseEventKind::Down(MouseButton::Left) if over_sidebar => {
                 self.selection = None;
                 self.click_sidebar(m.row);
             }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_selection(m.column, m.row),
             _ => {}
         }
         self.ensure_focus_valid();
     }
 
-    /// The (line, column) of a screen cell in the shown session's pane,
-    /// clamped into the pane.
-    fn pane_position(&self, x: u16, y: u16) -> Option<(i64, u16)> {
-        let r = self.pane_rect?;
-        let s = self.shown_session()?;
-        let col = x.clamp(r.x, r.right() - 1) - r.x;
-        let row = y.clamp(r.y, r.bottom() - 1) - r.y;
-        let scrolled = s.lock().screen().scrollback() as i64;
-        Some((i64::from(row) - scrolled, col))
+    /// Scroll the shown session back (positive) or forward (negative).
+    fn scroll_shown(&mut self, lines: isize) {
+        if let Some(s) = self.shown_session_mut() {
+            s.scroll(lines);
+        }
     }
 
-    /// Extend the selection to the cell under the mouse. Dragging past the
-    /// top or bottom edge scrolls.
+    /// The shown session and the (line, column) of a screen cell in its
+    /// pane, clamped into the pane. An exited session's banner covers the
+    /// last row, so that row's hidden text can't be selected.
+    fn pane_position(&self, x: u16, y: u16) -> Option<(SessionId, (i64, u16))> {
+        let r = self.pane_rect?;
+        let s = self.shown_session()?;
+        let exited = matches!(s.state, State::Exited(_));
+        let rows = r.height.saturating_sub(u16::from(exited));
+        if r.width == 0 || rows == 0 {
+            return None;
+        }
+        let col = x.saturating_sub(r.x).min(r.width - 1);
+        let row = y.saturating_sub(r.y).min(rows - 1);
+        let scrolled = s.lock().screen().scrollback() as i64;
+        Some((s.id, (i64::from(row) - scrolled, col)))
+    }
+
+    /// Extend the selection to the cell under the mouse, while its session
+    /// is shown. Dragging past the top or bottom edge scrolls.
     fn drag_selection(&mut self, x: u16, y: u16) {
         let Some(sel) = self.selection.filter(|s| s.dragging) else {
             return;
@@ -941,14 +951,15 @@ impl App {
         } else if y >= r.bottom() {
             s.scroll(-1);
         }
-        if let Some(head) = self.pane_position(x, y)
+        if let Some((_, head)) = self.pane_position(x, y)
             && let Some(sel) = &mut self.selection
         {
             sel.head = head;
         }
     }
 
-    /// The button is up: copy what was selected, or forget a plain click.
+    /// The button is up: copy what was selected, or forget a plain click
+    /// (or a selection whose session has gone).
     fn finish_selection(&mut self) {
         let Some(sel) = self.selection.as_mut().filter(|s| s.dragging) else {
             return;
@@ -980,12 +991,15 @@ impl App {
         let Some(r) = self.sidebar_rect else {
             return;
         };
-        // Inside the top border.
-        let Some(line) = y.checked_sub(r.y + 1) else {
+        // Between the top and bottom borders.
+        let Some(line) = y
+            .checked_sub(r.y.saturating_add(1))
+            .filter(|&line| line < r.height.saturating_sub(2))
+        else {
             return;
         };
         let index = self.list.offset() + usize::from(line);
-        if y + 1 < r.bottom() && index < self.rows.len() {
+        if index < self.rows.len() {
             self.set_focus(Focus::Sidebar);
             self.list.select(Some(index));
         }
@@ -998,6 +1012,7 @@ impl App {
         if !(shift || plain_too) {
             return false;
         }
+        // A page keeps a line of the last one in view.
         let page = self
             .pane_size
             .map_or(10, |(rows, _)| (rows.max(2) - 1) as isize);
@@ -1021,7 +1036,7 @@ impl App {
     /// nothing typed into a Claude since); otherwise it starts in the
     /// background.
     pub fn poll(&mut self) -> Action {
-        self.settle_sessions();
+        self.settle_sessions(Instant::now());
         let Some(rx) = &self.pending else {
             return Action::None;
         };
@@ -1149,7 +1164,7 @@ impl App {
         let Some(path) = self.selected_target().ok().flatten() else {
             return Action::None;
         };
-        let Some(s) = self.sessions.get(&path) else {
+        let Some(s) = self.sessions.get_mut(&path) else {
             return Action::None;
         };
         match &s.state {
@@ -1162,9 +1177,7 @@ impl App {
                 if let Some(bytes) = keys::encode(&key, app_cursor) {
                     s.send(bytes);
                     // Typing brings the view back to the live screen.
-                    if let Some(s) = self.sessions.get_mut(&path) {
-                        s.scroll_to_bottom();
-                    }
+                    s.scroll_to_bottom();
                     self.selection = None;
                 }
             }
@@ -2400,7 +2413,7 @@ mod tests {
         let s = app.sessions.get_mut(&root).unwrap();
         s.lock().process(b"\x1b[2K\r> ");
         s.observe(past);
-        app.settle_sessions();
+        app.settle_sessions(Instant::now());
         let s = &app.sessions[&root];
         assert!(!s.working());
         assert!(s.unseen, "finished while looking elsewhere");
@@ -2429,7 +2442,7 @@ mod tests {
         let s = app.shown_session_mut().unwrap();
         s.lock().process(b"\x1b[2K\rAPI Error: 401\r\n> ");
         s.observe(Instant::now() - SETTLE * 2);
-        app.settle_sessions();
+        app.settle_sessions(Instant::now());
         let s = app.shown_session().unwrap();
         assert_eq!(s.last_turn, Some(Outcome::Error));
         assert!(!s.unseen, "watched as it happened");
@@ -2545,6 +2558,71 @@ mod tests {
         app.handle(mouse(MouseEventKind::Down(left), 5, 15))
             .unwrap();
         assert_eq!(app.list.selected(), Some(0), "below the last row");
+
+        // A sidebar too short to show every row: the bottom border is not
+        // the row behind it.
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(0, 0, 30, 3));
+        app.handle(mouse(MouseEventKind::Down(left), 5, 2)).unwrap();
+        assert_eq!(app.list.selected(), Some(0), "the bottom border");
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(0, 0, 30, 1));
+        app.handle(mouse(MouseEventKind::Down(left), 5, 0)).unwrap();
+        assert_eq!(app.list.selected(), Some(0), "no room for rows");
+    }
+
+    #[test]
+    fn release_under_a_popup_ends_the_drag() {
+        let (mut app, _id, _rx) = focused_app();
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 80, 24));
+        app.shown_session().unwrap().lock().process(b"hello world");
+        let left = MouseButton::Left;
+        app.handle(mouse(MouseEventKind::Down(left), 30, 1))
+            .unwrap();
+        app.handle(mouse(MouseEventKind::Drag(left), 34, 1))
+            .unwrap();
+        app.mode = Mode::Help;
+        app.handle(mouse(MouseEventKind::Drag(left), 40, 1))
+            .unwrap();
+        app.handle(mouse(MouseEventKind::Up(left), 40, 1)).unwrap();
+        let sel = app.selection.unwrap();
+        assert!(!sel.dragging);
+        assert_eq!(sel.head, (0, 4), "drags under the popup are ignored");
+        assert_eq!(app.clipboard_out, vec![base64(b"hello").into_bytes()]);
+    }
+
+    #[test]
+    fn exited_banner_row_is_not_selectable() {
+        let (mut app, id, _rx) = focused_app();
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 80, 24));
+        assert_eq!(app.pane_position(200, 200), Some((id, (23, 79))));
+        assert_eq!(app.pane_position(0, 0), Some((id, (0, 0))));
+        app.shown_session_mut().unwrap().state = State::Exited(exit(0, None));
+        assert_eq!(app.pane_position(200, 200), Some((id, (22, 79))));
+
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 80, 1));
+        assert_eq!(app.pane_position(40, 1), None, "only the banner");
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 0, 0));
+        assert_eq!(app.pane_position(30, 1), None);
+    }
+
+    #[test]
+    fn bell_as_a_background_turn_ends_gives_way_to_done() {
+        use crate::pane::SETTLE;
+        let (mut app, _id, _rx) = focused_app();
+        let (other, _rx2) = add_fake(&mut app, Path::new(ROOT));
+        let root = PathBuf::from(ROOT);
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"esc to interrupt");
+        app.on_pty(PtyEvent::Output(other));
+
+        // The bell comes with the frame that ends the turn, before it
+        // has settled.
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"\x1b[2K\r> \x07");
+        app.on_pty(PtyEvent::Output(other));
+        assert!(app.sessions[&root].attention);
+        app.settle_sessions(Instant::now() + SETTLE);
+        let s = &app.sessions[&root];
+        assert!(s.unseen && !s.attention, "✓ rather than !");
     }
 
     #[test]

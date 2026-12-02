@@ -164,7 +164,8 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
             terminal.draw(|f| ui::draw(f, app))?;
         }
 
-        // Claude's own copy (OSC 52) goes on to the real terminal.
+        // Claude's own copies (OSC 52) and mouse selections go on to the
+        // real terminal.
         for data in app.clipboard_out.drain(..) {
             let out = terminal.backend_mut();
             out.write_all(b"\x1b]52;c;")?;

@@ -108,12 +108,13 @@ meat-proxy reads each session's state from Claude's screen:
 | Sidebar badge | Pane header   | Meaning                                                        |
 | ------------- | ------------- | -------------------------------------------------------------- |
 | spinner       | `working`     | Claude is working on a turn (it shows "esc to interrupt")      |
-| `!`           | `needs you`   | Claude asks a question, such as a permission prompt, or rang the bell |
+| `!`           | `needs you`   | Claude asks a question, such as a permission prompt (the badge also shows when it rang the bell) |
 | `✓` (green)   | `done`        | Claude finished a turn while you were looking elsewhere        |
-| `✗` (red)     | `error`       | the turn ended on an API error, or Claude exited with an error |
+| `✗` (red)     | `error`       | the turn ended on an API error                                 |
 | `◉`           | `ready` or `done` | Claude waits at its prompt                                 |
 | `◌`           | `stopping…`   | Claude is stopping                                             |
 | `■`           | `exited`      | Claude exited normally                                         |
+| `✗` (red)     | `exited with code N`, `stopped (…)` | Claude exited with an error or was stopped from outside |
 
 The `✓` and `✗` badges for a finished turn stay until you focus that
 session. The status bar also tells you when a session in the background is
@@ -132,7 +133,8 @@ terminal's own selection, which spans the sidebar.
   bar says how many characters were copied. Rows that Claude's output wrapped
   are joined, and trailing blanks are dropped. Drag past the top or bottom
   edge to scroll while you select.
-- The selection stays highlighted until you click again or type into Claude.
+- The selection stays highlighted until you click again, or type or paste
+  into Claude.
 - **Click in the pane** to focus it.
 - **Click a sidebar row** to select it.
 - **Turn the wheel** over the pane to scroll (see [Scrolling](#scrolling)).

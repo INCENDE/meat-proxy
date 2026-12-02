@@ -566,6 +566,9 @@ impl PaneSession {
                     Outcome::Done
                 };
                 self.last_turn = Some(outcome);
+                // Claude rings as a turn ends, before it has settled:
+                // the finished turn says more than that bell.
+                self.attention = false;
                 Some(Change::Finished(outcome))
             }
             // A question answered with Esc.
@@ -804,10 +807,12 @@ mod tests {
         assert!(s.working());
 
         show(&mut s, b"> ", t0);
+        s.attention = true; // The bell Claude rings as it finishes.
         assert_eq!(s.settle(t0 + SETTLE / 2), None, "a half-drawn frame");
         assert!(s.working());
         assert_eq!(s.settle(t0 + SETTLE), Some(Change::Finished(Outcome::Done)));
         assert_eq!(s.last_turn, Some(Outcome::Done));
+        assert!(!s.attention, "the finished turn replaces the bell");
         assert!(!s.working());
 
         show(&mut s, b"esc to interrupt", t0);

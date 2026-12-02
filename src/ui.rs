@@ -191,6 +191,7 @@ const KEYS: &[(&str, &str)] = &[
     ("x", "stop / close Claude here"),
     ("d", "remove worktree · untrack repo"),
     ("a  r", "add a repository · refresh"),
+    ("PgUp PgDn", "scroll the Claude pane"),
     ("?  q", "help · quit"),
 ];
 
@@ -205,8 +206,8 @@ const PANE_KEYS: &[(&str, &str)] = &[
     ("⌥H  {key}", "back to the sidebar"),
     ("⇧⏎ ⌥⏎ \\⏎", "newline (⌃⏎ arrives as ⏎)"),
     ("⇧PgUp/Dn", "scroll back · forward (or the wheel)"),
-    ("drag", "select and copy text"),
     ("⇧Home/End", "oldest line · back to live"),
+    ("drag", "select and copy text"),
     ("⏎  x", "once exited: restart · close"),
     ("esc  ⌃C", "once exited: back to the sidebar"),
     ("⌃Z", "disabled"),
@@ -977,7 +978,7 @@ mod tests {
         }
         s.scroll(4);
         let rows = render(&mut app, 100, 20);
-        assert!(rows[19 - 1].contains("↑ 4 line(s) back"), "{}", rows[18]);
+        assert!(rows[18].contains("↑ 4 line(s) back"), "{}", rows[18]);
     }
 
     #[test]
