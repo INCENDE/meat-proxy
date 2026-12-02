@@ -355,7 +355,7 @@ const LEGEND: &[(&str, &str)] = &[
     ("⠹  !  ◌", "working · needs you · stopping"),
     ("✓  ◉  ■", "turn done · ready · exited"),
     ("y", "confirm"),
-    ("f", "discard changes or commits & remove"),
+    ("f", "remove anyway, losing what the popup lists"),
     ("q", "quit, on the quit popup"),
     ("", "any other key, or one with ⌥ ⌃, cancels"),
     ("", "⌃C and esc back out of any popup"),
@@ -468,7 +468,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
 }
 
 const HELP_HINT: &[(&str, &str)] = &[("", "any key closes"), ("⌥ + key", "also runs it")];
-const HELP_SCROLL_HINT: &[(&str, &str)] = &[("↑↓", "scroll"), ("", "other keys close")];
+const HELP_SCROLL_HINT: &[(&str, &str)] = &[("↑↓ j k", "scroll"), ("", "other keys close")];
 
 /// A session at `path` is running (so removing it would stop Claude).
 fn running_at(app: &App, path: &Path) -> bool {
@@ -1600,7 +1600,7 @@ mod tests {
         let (rows, max) = app.help_view;
         assert_eq!(rows, 16, "borders and a margin row above and below");
         assert!(max > 0);
-        assert!(top.contains("↑↓ scroll · other keys close"), "{top}");
+        assert!(top.contains("↑↓ j k scroll · other keys close"), "{top}");
         assert!(top.contains("move · g G first / last"), "{top}");
         assert!(!top.contains("delete word"), "{top}");
 

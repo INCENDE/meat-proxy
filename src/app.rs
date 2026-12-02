@@ -1865,8 +1865,7 @@ impl App {
                     Answer::TooSoon(c) => self.too_soon = Some(c),
                     // `y` is the reflex key: explain rather than cancel.
                     Answer::Confirm('y') if at_risk => {
-                        let error =
-                            Some(format!("y would lose work; f will {}", wt.force_action()));
+                        let error = Some("Removing it loses work: press f if you mean to.".into());
                         self.mode = Mode::ConfirmRemove {
                             path,
                             error,
@@ -2122,6 +2121,9 @@ impl App {
                     let wt = &mut self.repos[r].worktrees[w];
                     wt.unkept = true;
                     wt.head = head.clone();
+                    // Its commit line too.
+                    self.details.remove(path);
+                    self.request_reload();
                 }
                 let error = if unkept.is_some() {
                     "It has commits on no branch now. Press f to lose them.".into()
@@ -2307,11 +2309,17 @@ impl App {
                 Some(Row::Worktree(r, w)) if self.repos[r].worktrees[w].is_main => {
                     self.info("Can't remove the main worktree · untrack its repository instead")
                 }
-                Some(Row::Worktree(r, w)) => self.confirm(Mode::ConfirmRemove {
-                    path: self.repos[r].worktrees[w].path.clone(),
-                    error: None,
-                    removing: false,
-                }),
+                Some(Row::Worktree(r, w)) => {
+                    self.confirm(Mode::ConfirmRemove {
+                        path: self.repos[r].worktrees[w].path.clone(),
+                        error: None,
+                        removing: false,
+                    });
+                    // What it would lose may have changed since the last
+                    // read (its Claude committing, say): read git again
+                    // while the popup guards its keys.
+                    self.request_reload();
+                }
                 Some(Row::Repo(r)) => self.confirm(Mode::ConfirmUntrack {
                     root: self.repos[r].root.clone(),
                 }),
@@ -4364,9 +4372,29 @@ mod tests {
         };
         assert_eq!(
             error.as_deref(),
-            Some("y would lose work; f will lose its commits & remove")
+            Some("Removing it loses work: press f if you mean to.")
         );
         assert!(d.exists());
+    }
+
+    #[test]
+    fn f_removes_a_locked_worktree() {
+        let tmp = TempDir::new("locked");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        run_git(&root, &["worktree", "lock", a.to_str().unwrap()]);
+        let (app, _rx) = git_app(&root);
+        let (r, w) = app.find_worktree(&a.canonicalize().unwrap()).unwrap();
+        assert_eq!(
+            app.repos[r].worktrees[w].force_action(),
+            "remove though locked"
+        );
+        assert!(
+            git::remove_worktree(&root, &a, false).is_err(),
+            "y is refused"
+        );
+        git::remove_worktree(&root, &a, true).unwrap();
+        assert!(!a.exists());
     }
 
     #[test]

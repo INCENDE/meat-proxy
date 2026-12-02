@@ -44,13 +44,15 @@ impl Worktree {
         if self.prunable { "clean up" } else { "remove" }
     }
 
-    /// What `f` does: what it loses, then the removal.
+    /// What `f` does: what it loses, then the removal (which also gets
+    /// past a lock).
     pub fn force_action(&self) -> String {
         let verb = self.remove_verb();
         match (self.is_dirty(), self.unkept) {
             (true, true) => format!("discard changes and commits & {verb}"),
             (true, false) => format!("discard changes & {verb}"),
             (false, true) => format!("lose its commits & {verb}"),
+            (false, false) if self.locked => format!("{verb} though locked"),
             (false, false) => format!("force {verb}"),
         }
     }
@@ -280,7 +282,8 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     let path = path.to_string_lossy();
     let mut args = vec!["worktree", "remove"];
     if force {
-        args.push("--force");
+        // Twice: once for changes, again for a lock.
+        args.extend(["--force", "--force"]);
     }
     args.push(&path);
     git(repo, &args)?;
