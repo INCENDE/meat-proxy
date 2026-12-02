@@ -87,7 +87,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `w`                    | toggle what Enter does: Claude in the pane vs. a new Ghostty window |
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
 | `d`                    | remove worktree (asks first; branch is kept; `y` remove, or `f` discard changes & remove if it has changes; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
-| `a`                    | add a repository by path                                 |
+| `a`                    | add a repository by path (`Tab` completes folder names)  |
 | `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
 | `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
@@ -105,7 +105,8 @@ reason if it refuses. Once it's removed, the selection moves to a
 neighbouring worktree of the same repository.
 
 In the prompt and path inputs: `Ctrl-U` clear, `Ctrl-W` / `Alt-Backspace`
-delete word, `Esc` cancel. In the prompt, `Shift-Enter` adds a newline (in
+delete word, `Esc` cancel. In the repository path, `Tab` completes a folder
+name as a shell does; when several folders match, they're listed under it. In the prompt, `Shift-Enter` adds a newline (in
 terminals with the kitty keyboard protocol, like Ghostty), as does `Alt-Enter`
 (with Ghostty's `macos-option-as-alt`) or ending the line with `\` before
 pressing Enter. Pasting is safe (pasted newlines stay in the prompt), and a

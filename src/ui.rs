@@ -91,20 +91,25 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 &title,
                 "What should Claude work on?",
                 input,
-                error.as_deref(),
+                error_note(error.as_deref()),
                 hint,
                 8,
             );
         }
-        Mode::AddRepo { input, error } => {
-            let hint = &[("⏎", "add"), ("esc", "cancel")];
+        Mode::AddRepo {
+            input,
+            error,
+            matches,
+        } => {
+            let hint = &[("⏎", "add"), ("⇥", "complete"), ("esc", "cancel")];
             let label = "Path to a git repository:";
             draw_input(
                 f,
                 " Add repository ",
                 label,
                 input,
-                error.as_deref(),
+                // Typing clears both, and Tab the error.
+                error_note(error.as_deref()).or_else(|| matches_note(matches)),
                 hint,
                 5,
             );
@@ -266,6 +271,7 @@ const PROMPT_KEYS: &[(&str, &str)] = &[
     ("⇧⏎  \\⏎", "newline"),
     ("⌃U", "clear"),
     ("⌃W  ⌥⌫", "delete word"),
+    ("⇥", "complete a folder (repository path)"),
 ];
 
 const PANE_KEYS: &[(&str, &str)] = &[
@@ -1059,15 +1065,38 @@ fn draw_popup(f: &mut Frame, title: &str, mut lines: Vec<Line>, hint: &[(&str, &
 /// content, and a prompt wraps less in a wider box.
 const INPUT_WIDTH: u16 = 70;
 
+/// Under an input: why it was refused.
+fn error_note(error: Option<&str>) -> Option<Paragraph<'static>> {
+    error.map(|e| Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }))
+}
+
+/// Under the path input: the folders Tab couldn't choose between.
+fn matches_note(matches: &[String]) -> Option<Paragraph<'static>> {
+    const MAX: usize = 40;
+    if matches.is_empty() {
+        return None;
+    }
+    let mut shown = matches
+        .iter()
+        .take(MAX)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("  ");
+    if matches.len() > MAX {
+        shown.push_str(&format!("  … {} more", matches.len() - MAX));
+    }
+    Some(Paragraph::new(shown.dim()).wrap(Wrap { trim: false }))
+}
+
 /// A text input box that grows with its content up to 60% of the screen
-/// height, scrolled so the cursor (at the end) stays visible. `error` is shown
-/// in red under the input.
+/// height, scrolled so the cursor (at the end) stays visible, with `below`
+/// (an error, or Tab's choices) under the input.
 fn draw_input(
     f: &mut Frame,
     title: &str,
     label: &str,
     input: &str,
-    error: Option<&str>,
+    below: Option<Paragraph>,
     hint: &[(&str, &str)],
     min_height: u16,
 ) {
@@ -1081,18 +1110,17 @@ fn draw_input(
         last.push_span(Span::styled("█", Style::new().fg(ACCENT)));
     }
     let text = Paragraph::new(text).wrap(Wrap { trim: false });
-    let error = error.map(|e| Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }));
 
     let screen = f.area();
     let width = INPUT_WIDTH.min(screen.width.saturating_sub(2));
     let inner_width = width.saturating_sub(POPUP_CHROME);
     let text_height = text.line_count(inner_width) as u16;
-    let error_height = error
+    let below_height = below
         .as_ref()
         .map_or(0, |e| e.line_count(inner_width) as u16);
     let max_height = (screen.height * 3 / 5).max(min_height);
     // Borders, and the label with a blank line under it.
-    let height = (text_height + error_height + 4).clamp(min_height, max_height);
+    let height = (text_height + below_height + 4).clamp(min_height, max_height);
 
     let area = centered(screen, width, height);
     f.render_widget(Clear, area);
@@ -1100,17 +1128,17 @@ fn draw_input(
     let inner = block.inner(area);
     f.render_widget(block, area);
 
-    let [label_area, input_area, error_area] = Layout::vertical([
+    let [label_area, input_area, below_area] = Layout::vertical([
         Constraint::Length(2),
         Constraint::Min(1),
-        Constraint::Length(error_height),
+        Constraint::Length(below_height),
     ])
     .areas(inner);
     f.render_widget(Paragraph::new(label), label_area);
     let scroll = text_height.saturating_sub(input_area.height);
     f.render_widget(text.scroll((scroll, 0)), input_area);
-    if let Some(e) = error {
-        f.render_widget(e, error_area);
+    if let Some(below) = below {
+        f.render_widget(below, below_area);
     }
 }
 
@@ -1715,9 +1743,10 @@ mod tests {
         app.mode = Mode::AddRepo {
             input: String::new(),
             error: None,
+            matches: vec![],
         };
         let all = render(&mut app, 40, 20).join("\n");
-        assert!(all.contains("╰ ⏎ add · esc cancel ─"), "{all}");
+        assert!(all.contains("╰ ⏎ add · ⇥ complete · esc cancel ─"), "{all}");
         // A confirmation's keys all matter: too wide for the border, they
         // go under the text instead.
         app.mode = Mode::ConfirmRemove {
@@ -1835,6 +1864,7 @@ mod tests {
                 Mode::AddRepo {
                     input: String::new(),
                     error: None,
+                    matches: vec![],
                 },
             ),
             (

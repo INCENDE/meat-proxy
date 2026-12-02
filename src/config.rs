@@ -73,6 +73,56 @@ pub fn expand_tilde(input: &str) -> PathBuf {
     }
 }
 
+/// Complete the folder name at the end of `input`, as a shell's Tab does:
+/// a single match is completed and gets a `/`, several are completed as
+/// far as they agree. Hidden folders match only once the name starts with
+/// a dot. Returns the new input, and the matching names when that is as
+/// far as it goes and more than one is left.
+pub fn complete_dir(input: &str) -> (String, Vec<String>) {
+    if input == "~" {
+        return ("~/".into(), vec![]);
+    }
+    let (dir, prefix) = match input.rfind('/') {
+        Some(i) => input.split_at(i + 1),
+        None => ("", input),
+    };
+    let base = if dir.is_empty() {
+        PathBuf::from(".")
+    } else {
+        expand_tilde(dir)
+    };
+    let mut names: Vec<String> = std::fs::read_dir(base)
+        .into_iter()
+        .flatten()
+        .flatten()
+        // Follows symlinks, so a linked folder counts.
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| n.starts_with(prefix) && (prefix.starts_with('.') || !n.starts_with('.')))
+        .collect();
+    names.sort();
+    match names.as_slice() {
+        [] => (input.to_string(), vec![]),
+        [one] => (format!("{dir}{one}/"), vec![]),
+        [first, rest @ ..] => {
+            let common = rest.iter().fold(first.as_str(), |common, name| {
+                let end = common
+                    .char_indices()
+                    .zip(name.chars())
+                    .find(|((_, a), b)| a != b)
+                    .map_or(common.len().min(name.len()), |((i, _), _)| i);
+                &common[..end]
+            });
+            let completed = format!("{dir}{common}");
+            if common.len() > prefix.len() {
+                (completed, vec![])
+            } else {
+                (completed, names)
+            }
+        }
+    }
+}
+
 /// The key that moves focus between the sidebar and the Claude pane
 /// (`MEAT_PROXY_FOCUS_KEY`). Only keys Claude Code doesn't use are offered.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,6 +223,45 @@ mod tests {
     }
     const C: KeyModifiers = KeyModifiers::CONTROL;
     const N: KeyModifiers = KeyModifiers::NONE;
+
+    #[test]
+    fn completes_folder_names_like_a_shell() {
+        let tmp = crate::testutil::TempDir::new("complete");
+        for d in ["code", "config", "configs", ".hidden", "docs"] {
+            std::fs::create_dir(tmp.path().join(d)).unwrap();
+        }
+        std::fs::write(tmp.path().join("cofile"), "").unwrap();
+        let at = |rest: &str| format!("{}/{rest}", tmp.path().display());
+        let strings = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+
+        assert_eq!(complete_dir(&at("d")), (at("docs/"), vec![]), "one match");
+        assert_eq!(
+            complete_dir(&at("con")),
+            (at("config"), vec![]),
+            "as far as they agree"
+        );
+        assert_eq!(
+            complete_dir(&at("config")),
+            (at("config"), strings(&["config", "configs"])),
+            "no further: the choices"
+        );
+        assert_eq!(
+            complete_dir(&at("co")),
+            (at("co"), strings(&["code", "config", "configs"])),
+            "files don't count"
+        );
+        assert_eq!(
+            complete_dir(&at("")).1,
+            strings(&["code", "config", "configs", "docs"])
+        );
+        assert_eq!(complete_dir(&at(".h")), (at(".hidden/"), vec![]));
+        assert_eq!(complete_dir(&at("x")), (at("x"), vec![]), "no match");
+        assert_eq!(
+            complete_dir("/nonexistent/a"),
+            ("/nonexistent/a".into(), vec![])
+        );
+        assert_eq!(complete_dir("~"), ("~/".into(), vec![]));
+    }
 
     #[test]
     fn focus_key_parse() {

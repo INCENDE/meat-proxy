@@ -84,10 +84,12 @@ pub enum Mode {
         input: String,
         error: Option<String>,
     },
-    /// `error` holds why the last path couldn't be added.
+    /// `error` holds why the last path couldn't be added; `matches`, the
+    /// folders the last Tab couldn't choose between.
     AddRepo {
         input: String,
         error: Option<String>,
+        matches: Vec<String>,
     },
     /// Remove the worktree at `path`? Held by path, not index, as git is
     /// re-read while it's open. `error` holds the reason a previous
@@ -1645,6 +1647,9 @@ impl App {
         if let Mode::NewWorktree { error, .. } | Mode::AddRepo { error, .. } = &mut self.mode {
             *error = None;
         }
+        if let Mode::AddRepo { matches, .. } = &mut self.mode {
+            matches.clear();
+        }
         let multiline = matches!(self.mode, Mode::NewWorktree { .. });
         // Only the latest key's cue shows (see `Answer::TooSoon`).
         self.too_soon = None;
@@ -1779,6 +1784,13 @@ impl App {
                     }
                 }
                 KeyCode::Enter => self.submit_input(),
+                KeyCode::Tab if !multiline => {
+                    let (completed, found) = config::complete_dir(input);
+                    *input = completed;
+                    if let Mode::AddRepo { matches, .. } = &mut self.mode {
+                        *matches = found;
+                    }
+                }
                 KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
                     let trimmed = input.trim_end_matches(|c: char| !c.is_whitespace());
                     let keep = trimmed.trim_end().len();
@@ -1833,9 +1845,14 @@ impl App {
                 input.push_str(&text);
                 *error = None;
             }
-            Mode::AddRepo { input, error } => {
+            Mode::AddRepo {
+                input,
+                error,
+                matches,
+            } => {
                 input.extend(text.chars().filter(|&c| c != '\n'));
                 *error = None;
+                matches.clear();
             }
             _ => {}
         }
@@ -1942,6 +1959,7 @@ impl App {
                     self.mode = Mode::AddRepo {
                         input,
                         error: Some(e),
+                        matches: vec![],
                     };
                 }
             }
@@ -2012,6 +2030,7 @@ impl App {
                 self.mode = Mode::AddRepo {
                     input: String::new(),
                     error: None,
+                    matches: vec![],
                 }
             }
             KeyCode::Char('w') => {
@@ -2210,6 +2229,7 @@ mod tests {
         app.mode = Mode::AddRepo {
             input: String::new(),
             error: None,
+            matches: vec![],
         };
         app.on_paste("~/code\n");
         assert_eq!(input(&app), "~/code");
@@ -2234,6 +2254,40 @@ mod tests {
     }
 
     #[test]
+    fn tab_completes_the_repository_path() {
+        let tmp = TempDir::new("tab");
+        for d in ["web", "work-a", "work-b"] {
+            std::fs::create_dir(tmp.path().join(d)).unwrap();
+        }
+        let at = |rest: &str| format!("{}/{rest}", tmp.path().display());
+        let mut app = app();
+        app.on_key(key(KeyCode::Char('a')));
+        app.on_paste(&at("we"));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(input(&app), at("web/"));
+
+        app.on_key(ctrl('u'));
+        app.on_paste(&at("wo"));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(input(&app), at("work-"), "as far as they agree");
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(input(&app), at("work-"));
+        let shown = screen(&mut app);
+        assert!(shown.contains("work-a  work-b"), "the choices: {shown}");
+        app.on_key(key(KeyCode::Char('b')));
+        assert!(
+            !screen(&mut app).contains("work-a  work-b"),
+            "gone on typing"
+        );
+
+        // The prompt takes no Tab.
+        app.mode = Mode::Normal;
+        app.on_key(key(KeyCode::Char('n')));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(input(&app), "");
+    }
+
+    #[test]
     fn newlines_only_in_prompt() {
         let mut app = app();
         app.on_key(key(KeyCode::Char('n')));
@@ -2248,6 +2302,7 @@ mod tests {
         app.mode = Mode::AddRepo {
             input: "/nonexistent/x".into(),
             error: None,
+            matches: vec![],
         };
         app.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT));
         assert_eq!(input(&app), "/nonexistent/x", "path input stays one line");
