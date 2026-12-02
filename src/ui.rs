@@ -338,14 +338,14 @@ fn push_too_soon(lines: &mut Vec<Line>, app: &App) {
 /// two spaces apart; alternatives for one action, one.
 const KEYS: &[(&str, &str)] = &[
     ("j k  ↑ ↓", "move · g G first / last"),
-    ("J K  ⇥ ⇧⇥", "next / previous repo"),
+    ("J K  ⇥ ⇧⇥", "next / previous repository"),
     ("⏎  l  →", "focus Claude, or start it {opens}"),
     ("{key}", "switch focus: sidebar ⇄ pane"),
     ("n", "new worktree from a prompt"),
     ("o", "open Claude in a new Ghostty window"),
     ("w", "⏎ opens: pane ⇄ Ghostty window"),
     ("x", "stop / close Claude here"),
-    ("d", "remove worktree · untrack repo"),
+    ("d", "remove worktree · untrack repository"),
     ("a  r", "add a repository · refresh"),
     ("PgUp PgDn", "scroll the Claude pane"),
     ("?  q  ⌃C", "help · quit"),

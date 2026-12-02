@@ -2683,11 +2683,22 @@ fn normalize_newlines(text: &str) -> String {
 
 /// `git::repo_root` with a plain-language error for paths that aren't repos.
 fn repo_root(path: &Path) -> Result<PathBuf, String> {
-    if !path.exists() {
-        return Err(format!("No such folder: {}", tilde(path)));
+    // Asked without a trailing slash, so a file reads as one.
+    let bare = Path::new(path.to_str().map_or(path.as_os_str(), |p| {
+        std::ffi::OsStr::new(p.trim_end_matches('/'))
+    }));
+    match std::fs::metadata(path) {
+        Ok(m) if !m.is_dir() => return Err(format!("Not a folder: {}", tilde(path))),
+        Ok(_) => {}
+        Err(_) if bare.is_file() => return Err(format!("Not a folder: {}", tilde(path))),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(format!("Can't read {}: permission denied", tilde(path)));
+        }
+        Err(_) => return Err(format!("No such folder: {}", tilde(path))),
     }
-    if !path.is_dir() {
-        return Err(format!("Not a folder: {}", tilde(path)));
+    // A folder we may not enter: git can't tell if it's a repository.
+    if std::fs::read_dir(path).is_err() {
+        return Err(format!("Can't read {}: permission denied", tilde(path)));
     }
     git::repo_root(path).map_err(|e| {
         let msg = format!("{e:#}");
@@ -2978,6 +2989,27 @@ mod tests {
             &app.mode,
             Mode::AddRepo { error: Some(e), .. } if e == "No such folder: /nonexistent/x"
         ));
+    }
+
+    #[test]
+    fn add_repository_says_what_is_wrong_with_the_path() {
+        let tmp = TempDir::new("addpath");
+        let file = tmp.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        let shown = tilde(&file);
+        assert_eq!(repo_root(&file), Err(format!("Not a folder: {shown}")));
+        let slashed = PathBuf::from(format!("{}/", file.display()));
+        assert_eq!(repo_root(&slashed), Err(format!("Not a folder: {shown}/")));
+        let shut = tmp.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = repo_root(&shut);
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            result,
+            Err(format!("Can't read {}: permission denied", tilde(&shut)))
+        );
     }
 
     #[test]
