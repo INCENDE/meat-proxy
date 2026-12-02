@@ -205,7 +205,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     Style::new().yellow(),
                 ));
             }
-            if w.locked {
+            // Unless a refused y's ✗ line says so already.
+            let explained = app.popup_explained && error.is_some() && !w.at_risk();
+            if w.locked && !explained {
                 lines.push(Line::from(format!(
                     "It's locked, so only f will {}.",
                     w.remove_it()
@@ -1213,7 +1215,9 @@ const POPUP_CHROME: u16 = 4;
 
 /// The widest a popup gets on a screen `screen_width` wide.
 fn popup_width(screen_width: u16) -> u16 {
-    screen_width.saturating_sub(2).min(64)
+    // Wide enough for a worktree's path on most screens; popups are
+    // only as wide as their lines (see `popup_fit_width`).
+    screen_width.saturating_sub(2).min(96)
 }
 
 /// The width of a popup for `lines` and `hint`, on a screen

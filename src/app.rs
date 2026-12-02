@@ -372,6 +372,9 @@ pub struct App {
     confirm_opened: Instant,
     /// The open popup's worktree changed since it opened.
     pub popup_changed: bool,
+    /// The remove popup's error is our own explanation of a refused `y`
+    /// ("It's locked: press f…"), made from what it showed.
+    pub popup_explained: bool,
     /// When the open popup opened, and whether a git read begun since
     /// has landed.
     popup_opened: Instant,
@@ -474,6 +477,7 @@ impl App {
             reload_after_turn: false,
             confirm_opened: Instant::now(),
             popup_changed: false,
+            popup_explained: false,
             popup_opened: Instant::now(),
             popup_read: false,
             confirm_guard: Duration::ZERO,
@@ -597,7 +601,13 @@ impl App {
                 // reads the same, so it's no news.
                 let wt = &app.repos[r].worktrees[w];
                 let head = wt.unkept.then(|| wt.head.clone());
-                (wt.changes_text(), wt.needs_force(), head, wt.unreadable())
+                (
+                    wt.changes_text(),
+                    wt.needs_force(),
+                    head,
+                    wt.unreadable(),
+                    wt.prunable,
+                )
             }),
             _ => None,
         };
@@ -629,7 +639,14 @@ impl App {
                 // that key is still the one it's about.
                 // The keys it offers depend on these: a held key they no
                 // longer mean the same by mustn't be invited again.
-                let same_keys = (before.1, before.3) == (now.1, now.3);
+                let same_keys = (before.1, before.3, before.4) == (now.1, now.3, now.4);
+                // Our explanation of a refused y was about what it showed
+                // then: it no longer holds.
+                if std::mem::take(&mut self.popup_explained)
+                    && let Mode::ConfirmRemove { error, .. } = &mut self.mode
+                {
+                    *error = None;
+                }
                 if !catching_up {
                     self.popup_changed = true;
                     self.too_soon = None;
@@ -1818,6 +1835,7 @@ impl App {
         self.confirm_opened = Instant::now();
         self.too_soon = None;
         self.popup_changed = false;
+        self.popup_explained = false;
         self.popup_opened = self.confirm_opened;
         self.popup_read = false;
         // A note from before ("Didn't remove X") is stale under it.
@@ -1978,6 +1996,7 @@ impl App {
                             error,
                             removing: false,
                         };
+                        self.popup_explained = true;
                     }
                     // f loses what the popup lists, and nothing new.
                     Answer::Confirm('f') => {
@@ -2189,6 +2208,8 @@ impl App {
     /// git has removed the worktree. On failure the popup (if still open)
     /// shows the reason, so the user can force it with `f`.
     fn after_remove(&mut self, path: &Path, result: anyhow::Result<()>) {
+        // Any error it shows now is git's answer, not our explanation.
+        self.popup_explained = false;
         let waiting = matches!(&self.mode, Mode::ConfirmRemove { path: p, .. } if p == path);
         let name = path_name(path);
         match result {
@@ -4849,6 +4870,28 @@ mod tests {
         let s = screen(&mut app);
         assert!(!s.contains("press it again"), "{s}");
         assert!(s.contains("y remove"), "{s}");
+    }
+
+    #[test]
+    fn a_refused_ys_reason_goes_once_it_no_longer_holds() {
+        let tmp = TempDir::new("popwhy");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        std::fs::write(a.join("one.txt"), "x").unwrap();
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::ZERO;
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(screen(&mut app).contains("loses work"));
+        // Its changes go before a background read lands.
+        std::fs::remove_file(a.join("one.txt")).unwrap();
+        app.request_reload();
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        let s = screen(&mut app);
+        assert!(!s.contains("loses work"), "{s}");
+        assert!(s.contains("changed since it opened"), "{s}");
     }
 
     #[test]
