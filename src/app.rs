@@ -6,7 +6,7 @@ use crate::event::AppEvent;
 use crate::pane::{Change, Outcome, PaneSession, PtyEvent, SessionId, State};
 use crate::{config, git, keys, naming};
 use ratatui::crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
@@ -108,6 +108,35 @@ pub enum Mode {
         path: PathBuf,
     },
     Help,
+}
+
+/// Text selected with the mouse in a session's pane. Positions are
+/// (line, column), lines counted from the top of the live screen (history
+/// is negative), as in `PaneSession::text_between`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Selection {
+    pub session: SessionId,
+    pub anchor: (i64, u16),
+    pub head: (i64, u16),
+    /// The button is still down.
+    pub dragging: bool,
+}
+
+impl Selection {
+    /// Start and end, in reading order.
+    pub fn ordered(&self) -> ((i64, u16), (i64, u16)) {
+        if self.anchor <= self.head {
+            (self.anchor, self.head)
+        } else {
+            (self.head, self.anchor)
+        }
+    }
+
+    /// The cell is selected.
+    pub fn contains(&self, line: i64, col: u16) -> bool {
+        let (start, end) = self.ordered();
+        (start..=end).contains(&(line, col))
+    }
 }
 
 /// Where the keyboard goes. Invariant: `Pane` only in `Mode::Normal` and
@@ -226,6 +255,10 @@ pub struct App {
     /// Where the pane's terminal is on screen, for the mouse wheel; set by
     /// main before each draw.
     pub pane_rect: Option<Rect>,
+    /// Where the sidebar is on screen, for clicks; set by main.
+    pub sidebar_rect: Option<Rect>,
+    /// Text selected in the pane with the mouse.
+    pub selection: Option<Selection>,
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
     /// Where the user was when the pending creation was submitted; `None`
@@ -302,6 +335,8 @@ impl App {
             clipboard_out: vec![],
             pane_size: None,
             pane_rect: None,
+            sidebar_rect: None,
+            selection: None,
             details: HashMap::new(),
             pending: None,
             create_origin: None,
@@ -830,24 +865,129 @@ impl App {
         }
     }
 
-    /// The wheel scrolls the shown session's history when over the pane.
+    /// The mouse: the wheel scrolls the pane's history; in the pane a
+    /// drag selects text and copies it on release; a click on a sidebar
+    /// row selects it.
     fn on_mouse(&mut self, m: MouseEvent) {
-        let over_pane = self.pane_rect.is_some_and(|r| {
-            r.contains(ratatui::layout::Position {
-                x: m.column,
-                y: m.row,
-            })
-        });
-        if !over_pane || !matches!(self.mode, Mode::Normal) {
+        if !matches!(self.mode, Mode::Normal) {
             return;
         }
-        let lines = match m.kind {
-            MouseEventKind::ScrollUp => 3,
-            MouseEventKind::ScrollDown => -3,
-            _ => return,
+        let at = ratatui::layout::Position {
+            x: m.column,
+            y: m.row,
         };
-        if let Some(s) = self.shown_session_mut() {
-            s.scroll(lines);
+        let over_pane = self.pane_rect.is_some_and(|r| r.contains(at));
+        let over_sidebar = self.sidebar_rect.is_some_and(|r| r.contains(at));
+        match m.kind {
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown if over_pane => {
+                let lines = if m.kind == MouseEventKind::ScrollUp {
+                    3
+                } else {
+                    -3
+                };
+                if let Some(s) = self.shown_session_mut() {
+                    s.scroll(lines);
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) if over_pane => {
+                self.selection = None;
+                if let Some(pos) = self.pane_position(m.column, m.row) {
+                    let session = self.shown_session().expect("pane_position").id;
+                    self.selection = Some(Selection {
+                        session,
+                        anchor: pos,
+                        head: pos,
+                        dragging: true,
+                    });
+                    self.set_focus(Focus::Pane);
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => self.drag_selection(m.column, m.row),
+            MouseEventKind::Up(MouseButton::Left) => self.finish_selection(),
+            MouseEventKind::Down(MouseButton::Left) if over_sidebar => {
+                self.selection = None;
+                self.click_sidebar(m.row);
+            }
+            _ => {}
+        }
+        self.ensure_focus_valid();
+    }
+
+    /// The (line, column) of a screen cell in the shown session's pane,
+    /// clamped into the pane.
+    fn pane_position(&self, x: u16, y: u16) -> Option<(i64, u16)> {
+        let r = self.pane_rect?;
+        let s = self.shown_session()?;
+        let col = x.clamp(r.x, r.right() - 1) - r.x;
+        let row = y.clamp(r.y, r.bottom() - 1) - r.y;
+        let scrolled = s.lock().screen().scrollback() as i64;
+        Some((i64::from(row) - scrolled, col))
+    }
+
+    /// Extend the selection to the cell under the mouse. Dragging past the
+    /// top or bottom edge scrolls.
+    fn drag_selection(&mut self, x: u16, y: u16) {
+        let Some(sel) = self.selection.filter(|s| s.dragging) else {
+            return;
+        };
+        let (Some(r), Some(s)) = (self.pane_rect, self.shown_session_mut()) else {
+            return;
+        };
+        if s.id != sel.session {
+            return;
+        }
+        if y < r.y {
+            s.scroll(1);
+        } else if y >= r.bottom() {
+            s.scroll(-1);
+        }
+        if let Some(head) = self.pane_position(x, y)
+            && let Some(sel) = &mut self.selection
+        {
+            sel.head = head;
+        }
+    }
+
+    /// The button is up: copy what was selected, or forget a plain click.
+    fn finish_selection(&mut self) {
+        let Some(sel) = self.selection.as_mut().filter(|s| s.dragging) else {
+            return;
+        };
+        sel.dragging = false;
+        let sel = *sel;
+        if sel.anchor == sel.head {
+            self.selection = None;
+            return;
+        }
+        let Some(s) = self.sessions.values().find(|s| s.id == sel.session) else {
+            self.selection = None;
+            return;
+        };
+        let (start, end) = sel.ordered();
+        let text = s.text_between(start, end);
+        if text.is_empty() {
+            return;
+        }
+        let chars = text.chars().count();
+        self.clipboard_out
+            .push(base64(text.as_bytes()).into_bytes());
+        self.info(format!("Copied {chars} character(s)"));
+    }
+
+    /// Select the sidebar row under the mouse, and give the sidebar the
+    /// keys.
+    fn click_sidebar(&mut self, y: u16) {
+        let Some(r) = self.sidebar_rect else {
+            return;
+        };
+        // Inside the top border.
+        let Some(line) = y.checked_sub(r.y + 1) else {
+            return;
+        };
+        let index = self.list.offset() + usize::from(line);
+        if y + 1 < r.bottom() && index < self.rows.len() {
+            self.set_focus(Focus::Sidebar);
+            self.list.select(Some(index));
         }
     }
 
@@ -1025,6 +1165,7 @@ impl App {
                     if let Some(s) = self.sessions.get_mut(&path) {
                         s.scroll_to_bottom();
                     }
+                    self.selection = None;
                 }
             }
             State::Stopping => {}
@@ -1247,6 +1388,7 @@ impl App {
             {
                 s.paste(text);
                 s.scroll_to_bottom();
+                self.selection = None;
             }
             return;
         }
@@ -1528,6 +1670,26 @@ fn create_named(
     git::add_worktree(root, &name, &path)?;
     git::set_branch_description(root, &name, prompt)?;
     Ok(std::fs::canonicalize(&path)?)
+}
+
+/// Standard base64 with padding, for OSC 52.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |n, (i, &b)| n | u32::from(b) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2314,6 +2476,75 @@ mod tests {
         assert_eq!(scrolled(&app), 3, "not over the pane");
         app.handle(wheel(MouseEventKind::ScrollDown, 40)).unwrap();
         assert_eq!(scrolled(&app), 0);
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> AppEvent {
+        AppEvent::Term(Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        }))
+    }
+
+    #[test]
+    fn base64_encodes() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"hi"), "aGk=");
+        assert_eq!(base64(b"abc"), "YWJj");
+        assert_eq!(base64(b"abcd"), "YWJjZA==");
+    }
+
+    #[test]
+    fn drag_selects_and_copies() {
+        let (mut app, id, rx) = focused_app();
+        app.set_focus(Focus::Sidebar);
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 80, 24));
+        app.shown_session()
+            .unwrap()
+            .lock()
+            .process(b"hello world\r\nsecond line");
+        let left = MouseButton::Left;
+
+        app.handle(mouse(MouseEventKind::Down(left), 36, 1))
+            .unwrap();
+        assert_eq!(app.focus, Focus::Pane, "a click in the pane focuses it");
+        app.handle(mouse(MouseEventKind::Drag(left), 35, 2))
+            .unwrap();
+        let sel = app.selection.unwrap();
+        assert_eq!((sel.session, sel.ordered()), (id, ((0, 6), (1, 5))));
+        app.handle(mouse(MouseEventKind::Up(left), 35, 2)).unwrap();
+        assert_eq!(
+            app.clipboard_out,
+            vec![base64(b"world\nsecond").into_bytes()]
+        );
+        assert!(app.status.text.contains("Copied 12"), "{}", app.status.text);
+        assert!(app.selection.is_some(), "stays highlighted");
+        assert!(sent(&rx).is_empty(), "the mouse sends nothing to Claude");
+
+        // Typing clears it; a plain click selects nothing.
+        app.on_key(key(KeyCode::Char('a')));
+        assert!(app.selection.is_none());
+        app.handle(mouse(MouseEventKind::Down(left), 40, 3))
+            .unwrap();
+        app.handle(mouse(MouseEventKind::Up(left), 40, 3)).unwrap();
+        assert!(app.selection.is_none());
+        assert_eq!(app.clipboard_out.len(), 1);
+    }
+
+    #[test]
+    fn click_selects_sidebar_row() {
+        let (mut app, _id, _rx) = focused_app();
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(0, 0, 30, 20));
+        let left = MouseButton::Left;
+        app.handle(mouse(MouseEventKind::Down(left), 5, 1)).unwrap();
+        assert_eq!(app.list.selected(), Some(0));
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.handle(mouse(MouseEventKind::Down(left), 5, 0)).unwrap();
+        assert_eq!(app.list.selected(), Some(0), "the border selects nothing");
+        app.handle(mouse(MouseEventKind::Down(left), 5, 15))
+            .unwrap();
+        assert_eq!(app.list.selected(), Some(0), "below the last row");
     }
 
     #[test]

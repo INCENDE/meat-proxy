@@ -205,6 +205,7 @@ const PANE_KEYS: &[(&str, &str)] = &[
     ("⌥H  {key}", "back to the sidebar"),
     ("⇧⏎ ⌥⏎ \\⏎", "newline (⌃⏎ arrives as ⏎)"),
     ("⇧PgUp/Dn", "scroll back · forward (or the wheel)"),
+    ("drag", "select and copy text"),
     ("⇧Home/End", "oldest line · back to live"),
     ("⏎  x", "once exited: restart · close"),
     ("esc  ⌃C", "once exited: back to the sidebar"),
@@ -463,6 +464,18 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         PseudoTerminal::new(screen).cursor(Cursor::default().visibility(false)),
         inner,
     );
+    if let Some(sel) = app.selection.filter(|sel| sel.session == s.id) {
+        let buf = f.buffer_mut();
+        for row in 0..inner.height {
+            let line = i64::from(row) - scrolled as i64;
+            for col in 0..inner.width {
+                if sel.contains(line, col) {
+                    let cell = &mut buf[(inner.x + col, inner.y + row)];
+                    cell.modifier.toggle(Modifier::REVERSED);
+                }
+            }
+        }
+    }
     if scrolled > 0 {
         let mut bar = ScrollbarState::new(history + 1)
             .position(history - scrolled.min(history))
@@ -965,6 +978,31 @@ mod tests {
         s.scroll(4);
         let rows = render(&mut app, 100, 20);
         assert!(rows[19 - 1].contains("↑ 4 line(s) back"), "{}", rows[18]);
+    }
+
+    #[test]
+    fn selection_is_highlighted() {
+        use crate::app::Selection;
+        let mut app = app_with_session(b"hello world");
+        let id = app.sessions[Path::new(WT)].id;
+        app.selection = Some(Selection {
+            session: id,
+            anchor: (0, 6),
+            head: (0, 10),
+            dragging: false,
+        });
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let inner = pane_inner(rect(100, 20)).unwrap();
+        let buf = t.backend().buffer();
+        let reversed = |col: u16| {
+            buf[(inner.x + col, inner.y)]
+                .modifier
+                .contains(Modifier::REVERSED)
+        };
+        assert!(!reversed(5));
+        assert!((6..=10).all(reversed));
+        assert!(!reversed(11));
     }
 
     #[test]

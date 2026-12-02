@@ -596,6 +596,50 @@ impl PaneSession {
         len
     }
 
+    /// The text from `start` to `end` (inclusive), as (line, column).
+    /// Lines count from the top of the live screen, so history lines are
+    /// negative and a position stays on its text while the view scrolls.
+    /// Trailing blanks are dropped; rows that wrapped are joined.
+    pub fn text_between(&self, start: (i64, u16), end: (i64, u16)) -> String {
+        let mut p = self.lock();
+        let screen = p.screen_mut();
+        let at = screen.scrollback();
+        let (_, cols) = screen.size();
+        let mut out = String::new();
+        for line in start.0..=end.0 {
+            // Bring the line into view, then read it.
+            let want = usize::try_from(-line).unwrap_or(0);
+            screen.set_scrollback(want);
+            if screen.scrollback() != want {
+                continue; // Dropped from the history.
+            }
+            let Ok(row) = u16::try_from(line + want as i64) else {
+                continue;
+            };
+            let from = if line == start.0 { start.1 } else { 0 };
+            let to = if line == end.0 {
+                end.1.saturating_add(1).min(cols)
+            } else {
+                cols
+            };
+            let text = screen
+                .rows(from, to.saturating_sub(from))
+                .nth(usize::from(row))
+                .unwrap_or_default();
+            let wrapped = line != end.0 && screen.row_wrapped(row);
+            if wrapped {
+                out.push_str(&text);
+            } else {
+                out.push_str(text.trim_end());
+                if line != end.0 {
+                    out.push('\n');
+                }
+            }
+        }
+        screen.set_scrollback(at);
+        out
+    }
+
     pub fn scroll_to_bottom(&mut self) {
         self.lock().screen_mut().set_scrollback(0);
     }
@@ -813,6 +857,33 @@ mod tests {
         assert_eq!(s.lock().screen().scrollback(), history - 3);
         s.scroll_to_bottom();
         assert_eq!(s.lock().screen().scrollback(), 0);
+    }
+
+    #[test]
+    fn text_between_spans_history() {
+        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from("/"));
+        for i in 0..40 {
+            s.lock().process(format!("line {i}   \r\n").as_bytes());
+        }
+        // 24 rows: "line 17" is the top row of the live screen.
+        assert_eq!(s.text_between((0, 0), (0, 6)), "line 17");
+        assert_eq!(s.text_between((-1, 5), (1, 3)), "16\nline 17\nline");
+        s.scroll(4);
+        assert_eq!(
+            s.text_between((0, 0), (0, 6)),
+            "line 17",
+            "view-independent"
+        );
+        assert_eq!(s.lock().screen().scrollback(), 4, "view kept");
+
+        let (s, _rx) = PaneSession::fake(2, PathBuf::from("/"));
+        s.lock()
+            .process(format!("{}tail", "x".repeat(80)).as_bytes());
+        assert_eq!(
+            s.text_between((0, 78), (1, 3)),
+            "xxtail",
+            "wrapped rows join"
+        );
     }
 
     #[test]

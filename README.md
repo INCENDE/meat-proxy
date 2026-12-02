@@ -122,8 +122,20 @@ screen has stopped showing it working for 0.8 seconds. Error detection looks
 for "API Error" in the last lines of the screen, so it is best effort.
 Quitting stops all sessions; `Enter` later resumes with
 `--continue`. Claude's own copy (OSC 52) reaches your clipboard; the
-terminal's mouse selection works with Shift held (or Option, depending on the
-terminal), but spans the sidebar.
+`Shift`-drag (or `Option`-drag, depending on the terminal) still gives the
+terminal's own selection, which spans the sidebar.
+
+### Mouse
+
+- **Drag in the Claude pane** to select text. Releasing the button copies it
+  to your clipboard (through OSC 52, which Ghostty supports) and the status
+  bar says how many characters were copied. Rows that Claude's output wrapped
+  are joined, and trailing blanks are dropped. Drag past the top or bottom
+  edge to scroll while you select.
+- The selection stays highlighted until you click again or type into Claude.
+- **Click in the pane** to focus it.
+- **Click a sidebar row** to select it.
+- **Turn the wheel** over the pane to scroll (see [Scrolling](#scrolling)).
 
 ### Scrolling
 

@@ -47,8 +47,8 @@ fn enter() -> Result<()> {
         stdout(),
         EnterAlternateScreen,
         EnableBracketedPaste,
-        // For the wheel, which scrolls the Claude pane. Shift-drag (or
-        // ⌥-drag, depending on the terminal) still selects text.
+        // For the wheel (scrolls the Claude pane), dragging (selects and
+        // copies its text) and clicks on the sidebar.
         EnableMouseCapture,
         cursor::Hide
     )?;
@@ -147,6 +147,7 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
         // Too small a pane leaves them at their last size.
         let area: Rect = terminal.size()?.into();
         app.pane_rect = ui::pane_inner(area).filter(ui::fits);
+        app.sidebar_rect = Some(ui::layout(area).sidebar);
         app.pane_size = app.pane_rect.map(|r| (r.height, r.width));
         if let Some((rows, cols)) = app.pane_size {
             for s in app.sessions.values_mut() {
