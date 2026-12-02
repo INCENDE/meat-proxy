@@ -1437,6 +1437,8 @@ impl App {
         let (start, end) = sel.ordered();
         let text = s.text_between(start, end);
         if text.trim().is_empty() {
+            // Nothing to copy: no highlight left as if there were.
+            self.selection = None;
             return;
         }
         let chars = text.graphemes(true).count();
@@ -1560,7 +1562,9 @@ impl App {
                 };
                 match done.warning {
                     // Not about the session, which starting it would clear.
-                    Some(warning) => self.error(format!("{done_msg} · but git said: {warning}")),
+                    Some(warning) => self.error(format!(
+                        "{done_msg} · but git (or its hook) failed: {warning}"
+                    )),
                     None => self.info(done_msg),
                 }
                 Action::StartPane {
@@ -1703,14 +1707,8 @@ impl App {
         Action::None
     }
 
-    /// Quit now if nothing would be lost, else ask. An open prompt is kept
-    /// as the draft.
+    /// Quit now if nothing would be lost, else ask.
     fn quit_request(&mut self) -> Action {
-        if matches!(self.mode, Mode::NewWorktree { .. })
-            && let Mode::NewWorktree { input, .. } = std::mem::replace(&mut self.mode, Mode::Normal)
-        {
-            self.draft = input.into_text();
-        }
         if self.quit_stakes() == (0, false) {
             return Action::Quit;
         }

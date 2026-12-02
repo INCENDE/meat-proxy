@@ -112,8 +112,7 @@ name as a shell does; when several folders match, they're listed under it. In th
 terminals with the kitty keyboard protocol, like Ghostty), as does `Alt-Enter`
 (with Ghostty's `macos-option-as-alt`) or ending the line with `\` before
 pressing Enter. Pasting is safe (pasted newlines stay in the prompt), and a
-cancelled or failed prompt (or one open when you start to quit, then cancel)
-is kept as a draft for the next `n`. Drafts live in memory only, so quitting
+cancelled (`Esc` or `Ctrl-C`) or failed prompt is kept as a draft for the next `n`. Drafts live in memory only, so quitting
 loses them.
 
 ### In the Claude pane

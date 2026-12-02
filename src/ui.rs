@@ -285,7 +285,7 @@ const KEYS: &[(&str, &str)] = &[
     ("d", "remove worktree · untrack repo"),
     ("a  r", "add a repository · refresh"),
     ("PgUp PgDn", "scroll the Claude pane"),
-    ("?  q", "help · quit"),
+    ("?  q  ⌃C", "help · quit"),
 ];
 
 const PROMPT_KEYS: &[(&str, &str)] = &[
@@ -317,9 +317,12 @@ const LEGEND: &[(&str, &str)] = &[
     ("⊘  ✗", "folder missing · error"),
     ("⠹  !  ◌", "working · needs you · stopping"),
     ("✓  ◉  ■", "turn done · ready · exited"),
-    ("y  f", "confirm · discard changes & remove (q: quit)"),
-    ("", "other keys, or with ⌥ ⌃ held, cancel"),
-    ("", "y f q work after 0.4 s"),
+    ("y", "confirm"),
+    ("f", "discard changes & remove"),
+    ("q", "quit, on the quit popup"),
+    ("", "any other key, or one with ⌥ ⌃, cancels"),
+    ("", "⌃C and esc back out of any popup"),
+    ("", "y q f count after 0.4 s"),
 ];
 
 /// The width of the help's key column.
@@ -1881,7 +1884,7 @@ mod tests {
             assert!(full.contains(icon), "{icon} in the legend");
         }
         assert!(
-            full.contains("other keys, or with ⌥ ⌃ held, cancel"),
+            full.contains("any other key, or one with ⌥ ⌃, cancels"),
             "{full}"
         );
         assert!(full.contains("In the Claude pane"), "{full}");
