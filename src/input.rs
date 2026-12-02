@@ -1,4 +1,11 @@
 //! A text being typed into a popup, with a cursor that moves through it.
+//!
+//! The input wraps its own text into rows (see `rows`), so the box draws
+//! exactly those rows and ↑/↓ move between them as they appear on screen.
+
+use std::cell::Cell;
+use std::ops::Range;
+use unicode_width::UnicodeWidthChar;
 
 /// The text and where the cursor is in it: a byte offset, always on a
 /// character boundary.
@@ -6,6 +13,27 @@
 pub struct TextInput {
     text: String,
     cursor: usize,
+    /// How it was last drawn: the columns it wrapped to (0 until drawn)
+    /// and the first row shown.
+    view: Cell<View>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct View {
+    cols: usize,
+    scroll: usize,
+}
+
+/// One row on screen: the bytes of the text it shows, and whether its line
+/// ends there (rather than wrapping on to the next row).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Row {
+    pub range: Range<usize>,
+    pub last: bool,
+}
+
+fn width(c: char) -> usize {
+    c.width().unwrap_or(0)
 }
 
 impl TextInput {
@@ -13,7 +41,11 @@ impl TextInput {
     pub fn new(text: impl Into<String>) -> Self {
         let text = text.into();
         let cursor = text.len();
-        Self { text, cursor }
+        Self {
+            text,
+            cursor,
+            view: Cell::default(),
+        }
     }
 
     pub fn text(&self) -> &str {
@@ -28,19 +60,21 @@ impl TextInput {
         self.cursor
     }
 
-    /// Replace the whole text, with the cursor at its end.
-    pub fn set(&mut self, text: String) {
-        *self = Self::new(text);
+    /// The text before and after the cursor.
+    pub fn split(&self) -> (&str, &str) {
+        self.text.split_at(self.cursor)
+    }
+
+    /// Replace what's before the cursor with `before`, keeping what's
+    /// after it; the cursor ends up between the two.
+    pub fn replace_before(&mut self, before: &str) {
+        self.text.replace_range(..self.cursor, before);
+        self.cursor = before.len();
     }
 
     pub fn insert(&mut self, s: &str) {
         self.text.insert_str(self.cursor, s);
         self.cursor += s.len();
-    }
-
-    /// The text before and after the cursor.
-    fn split(&self) -> (&str, &str) {
-        self.text.split_at(self.cursor)
     }
 
     /// Delete the character before the cursor.
@@ -58,13 +92,15 @@ impl TextInput {
         }
     }
 
-    /// Delete the word before the cursor and the blanks after it.
-    pub fn delete_word(&mut self) {
-        let before = self.split().0;
-        let word = before.trim_end();
-        let start = word.rfind(char::is_whitespace).map_or(0, |i| {
-            i + word[i..].chars().next().map_or(1, char::len_utf8)
-        });
+    /// Delete the word before the cursor and the blanks after it. In a
+    /// `path`, a `/` ends a word too, so this backs up one folder.
+    pub fn delete_word(&mut self, path: bool) {
+        let ends = |c: char| c.is_whitespace() || (path && c == '/');
+        let word = self.split().0.trim_end_matches(ends);
+        let start = word
+            .char_indices()
+            .rfind(|&(_, c)| ends(c))
+            .map_or(0, |(i, c)| i + c.len_utf8());
         self.text.replace_range(start..self.cursor, "");
         self.cursor = start;
     }
@@ -90,54 +126,126 @@ impl TextInput {
         }
     }
 
-    /// Where the cursor's line starts.
-    fn line_start(&self) -> usize {
-        self.split().0.rfind('\n').map_or(0, |i| i + 1)
+    /// To the start of the cursor's line.
+    pub fn home(&mut self) {
+        self.cursor = self.split().0.rfind('\n').map_or(0, |i| i + 1);
     }
 
-    /// Where the cursor's line ends (before its newline).
-    fn line_end(&self) -> usize {
-        self.split()
+    /// To the end of the cursor's line (before its newline).
+    pub fn end(&mut self) {
+        self.cursor = self
+            .split()
             .1
             .find('\n')
-            .map_or(self.text.len(), |i| self.cursor + i)
+            .map_or(self.text.len(), |i| self.cursor + i);
     }
 
-    pub fn home(&mut self) {
-        self.cursor = self.line_start();
+    /// The text wrapped into rows `cols` wide, at spaces where it can. A
+    /// space a row breaks at stays on that row and may take one column
+    /// more: drawing in `cols + 1` columns leaves room for it, and for the
+    /// cursor after a line's end.
+    pub fn rows(&self, cols: usize) -> Vec<Row> {
+        let cols = cols.max(1);
+        let mut rows = vec![];
+        let mut line_start = 0;
+        for line in self.text.split('\n') {
+            let line_end = line_start + line.len();
+            let mut start = line_start;
+            loop {
+                let mut used = 0;
+                // Just after the last space, where the row can break.
+                let mut space = None;
+                let mut end = line_end;
+                for (i, c) in self.text[start..line_end].char_indices() {
+                    let i = start + i;
+                    let w = width(c);
+                    if used + w > cols && i > start {
+                        end = if c == ' ' { i + 1 } else { space.unwrap_or(i) };
+                        break;
+                    }
+                    used += w;
+                    if c == ' ' {
+                        space = Some(i + 1);
+                    }
+                }
+                if end == line_end {
+                    rows.push(Row {
+                        range: start..line_end,
+                        last: true,
+                    });
+                    break;
+                }
+                rows.push(Row {
+                    range: start..end,
+                    last: false,
+                });
+                start = end;
+            }
+            line_start = line_end + 1;
+        }
+        rows
     }
 
-    pub fn end(&mut self) {
-        self.cursor = self.line_end();
+    /// The cursor's row in `rows`, and its column in that row.
+    pub fn locate(&self, rows: &[Row]) -> (usize, usize) {
+        let p = self.cursor;
+        let r = rows
+            .iter()
+            .position(|row| p < row.range.end || (p == row.range.end && row.last))
+            .unwrap_or(rows.len().saturating_sub(1));
+        let start = rows.get(r).map_or(0, |row| row.range.start);
+        let col = self.text[start..p].chars().map(width).sum();
+        (r, col)
     }
 
-    /// Move to the line above (`up`) or below, keeping the column as far
-    /// as that line allows. Returns false on the first or last line.
+    /// The first of `rows` to show in a box `height` rows tall: it moves
+    /// only as far as it must to keep the cursor in view. Remembers it,
+    /// and `cols`, for the next frame and for ↑/↓.
+    pub fn scroll(&self, rows: &[Row], cols: usize, height: usize) -> usize {
+        let (row, _) = self.locate(rows);
+        let mut scroll = self.view.get().scroll;
+        if row < scroll {
+            scroll = row;
+        } else if row >= scroll + height {
+            scroll = row + 1 - height;
+        }
+        scroll = scroll.min(rows.len().saturating_sub(height));
+        self.view.set(View { cols, scroll });
+        scroll
+    }
+
+    /// Move to the row above (`up`) or below as last drawn, keeping the
+    /// column as far as that row allows. Returns false on the first or
+    /// last row.
     pub fn vertical(&mut self, up: bool) -> bool {
-        let start = self.line_start();
-        let column = self.text[start..self.cursor].chars().count();
-        let line = if up {
-            if start == 0 {
-                return false;
-            }
-            let prev_end = start - 1;
-            let prev_start = self.text[..prev_end].rfind('\n').map_or(0, |i| i + 1);
-            prev_start..prev_end
-        } else {
-            let end = self.line_end();
-            if end == self.text.len() {
-                return false;
-            }
-            let next_start = end + 1;
-            let next_end = self.text[next_start..]
-                .find('\n')
-                .map_or(self.text.len(), |i| next_start + i);
-            next_start..next_end
+        let cols = match self.view.get().cols {
+            0 => usize::MAX,
+            cols => cols,
         };
-        self.cursor = self.text[line.clone()]
-            .char_indices()
-            .nth(column)
-            .map_or(line.end, |(i, _)| line.start + i);
+        let rows = self.rows(cols);
+        let (r, col) = self.locate(&rows);
+        let target = if up { r.checked_sub(1) } else { Some(r + 1) };
+        let Some(row) = target.and_then(|t| rows.get(t)) else {
+            return false;
+        };
+        let mut pos = row.range.start;
+        let mut used = 0;
+        for (i, c) in self.text[row.range.clone()].char_indices() {
+            if used + width(c) > col {
+                break;
+            }
+            used += width(c);
+            pos = row.range.start + i + c.len_utf8();
+        }
+        // A wrapped row's end is the next row's start: stay on its last
+        // character instead.
+        if !row.last && pos == row.range.end {
+            pos = self.text[..pos]
+                .char_indices()
+                .next_back()
+                .map_or(pos, |(i, _)| i);
+        }
+        self.cursor = pos;
         true
     }
 }
@@ -150,6 +258,10 @@ mod tests {
     fn shown(input: &TextInput) -> String {
         let (a, b) = input.split();
         format!("{a}|{b}")
+    }
+
+    fn row_texts(t: &TextInput, cols: usize) -> Vec<&str> {
+        t.rows(cols).into_iter().map(|r| &t.text[r.range]).collect()
     }
 
     #[test]
@@ -190,34 +302,89 @@ mod tests {
         for _ in 0..4 {
             t.left();
         }
-        t.delete_word();
+        t.delete_word(false);
         assert_eq!(shown(&t), "fix the  | now");
-        t.delete_word();
+        t.delete_word(false);
         assert_eq!(shown(&t), "fix | now");
-        t.delete_word();
-        t.delete_word();
+        t.delete_word(false);
+        t.delete_word(false);
         assert_eq!(shown(&t), "| now");
+
+        let mut t = TextInput::new("~/code/app/");
+        t.delete_word(true);
+        assert_eq!(shown(&t), "~/code/|");
+        t.delete_word(true);
+        assert_eq!(shown(&t), "~/|");
+        let mut t = TextInput::new("see ~/code/app/");
+        t.delete_word(false);
+        assert_eq!(shown(&t), "see |", "in a prompt only blanks end words");
     }
 
     #[test]
-    fn moves_between_lines_keeping_the_column() {
-        let mut t = TextInput::new("first line\nab\nthird line");
-        assert!(t.vertical(true));
+    fn wraps_at_spaces_keeping_them_on_the_row() {
+        let t = TextInput::new("alpha beta gamma\n\nlongwordlongword");
         assert_eq!(
-            shown(&t),
-            "first line\nab|\nthird line",
-            "column cut to the line"
+            row_texts(&t, 10),
+            ["alpha beta ", "gamma", "", "longwordlo", "ngword"]
         );
+        // A space just past the edge stays on its row.
+        let t = TextInput::new("alpha beta gamma");
+        assert_eq!(row_texts(&t, 5), ["alpha ", "beta ", "gamma"]);
+        // Wide characters count two columns.
+        let t = TextInput::new("日本語です");
+        assert_eq!(row_texts(&t, 4), ["日本", "語で", "す"]);
+        assert_eq!(row_texts(&TextInput::default(), 4), [""]);
+    }
+
+    #[test]
+    fn cursor_on_a_wrapping_space_stays_on_its_row() {
+        let mut t = TextInput::new("alpha beta");
+        let rows = t.rows(5);
+        t.cursor = 5;
+        assert_eq!(t.locate(&rows), (0, 5), "on the space");
+        t.cursor = 6;
+        assert_eq!(t.locate(&rows), (1, 0));
+        t.cursor = 10;
+        assert_eq!(t.locate(&rows), (1, 4), "after the end");
+    }
+
+    #[test]
+    fn moves_between_rows_on_screen() {
+        let mut t = TextInput::new("alpha beta gamma\nab");
+        t.scroll(&t.rows(6), 6, 3);
+        assert_eq!(row_texts(&t, 6), ["alpha ", "beta ", "gamma", "ab"]);
         assert!(t.vertical(true));
-        assert_eq!(shown(&t), "fi|rst line\nab\nthird line");
-        assert!(!t.vertical(true), "first line");
+        assert_eq!(shown(&t), "alpha beta ga|mma\nab");
+        assert!(t.vertical(true));
+        assert_eq!(shown(&t), "alpha be|ta gamma\nab");
+        assert!(t.vertical(true));
+        assert_eq!(shown(&t), "al|pha beta gamma\nab");
+        assert!(!t.vertical(true), "first row");
+        // From a long row to a shorter wrapped one: its last character.
+        let mut t = TextInput::new("alpha beta gamma");
+        t.scroll(&t.rows(6), 6, 3);
         t.home();
-        t.right();
+        for _ in 0..5 {
+            t.right();
+        }
+        assert_eq!(shown(&t), "alpha| beta gamma");
         assert!(t.vertical(false));
-        assert_eq!(shown(&t), "first line\na|b\nthird line");
-        t.end();
-        assert_eq!(shown(&t), "first line\nab|\nthird line");
+        assert_eq!(shown(&t), "alpha beta| gamma", "on beta's space");
         assert!(t.vertical(false));
-        assert!(!t.vertical(false), "last line");
+        assert_eq!(shown(&t), "alpha beta gamm|a", "the space's column");
+        assert!(!t.vertical(false), "last row");
+    }
+
+    #[test]
+    fn scroll_moves_only_to_keep_the_cursor_in_view() {
+        let mut t = TextInput::new("1\n2\n3\n4\n5\n6");
+        let rows = t.rows(10);
+        assert_eq!(t.scroll(&rows, 10, 3), 3, "the end in view");
+        t.vertical(true);
+        assert_eq!(t.scroll(&rows, 10, 3), 3, "still in view: no move");
+        for _ in 0..3 {
+            t.vertical(true);
+        }
+        assert_eq!(t.scroll(&rows, 10, 3), 1);
     }
 }

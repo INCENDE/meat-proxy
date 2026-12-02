@@ -1826,14 +1826,15 @@ impl App {
                 }
                 KeyCode::Enter => self.submit_input(),
                 KeyCode::Tab if !multiline => {
-                    let (completed, found) = config::complete_dir(input.text());
-                    input.set(completed);
+                    // What's before the cursor, as a shell does.
+                    let (completed, found) = config::complete_dir(input.split().0);
+                    input.replace_before(&completed);
                     if let Mode::AddRepo { matches, .. } = &mut self.mode {
                         *matches = found;
                     }
                 }
                 KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
-                    input.delete_word()
+                    input.delete_word(!multiline)
                 }
                 KeyCode::Backspace => input.backspace(),
                 KeyCode::Delete => input.delete(),
@@ -1858,7 +1859,7 @@ impl App {
                     input.clear()
                 }
                 KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    input.delete_word()
+                    input.delete_word(!multiline)
                 }
                 // Unbound ⌃/⌥ combos must not type their letter. (macOS
                 // Option-composed characters arrive without ALT.)
@@ -1893,7 +1894,8 @@ impl App {
         let text = normalize_newlines(text);
         match &mut self.mode {
             Mode::NewWorktree { input, error, .. } => {
-                input.insert(&text);
+                // The box can't show a tab: indent with spaces instead.
+                input.insert(&text.replace('\t', "    "));
                 *error = None;
             }
             Mode::AddRepo {

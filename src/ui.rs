@@ -271,6 +271,7 @@ const KEYS: &[(&str, &str)] = &[
 const PROMPT_KEYS: &[(&str, &str)] = &[
     ("⇧⏎  \\⏎", "newline"),
     ("⌃U", "clear"),
+    ("← → ↑ ↓", "move · ⌃A ⌃E line start / end"),
     ("⌃W  ⌥⌫", "delete word"),
     ("⇥", "complete a folder (repository path)"),
 ];
@@ -1146,38 +1147,14 @@ fn draw_input(
     hint: &[(&str, &str)],
     min_height: u16,
 ) {
-    // The cursor is a block: over the character it's on, or after the
-    // line's end.
-    let (before, after) = input.text().split_at(input.cursor());
-    let line_start = before.rfind('\n').map_or(0, |i| i + 1);
-    let cursor_line = before.matches('\n').count();
-    let mut lines: Vec<Line> = input
-        .text()
-        .split('\n')
-        .map(|l| Line::from(l.to_string()))
-        .collect();
-    let at = after.chars().next().filter(|&c| c != '\n');
-    let rest = at.map_or(after, |c| &after[c.len_utf8()..]);
-    let rest = rest.split('\n').next().unwrap_or_default();
-    let block = match at {
-        Some(c) => Span::styled(c.to_string(), Style::new().fg(ACCENT).reversed()),
-        None => Span::styled("█", Style::new().fg(ACCENT)),
-    };
-    let prefix = Line::from(before[line_start..].to_string());
-    lines[cursor_line] = Line::from(vec![
-        Span::raw(before[line_start..].to_string()),
-        block,
-        Span::raw(rest.to_string()),
-    ]);
-    // The rows up to the cursor's, to keep it in view.
-    let mut up_to_cursor = lines[..cursor_line].to_vec();
-    up_to_cursor.push(prefix);
-    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-
     let screen = f.area();
     let width = INPUT_WIDTH.min(screen.width.saturating_sub(2));
     let inner_width = width.saturating_sub(POPUP_CHROME);
-    let text_height = text.line_count(inner_width) as u16;
+    // The input wraps itself, one column short of the box: a row may end
+    // in the space it broke at, or the cursor after a line's end.
+    let cols = usize::from(inner_width.saturating_sub(1));
+    let rows = input.rows(cols);
+    let text_height = rows.len() as u16;
     let below_height = below
         .as_ref()
         .map_or(0, |e| e.line_count(inner_width) as u16);
@@ -1198,13 +1175,38 @@ fn draw_input(
     ])
     .areas(inner);
     f.render_widget(Paragraph::new(label), label_area);
-    let rows_to_cursor = Paragraph::new(up_to_cursor)
-        .wrap(Wrap { trim: false })
-        .line_count(input_area.width.saturating_sub(1)) as u16;
-    let scroll = rows_to_cursor
-        .saturating_sub(input_area.height)
-        .min(text_height.saturating_sub(input_area.height));
-    f.render_widget(text.scroll((scroll, 0)), input_area);
+
+    // The cursor is a block: over the character it's on, or after the
+    // line's end.
+    let text = input.text();
+    let (cursor_row, _) = input.locate(&rows);
+    let scroll = input.scroll(&rows, cols, usize::from(input_area.height));
+    let lines: Vec<Line> = rows
+        .iter()
+        .enumerate()
+        .skip(scroll)
+        .take(usize::from(input_area.height))
+        .map(|(r, row)| {
+            if r != cursor_row {
+                return Line::from(text[row.range.clone()].to_string());
+            }
+            let p = input.cursor();
+            let rest = &text[p..row.range.end];
+            let mut spans = vec![Span::raw(text[row.range.start..p].to_string())];
+            match rest.chars().next() {
+                Some(c) => {
+                    spans.push(Span::styled(
+                        c.to_string(),
+                        Style::new().fg(ACCENT).reversed(),
+                    ));
+                    spans.push(Span::raw(rest[c.len_utf8()..].to_string()));
+                }
+                None => spans.push(Span::styled("█", Style::new().fg(ACCENT))),
+            }
+            Line::from(spans)
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), input_area);
     if let Some(below) = below {
         f.render_widget(below, below_area);
     }
@@ -1373,6 +1375,43 @@ mod tests {
         assert!(!rows[1].contains("repo ("), "scrolled: {rows:#?}");
         let rows = render(&mut app, 100, 20);
         assert!(rows[1].contains("repo (2)"), "{rows:#?}");
+    }
+
+    #[test]
+    fn prompt_cursor_stays_visible_anywhere_in_wrapped_text() {
+        let mut app = app_with_session(b"");
+        let words: Vec<String> = (0..80).map(|i| format!("w{i:02}xxxxxxxx")).collect();
+        let text = words.join(" ");
+        // Every position, including the spaces rows break at.
+        for at in [0, 11, 12, 600, 603, text.len() / 2, text.len()] {
+            let mut input = TextInput::new(text.clone());
+            input.home();
+            for _ in 0..at {
+                input.right();
+            }
+            app.mode = Mode::NewWorktree {
+                repo: 0,
+                input,
+                error: None,
+            };
+            let mut t = Terminal::new(TestBackend::new(80, 24)).unwrap();
+            for _ in 0..2 {
+                t.draw(|f| draw(f, &mut app)).unwrap();
+            }
+            let buf = t.backend().buffer();
+            let cursor = buf.content().iter().position(|c| {
+                c.modifier.contains(Modifier::REVERSED) && c.fg == ACCENT
+                    || c.symbol() == "█" && c.fg == ACCENT
+            });
+            let Some(i) = cursor else {
+                panic!("no cursor at {at}");
+            };
+            let expected = text[at..]
+                .chars()
+                .next()
+                .map_or("█".to_string(), String::from);
+            assert_eq!(buf.content()[i].symbol(), expected, "at {at}");
+        }
     }
 
     #[test]
