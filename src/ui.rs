@@ -217,6 +217,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             if let Some(e) = error {
                 lines.push(Line::default());
                 lines.push(format!("✗ {e}").red().into());
+            } else if app.popup_changed {
+                lines.push(Line::default());
+                lines.push(Line::styled(
+                    "↻ This changed since it opened; read it again.",
+                    Style::new().bold(),
+                ));
             }
             // Nothing to set apart: no blank lines in a row, or at the end.
             lines.dedup_by(|b, a| a.width() == 0 && b.width() == 0);
@@ -587,7 +593,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                     icon,
                     Span::raw(" "),
                     // The end often tells names apart (a "-2" suffix).
-                    Span::raw(ellipsize_middle(&label, label_room)),
+                    Span::raw(ellipsize_name(&label, label_room)),
                     Span::styled(suffix, Style::new().dim()),
                 ];
                 ListItem::new(Line::from(spans))
@@ -660,9 +666,9 @@ fn pane_title(name: &str, plus: &str, extras: &[String], room: usize) -> String 
     let plus_width = plus.width();
     // Cut the name rather than the +N, unless that leaves too little of it.
     let mut title = if name.width() + plus_width <= room || room < plus_width + 4 {
-        ellipsize_end(&format!("{name}{plus}"), room)
+        ellipsize_name(&format!("{name}{plus}"), room)
     } else {
-        format!("{}{plus}", ellipsize_end(name, room - plus_width))
+        format!("{}{plus}", ellipsize_name(name, room - plus_width))
     };
     for extra in extras {
         let part = format!(" · {extra}");
@@ -1076,23 +1082,27 @@ fn ellipsize_end(s: &str, max: usize) -> String {
     out
 }
 
-/// Cut `s` to at most `max` columns, keeping its start and end around a
-/// "…" if shortened.
-fn ellipsize_middle(s: &str, max: usize) -> String {
-    if s.width() <= max {
-        return s.to_string();
+/// Cut a worktree name to at most `max` columns like [`ellipsize_end`],
+/// but keeping a "-2"-style suffix, which is what tells apart names made
+/// from the same prompt.
+fn ellipsize_name(s: &str, max: usize) -> String {
+    let digits = s.len() - s.trim_end_matches(|c: char| c.is_ascii_digit()).len();
+    let stem = &s[..s.len() - digits];
+    if s.width() <= max || digits == 0 || !stem.ends_with('-') || stem.len() == 1 {
+        return ellipsize_end(s, max);
     }
-    if max == 0 {
-        return String::new();
+    let suffix = &s[stem.len() - 1..];
+    // Keep at least two columns of the stem, and the "…".
+    if max < suffix.width() + 3 {
+        return ellipsize_end(s, max);
     }
-    // Enough of the end for a "-2", most of the room for the start.
-    let tail = ((max - 1) / 3).min(6);
-    let end: String = take_width(s.graphemes(true).rev(), tail)
-        .graphemes(true)
-        .rev()
-        .collect();
-    let head = take_width(s.graphemes(true), max - 1 - end.width());
-    format!("{head}…{end}")
+    format!(
+        "{}…{suffix}",
+        take_width(
+            stem[..stem.len() - 1].graphemes(true),
+            max - 1 - suffix.width()
+        )
+    )
 }
 
 /// Cut `s` to at most `max` columns, keeping its end and starting with
@@ -1378,10 +1388,12 @@ mod tests {
     #[test]
     fn ellipsizes() {
         assert_eq!(
-            ellipsize_middle("tidy-footer-links-2", 17),
-            "tidy-footer…nks-2"
+            ellipsize_name("tidy-footer-links-2", 17),
+            "tidy-footer-li…-2"
         );
-        assert_eq!(ellipsize_middle("short", 17), "short");
+        assert_eq!(ellipsize_name("tidy-footer-links", 16), "tidy-footer-lin…");
+        assert_eq!(ellipsize_name("short-2", 17), "short-2");
+        assert_eq!(ellipsize_name("abcdef-12", 5), "abcd…");
         // ⚠️ (with its variation selector) takes two columns, and is
         // never split.
         assert_eq!(ellipsize_end("a⚠️⚠️b", 4), "a⚠️…");
@@ -1820,7 +1832,7 @@ mod tests {
         let rows = render(&mut app, 100, 20);
         assert!(rows[2].contains("◆ repo +3"), "{}", rows[2]);
         // Prunable isn't the error mark, and says what's wrong.
-        assert!(rows[3].contains("⊘ a-ra…me missing"), "{}", rows[3]);
+        assert!(rows[3].contains("⊘ a-rath"), "{}", rows[3]);
         assert!(rows[3].contains(" missing"), "{}", rows[3]);
         // Compact: no +N, but the main worktree's shape still shows it.
         let rows = render(&mut app, 40, 12);
@@ -2279,7 +2291,7 @@ mod tests {
         assert!(rows[0].contains("name ─"), "{}", rows[0]);
         assert!(rows[0].ends_with("─ ◉ ready ╮"), "{}", rows[0]);
         // A wide name is cut with "…", keeping the gutter.
-        assert!(rows[2].contains("◉ 日本語の長…です ┃"), "{}", rows[2]);
+        assert!(rows[2].contains("◉ 日本語の長いブ… ┃"), "{}", rows[2]);
         // With the room, the topic shows whole.
         let rows = render(&mut app, 120, 20);
         assert!(rows[0].contains("name · 日本語のタイトル ─"), "{}", rows[0]);

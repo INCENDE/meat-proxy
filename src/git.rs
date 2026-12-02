@@ -328,7 +328,7 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
 
 /// What a forced removal was agreed to lose: exactly what its popup
 /// listed, so nothing that turned up since goes with it.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Losing {
     /// The paths of its changes, as [`changes`] gives them.
     pub changes: Vec<String>,

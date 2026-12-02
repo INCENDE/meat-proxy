@@ -370,6 +370,8 @@ pub struct App {
     /// When the open confirmation popup opened, and how long it ignores
     /// its confirming keys (`CONFIRM_GUARD`; zero in tests).
     confirm_opened: Instant,
+    /// The open popup's worktree changed since it opened.
+    pub popup_changed: bool,
     confirm_guard: Duration,
     /// The open confirmation popup just ignored this key as too soon; it
     /// says so, so the key press isn't silently lost.
@@ -467,6 +469,7 @@ impl App {
             draft: String::new(),
             reload_after_turn: false,
             confirm_opened: Instant::now(),
+            popup_changed: false,
             confirm_guard: Duration::ZERO,
             too_soon: None,
             reload: false,
@@ -577,6 +580,19 @@ impl App {
         let selected = self.selected_path();
         let shown = self.selected_target().ok().flatten();
         let repo_row = matches!(self.selected_row(), Some(Row::Repo(_)));
+        // What the remove popup offers and lists, to tell if it changes.
+        let offer = |app: &App| match &app.mode {
+            Mode::ConfirmRemove {
+                path,
+                removing: false,
+                ..
+            } => app.find_worktree(path).map(|(r, w)| {
+                let wt = &app.repos[r].worktrees[w];
+                (wt.losing(), wt.needs_force(), wt.changed)
+            }),
+            _ => None,
+        };
+        let offered = offer(self);
         let creating = self.creating_at.lock().unwrap().clone();
         for mut new in loaded.repos {
             new.worktrees.retain(|w| Some(&w.path) != creating.as_ref());
@@ -586,6 +602,15 @@ impl App {
         }
         self.details.clear();
         self.rebuild_rows();
+        // The popup changed under the user (Claude's turn ended, say): a
+        // key meant for what it showed before mustn't confirm what it
+        // shows now, so the guard starts over, and the popup says why.
+        if let (Some(before), Some(now)) = (&offered, offer(self))
+            && *before != now
+        {
+            self.confirm_opened = Instant::now();
+            self.popup_changed = true;
+        }
         // The Claude being shown went with its worktree: as after removing
         // it here, the keyboard doesn't go on to whichever is shown next.
         if shown.is_some_and(|p| self.stop_orphans().contains(&p)) {
@@ -1657,6 +1682,8 @@ impl App {
         if self.is_creating() {
             self.info("Still creating the previous worktree…");
         } else if let Some(repo) = self.selected_repo() {
+            // A note about an earlier draft is stale once it's open.
+            self.info("");
             self.mode = Mode::NewWorktree {
                 repo,
                 input: TextInput::new(std::mem::take(&mut self.draft)),
@@ -1763,6 +1790,7 @@ impl App {
         self.mode = mode;
         self.confirm_opened = Instant::now();
         self.too_soon = None;
+        self.popup_changed = false;
     }
 
     /// What `key` does in the open confirmation popup, whose own keys are
@@ -2977,6 +3005,12 @@ mod tests {
         assert_eq!(app.status.text, "Prompt kept as a draft for the next n");
         app.on_key(key(KeyCode::Char('n')));
         assert_eq!(input(&app), "hi");
+        // Emptied and cancelled: nothing is kept, nor said to be.
+        assert_eq!(app.status.text, "");
+        app.on_key(ctrl('u'));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.status.text, "");
+        assert_eq!(app.draft, "");
     }
 
     #[test]
@@ -4701,6 +4735,28 @@ mod tests {
         std::fs::write(a.join("out/2"), "x").unwrap();
         git::remove_worktree(&root, &wt.path, Some(listed)).unwrap();
         assert!(!a.exists());
+    }
+
+    #[test]
+    fn a_popup_that_changes_while_open_waits_again() {
+        let tmp = TempDir::new("popchange");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        std::fs::write(a.join("one.txt"), "x").unwrap();
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::from_millis(300);
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        std::thread::sleep(Duration::from_millis(350));
+        // Claude's turn ends having added a file; the re-read lands.
+        std::fs::write(a.join("two.txt"), "x").unwrap();
+        app.request_reload();
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        assert!(screen(&mut app).contains("changed since it opened"));
+        app.on_key(key(KeyCode::Char('f')));
+        assert!(a.exists(), "f meant for 1 file mustn't take 2");
+        assert_eq!(app.too_soon, Some('f'));
     }
 
     #[test]
