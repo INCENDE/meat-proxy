@@ -181,7 +181,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             if let Some(branch) = &w.branch {
                 lines.push(Line::from(format!("Branch {branch} is kept.")));
             }
-            if w.changed.is_none() && !w.prunable {
+            if w.unreadable() {
                 lines.push(Line::styled(
                     "⚠ Its changes couldn't be read; git refuses to lose any.",
                     Style::new().yellow(),
@@ -226,9 +226,10 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             push_too_soon(&mut lines, app);
             // Must match the keys accepted in `App::on_key`.
             let (verb, force) = (w.remove_verb(), w.force_action());
-            let hint: &[(&str, &str)] = if w.needs_force() {
+            let unreadable = w.unreadable();
+            let hint: &[(&str, &str)] = if w.needs_force() && !unreadable {
                 &[("f", &force), CANCEL]
-            } else if error.is_some() {
+            } else if error.is_some() && !unreadable {
                 &[("y", verb), ("f", &force), CANCEL]
             } else {
                 &[("y", verb), CANCEL]
@@ -585,7 +586,8 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
                 let spans = vec![
                     icon,
                     Span::raw(" "),
-                    Span::raw(ellipsize_end(&label, label_room)),
+                    // The end often tells names apart (a "-2" suffix).
+                    Span::raw(ellipsize_middle(&label, label_room)),
                     Span::styled(suffix, Style::new().dim()),
                 ];
                 ListItem::new(Line::from(spans))
@@ -1074,6 +1076,25 @@ fn ellipsize_end(s: &str, max: usize) -> String {
     out
 }
 
+/// Cut `s` to at most `max` columns, keeping its start and end around a
+/// "…" if shortened.
+fn ellipsize_middle(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    // Enough of the end for a "-2", most of the room for the start.
+    let tail = ((max - 1) / 3).min(6);
+    let end: String = take_width(s.graphemes(true).rev(), tail)
+        .graphemes(true)
+        .rev()
+        .collect();
+    let head = take_width(s.graphemes(true), max - 1 - end.width());
+    format!("{head}…{end}")
+}
+
 /// Cut `s` to at most `max` columns, keeping its end and starting with
 /// "…" if shortened. Used for paths, whose last part is the useful one.
 fn ellipsize_start(s: &str, max: usize) -> String {
@@ -1356,6 +1377,11 @@ mod tests {
 
     #[test]
     fn ellipsizes() {
+        assert_eq!(
+            ellipsize_middle("tidy-footer-links-2", 17),
+            "tidy-footer…nks-2"
+        );
+        assert_eq!(ellipsize_middle("short", 17), "short");
         // ⚠️ (with its variation selector) takes two columns, and is
         // never split.
         assert_eq!(ellipsize_end("a⚠️⚠️b", 4), "a⚠️…");
@@ -1794,7 +1820,7 @@ mod tests {
         let rows = render(&mut app, 100, 20);
         assert!(rows[2].contains("◆ repo +3"), "{}", rows[2]);
         // Prunable isn't the error mark, and says what's wrong.
-        assert!(rows[3].contains("⊘ a-rath"), "{}", rows[3]);
+        assert!(rows[3].contains("⊘ a-ra…me missing"), "{}", rows[3]);
         assert!(rows[3].contains(" missing"), "{}", rows[3]);
         // Compact: no +N, but the main worktree's shape still shows it.
         let rows = render(&mut app, 40, 12);
@@ -2253,7 +2279,7 @@ mod tests {
         assert!(rows[0].contains("name ─"), "{}", rows[0]);
         assert!(rows[0].ends_with("─ ◉ ready ╮"), "{}", rows[0]);
         // A wide name is cut with "…", keeping the gutter.
-        assert!(rows[2].contains("◉ 日本語の長いブ… ┃"), "{}", rows[2]);
+        assert!(rows[2].contains("◉ 日本語の長…です ┃"), "{}", rows[2]);
         // With the room, the topic shows whole.
         let rows = render(&mut app, 120, 20);
         assert!(rows[0].contains("name · 日本語のタイトル ─"), "{}", rows[0]);

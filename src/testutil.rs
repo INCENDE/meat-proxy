@@ -38,6 +38,8 @@ pub fn git(dir: &Path, args: &[&str]) {
         .arg("-C")
         .arg(dir)
         .args(["-c", "user.name=test", "-c", "user.email=test@example.com"])
+        // Never the user's signing setup: it may need an agent or a key.
+        .args(["-c", "commit.gpgsign=false", "-c", "tag.gpgsign=false"])
         .args(args)
         .output()
         .expect("git runs");

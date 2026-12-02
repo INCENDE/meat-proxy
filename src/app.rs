@@ -365,6 +365,8 @@ pub struct App {
     /// An unsent prompt (cancelled, or whose creation failed), restored on
     /// the next `n`.
     draft: String,
+    /// A turn just ended; `report` re-reads git once it's done with `s`.
+    reload_after_turn: bool,
     /// When the open confirmation popup opened, and how long it ignores
     /// its confirming keys (`CONFIRM_GUARD`; zero in tests).
     confirm_opened: Instant,
@@ -463,6 +465,7 @@ impl App {
             return_to_pane: false,
             next_session_id: 1,
             draft: String::new(),
+            reload_after_turn: false,
             confirm_opened: Instant::now(),
             confirm_guard: Duration::ZERO,
             too_soon: None,
@@ -1154,6 +1157,9 @@ impl App {
             Change::Started => self.notifier.cancel(id),
             Change::Finished(outcome) => {
                 s.unseen = !watched;
+                // Its turn likely changed files or commits: re-read git so
+                // the +N, icons and details catch up.
+                self.reload_after_turn = true;
                 let kind = match outcome {
                     Outcome::Done => notify::Kind::Done,
                     Outcome::Error => notify::Kind::Error,
@@ -1179,6 +1185,9 @@ impl App {
                     self.notifier.push(n, now + notify::HOLD);
                 }
             }
+        }
+        if std::mem::take(&mut self.reload_after_turn) {
+            self.request_reload();
         }
         match note {
             Some((text, true)) => self.error(text),
@@ -1881,8 +1890,16 @@ impl App {
                 // `f` is offered; otherwise `f` is a fallback after a
                 // failed `y`.
                 let wt = &self.repos[r].worktrees[w];
-                let force = wt.needs_force();
-                let keys = if force || failed { "yf" } else { "y" };
+                // Unless git can't list its changes: f couldn't say
+                // what it loses, so only y (which git guards) is offered.
+                let force = wt.needs_force() && !wt.unreadable();
+                let keys = if wt.unreadable() {
+                    "y"
+                } else if force || failed {
+                    "yf"
+                } else {
+                    "y"
+                };
                 match self.answer(&key, keys) {
                     Answer::TooSoon(c) => self.too_soon = Some(c),
                     // `y` is the reflex key: explain rather than cancel.
@@ -1954,6 +1971,9 @@ impl App {
                         std::mem::replace(&mut self.mode, Mode::Normal)
                     {
                         self.draft = input.into_text();
+                        if !self.draft.trim().is_empty() {
+                            self.info("Prompt kept as a draft for the next n");
+                        }
                     }
                 }
                 // Only the prompt is multi-line. ⇧⏎ needs the kitty keyboard
@@ -2954,6 +2974,7 @@ mod tests {
         assert!(matches!(app.on_key(ctrl('c')), Action::None));
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.draft, "hi");
+        assert_eq!(app.status.text, "Prompt kept as a draft for the next n");
         app.on_key(key(KeyCode::Char('n')));
         assert_eq!(input(&app), "hi");
     }
@@ -3838,6 +3859,15 @@ mod tests {
         let sent = text(app.take_notification(t + SETTLE));
         assert_eq!(sent, "\x1b]777;notify;Claude · repo;Finished its turn\x07");
         assert_eq!(app.take_notification(t + SETTLE * 2), None, "once");
+    }
+
+    #[test]
+    fn a_finished_turn_re_reads_git() {
+        let (mut app, other, _, _) = background_turn();
+        app.reload = true;
+        assert!(!app.reloading);
+        hook(&mut app, other, HookKind::Stop, "");
+        assert!(app.reloading, "the +N and icons catch up with the turn");
     }
 
     #[test]

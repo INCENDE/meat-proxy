@@ -4,6 +4,7 @@ use anyhow::Result;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::path::{Path, PathBuf};
 
+#[cfg(not(test))]
 fn config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME")
         && !dir.is_empty()
@@ -12,6 +13,12 @@ fn config_dir() -> PathBuf {
     }
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
     PathBuf::from(home).join(".config").join("meat-proxy")
+}
+
+/// Tests untrack and add repos: never the user's list.
+#[cfg(test)]
+fn config_dir() -> PathBuf {
+    std::env::temp_dir().join(format!("meat-proxy-test-config-{}", std::process::id()))
 }
 
 fn repos_file() -> PathBuf {

@@ -36,6 +36,12 @@ impl Worktree {
         self.changed.is_some_and(|n| n > 0)
     }
 
+    /// Its folder is there but git couldn't list its changes, so `f`
+    /// can't name what it would lose and isn't offered.
+    pub fn unreadable(&self) -> bool {
+        self.changed.is_none() && !self.prunable
+    }
+
     /// Its changes in words: files, and untracked folders (whose files
     /// git doesn't count one by one).
     pub fn changes_text(&self) -> String {
