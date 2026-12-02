@@ -17,6 +17,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
+use unicode_segmentation::UnicodeSegmentation;
 
 pub struct Repo {
     pub root: PathBuf,
@@ -1371,7 +1372,7 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let chars = text.chars().count();
+        let chars = text.graphemes(true).count();
         self.clipboard_out
             .push(base64(text.as_bytes()).into_bytes());
         self.info(format!("Copied {}", count(chars, "character")));
@@ -3005,7 +3006,11 @@ mod tests {
         app.list.select(Some(1));
         app.set_focus(Focus::Pane);
         app.on_key(alt('k'));
-        assert_eq!(app.list.selected(), Some(3), "round to b, not the repository");
+        assert_eq!(
+            app.list.selected(),
+            Some(3),
+            "round to b, not the repository"
+        );
         assert_eq!(app.focus, Focus::Pane);
     }
 
