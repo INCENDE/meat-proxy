@@ -97,7 +97,7 @@ fn main() -> Result<()> {
              Tracks the git repository you launch it from plus any paths given.\n\
              Repos are remembered in ~/.config/meat-proxy/repos.\n\n\
              Claude runs in the right pane, one session per worktree. Ctrl-\\ moves\n\
-             the keyboard between the sidebar and Claude; ? lists the keys.\n\n\
+             the keyboard between the sidebar and Claude; ? lists the keys and icons.\n\n\
              Env:\n  \
              MEAT_PROXY_LAUNCH=ghostty     Enter opens a Ghostty window instead of the pane\n  \
              MEAT_PROXY_FOCUS_KEY=KEY      sidebar/pane switch: ctrl-\\ (default), ctrl-], ctrl-^,\n                                \
@@ -258,7 +258,10 @@ fn shutdown(terminal: &mut Term, app: &mut App, rx: &mpsc::Receiver<AppEvent>) -
     }
     // The Quit popup has been answered.
     app.mode = app::Mode::Normal;
-    app.info(format!("Stopping {} Claude session(s)…", waiting.len()));
+    app.info(format!(
+        "Stopping {}…",
+        app::count(waiting.len(), "Claude session")
+    ));
     terminal.draw(|f| ui::draw(f, app))?;
     for s in app.sessions.values_mut() {
         s.hangup();
