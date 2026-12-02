@@ -76,7 +76,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `a`                    | add a repository by path                                 |
 | `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
-| `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs (on short screens it names the sections it left out) |
+| `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created) |
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
@@ -217,9 +217,19 @@ through tmux. Set `MEAT_PROXY_NOTIFY=off` to turn them off.
 - **Click a sidebar row** to select it.
 - **Turn the wheel** over the pane to scroll (see [Scrolling](#scrolling)).
 
+Claude Code's fullscreen renderer (`/tui fullscreen`, or `"tui":
+"fullscreen"` in Claude's settings) reads the mouse itself. While it does,
+the pane passes the mouse on to Claude, as a terminal of its own would: the
+wheel scrolls Claude's transcript, a drag selects text with Claude's own
+selection (Claude copies it and says how much), and clicks reach what Claude
+makes clickable, such as "Jump to bottom". A drag that leaves the pane still
+belongs to Claude until you release the button. Clicking the pane still
+gives it the keyboard.
+
 ### Scrolling
 
-Each session keeps 10,000 lines of history. To scroll the Claude pane:
+With Claude Code's classic renderer, each session keeps 10,000 lines of
+history. To scroll the Claude pane:
 
 - Turn the mouse wheel over the pane.
 - In the pane, press `Shift-PgUp` / `Shift-PgDn`. `Shift-Home` goes to the
@@ -229,6 +239,12 @@ Each session keeps 10,000 lines of history. To scroll the Claude pane:
 While scrolled back, a scrollbar shows on the pane's right edge and the
 bottom border shows how many lines back you are. Typing or pasting into
 Claude returns to the live screen.
+
+Claude Code's fullscreen renderer keeps the transcript itself, so there is
+no history in the pane. The same keys and the wheel then scroll Claude's
+own view: `Shift-PgUp` / `Shift-PgDn` (and `PgUp` / `PgDn` in the sidebar)
+reach Claude as `PgUp` / `PgDn`, and `Shift-Home` / `Shift-End` as
+`Ctrl-Home` / `Ctrl-End`.
 
 ### Option keys
 

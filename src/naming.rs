@@ -33,7 +33,14 @@ fn ask_claude(prompt: &str, repo: &Path) -> Option<String> {
          summarising the following coding task. Reply with ONLY the branch name.\n\nTask:\n{prompt}"
     );
     let mut child = Command::new(crate::claude::claude_bin())
-        .args(["-p", "--model", "haiku", &instruction])
+        // Unsaved, so it isn't a conversation `--continue` could pick.
+        .args([
+            "-p",
+            "--no-session-persistence",
+            "--model",
+            "haiku",
+            &instruction,
+        ])
         .current_dir(repo)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

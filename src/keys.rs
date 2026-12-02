@@ -4,7 +4,10 @@
 //! gets an answer to its kitty keyboard query, so it reads legacy encodings,
 //! and that is what `encode` produces whatever the outer terminal reports.
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{
+    KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use tui_term::vt100::MouseProtocolEncoding;
 
 /// The bytes for `key`, or `None` for keys a legacy terminal can't send
 /// (media keys, bare modifiers, F13+, …). `app_cursor` is DECCKM
@@ -112,6 +115,61 @@ pub fn paste_bytes(text: &str, bracketed: bool) -> Vec<u8> {
         out.extend_from_slice(b"\x1b[201~");
     }
     out
+}
+
+/// The bytes for a mouse event at the 0-based cell (`col`, `row`) of the
+/// pane, in the encoding the program asked for, or `None` for events no
+/// terminal reports (a release of no button). The older encodings can't
+/// name a cell past 223 (UTF-8: 1983), so events beyond land on the last
+/// one they can.
+pub fn mouse(
+    event: &MouseEvent,
+    col: u16,
+    row: u16,
+    encoding: MouseProtocolEncoding,
+) -> Option<Vec<u8>> {
+    let button = |b: MouseButton| match b {
+        MouseButton::Left => 0,
+        MouseButton::Middle => 1,
+        MouseButton::Right => 2,
+    };
+    let (code, release): (u32, bool) = match event.kind {
+        MouseEventKind::Down(b) => (button(b), false),
+        MouseEventKind::Up(b) => (button(b), true),
+        MouseEventKind::Drag(b) => (32 + button(b), false),
+        MouseEventKind::Moved => (32 + 3, false),
+        MouseEventKind::ScrollUp => (64, false),
+        MouseEventKind::ScrollDown => (65, false),
+        MouseEventKind::ScrollLeft => (66, false),
+        MouseEventKind::ScrollRight => (67, false),
+    };
+    let mods = event.modifiers;
+    let code = code
+        + 4 * u32::from(mods.contains(KeyModifiers::SHIFT))
+        + 8 * u32::from(mods.contains(KeyModifiers::ALT))
+        + 16 * u32::from(mods.contains(KeyModifiers::CONTROL));
+    let (x, y) = (u32::from(col) + 1, u32::from(row) + 1);
+    if encoding == MouseProtocolEncoding::Sgr {
+        let end = if release { 'm' } else { 'M' };
+        return Some(format!("\x1b[<{code};{x};{y}{end}").into_bytes());
+    }
+    // The older encodings say only that some button was released.
+    let code = if release { code & !3 | 3 } else { code };
+    // Each value as one character, 32 + value: a byte, or a UTF-8
+    // character.
+    let utf8 = encoding == MouseProtocolEncoding::Utf8;
+    let max = if utf8 { 2015 - 32 } else { 255 - 32 };
+    let mut out = b"\x1b[M".to_vec();
+    for v in [code, x.min(max), y.min(max)] {
+        let v = 32 + v;
+        if utf8 {
+            let c = char::from_u32(v).expect("below the surrogates");
+            out.extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
+        } else {
+            out.push(v as u8);
+        }
+    }
+    Some(out)
 }
 
 #[cfg(test)]
@@ -234,6 +292,44 @@ mod tests {
         assert_eq!(enc_b(KeyCode::Backspace, C), [0x08]);
         assert_eq!(enc(KeyCode::CapsLock, N), None);
         assert_eq!(enc(KeyCode::Char('.'), C), None);
+    }
+
+    #[test]
+    fn mouse_encodings() {
+        use MouseProtocolEncoding::*;
+        let m = |kind, modifiers| MouseEvent {
+            kind,
+            column: 0,
+            row: 0,
+            modifiers,
+        };
+        let left = MouseButton::Left;
+        let enc = |kind, mods, col, row, e| mouse(&m(kind, mods), col, row, e).unwrap();
+        let up = MouseEventKind::ScrollUp;
+        assert_eq!(enc(up, N, 0, 0, Sgr), b"\x1b[<64;1;1M");
+        assert_eq!(
+            enc(MouseEventKind::ScrollDown, N, 9, 4, Sgr),
+            b"\x1b[<65;10;5M"
+        );
+        assert_eq!(
+            enc(MouseEventKind::Down(left), N, 2, 3, Sgr),
+            b"\x1b[<0;3;4M"
+        );
+        assert_eq!(
+            enc(MouseEventKind::Drag(left), N, 2, 3, Sgr),
+            b"\x1b[<32;3;4M"
+        );
+        assert_eq!(enc(MouseEventKind::Moved, N, 2, 3, Sgr), b"\x1b[<35;3;4M");
+        let right_up = MouseEventKind::Up(MouseButton::Right);
+        assert_eq!(enc(right_up, N, 2, 3, Sgr), b"\x1b[<2;3;4m");
+        assert_eq!(enc(right_up, N, 2, 3, Default), b"\x1b[M##$");
+        assert_eq!(
+            enc(MouseEventKind::Down(left), S | C, 0, 0, Sgr),
+            b"\x1b[<20;1;1M"
+        );
+        assert_eq!(enc(up, N, 0, 1, Default), b"\x1b[M`!\"");
+        assert_eq!(enc(up, N, 300, 0, Default), b"\x1b[M`\xff!");
+        assert_eq!(enc(up, N, 300, 0, Utf8), "\x1b[M`\u{14d}!".as_bytes());
     }
 
     #[test]

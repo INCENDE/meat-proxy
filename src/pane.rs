@@ -9,6 +9,7 @@ use crate::event::AppEvent;
 use crate::hook::HookKind;
 use crate::keys;
 use portable_pty::CommandBuilder;
+use ratatui::crossterm::event::{MouseEvent, MouseEventKind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::mpsc;
@@ -788,6 +789,47 @@ impl PaneSession {
                 self.attention = false;
                 None
             }
+        }
+    }
+
+    /// Whether Claude scrolls its own view. Its fullscreen renderer draws on
+    /// the alternate screen, which keeps no history here, so scrolling has
+    /// to be asked of Claude.
+    pub fn scrolls_itself(&self) -> bool {
+        self.is_running() && self.lock().screen().alternate_screen()
+    }
+
+    /// Whether Claude reads the mouse (its fullscreen renderer does): then
+    /// mouse events over the pane are Claude's, as in a terminal of its own.
+    pub fn reads_mouse(&self) -> bool {
+        self.is_running()
+            && self.lock().screen().mouse_protocol_mode() != vt100::MouseProtocolMode::None
+    }
+
+    /// Pass a mouse event at the pane's 0-based cell (`col`, `row`) to
+    /// Claude, if the kind of reporting it asked for includes it.
+    pub fn send_mouse(&self, event: &MouseEvent, col: u16, row: u16) {
+        use vt100::MouseProtocolMode as Mode;
+        let (mode, encoding) = {
+            let p = self.lock();
+            let screen = p.screen();
+            (
+                screen.mouse_protocol_mode(),
+                screen.mouse_protocol_encoding(),
+            )
+        };
+        let wanted = match event.kind {
+            MouseEventKind::Down(_)
+            | MouseEventKind::ScrollUp
+            | MouseEventKind::ScrollDown
+            | MouseEventKind::ScrollLeft
+            | MouseEventKind::ScrollRight => mode != Mode::None,
+            MouseEventKind::Up(_) => !matches!(mode, Mode::None | Mode::Press),
+            MouseEventKind::Drag(_) => matches!(mode, Mode::ButtonMotion | Mode::AnyMotion),
+            MouseEventKind::Moved => mode == Mode::AnyMotion,
+        };
+        if wanted && let Some(bytes) = keys::mouse(event, col, row, encoding) {
+            self.send(bytes);
         }
     }
 
