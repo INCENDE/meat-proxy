@@ -39,7 +39,9 @@ impl Repo {
         match git::list_worktrees(&root) {
             Ok(mut worktrees) => {
                 for wt in worktrees.iter_mut().filter(|wt| !wt.prunable) {
-                    wt.changed = git::changed_files(&wt.path).ok();
+                    let changes = git::changes(&wt.path).ok();
+                    wt.changed = changes.as_ref().map(Vec::len);
+                    wt.changes = changes.unwrap_or_default();
                 }
                 Repo {
                     root,
@@ -215,6 +217,14 @@ pub struct Status {
     /// The worktree whose session it's about, so it can go once that
     /// session is restarted.
     pub about: Option<PathBuf>,
+}
+
+/// Whether `a` and `b` are the same folder, however they're spelled.
+fn same_dir(a: &Path, b: &Path) -> bool {
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => a == b,
+    }
 }
 
 /// What keys that need a repository say when there's none.
@@ -1569,7 +1579,7 @@ impl App {
                 let done_msg = if unmoved {
                     format!("Created {name}")
                 } else {
-                    format!("Claude started in {name} (select it and press ⏎)")
+                    format!("Claude started in {name}")
                 };
                 match done.warning {
                     // Not about the session, which starting it would clear.
@@ -1577,7 +1587,7 @@ impl App {
                         "{done_msg}, but git (or its hook) failed: {warning}"
                     )),
                     None if unmoved => self.info(done_msg),
-                    None => self.info(format!("Claude started in {name} · select it and press ⏎")),
+                    None => self.info(format!("{done_msg} · select it and press ⏎")),
                 }
                 Action::StartPane {
                     path,
@@ -1895,10 +1905,7 @@ impl App {
                     }
                     // f loses what the popup lists, and nothing new.
                     Answer::Confirm('f') => {
-                        let losing = git::Losing {
-                            changes: wt.is_dirty(),
-                            commits: wt.unkept,
-                        };
+                        let losing = wt.losing();
                         self.remove_worktree(&path, Some(losing));
                     }
                     Answer::Confirm(_) => self.remove_worktree(&path, None),
@@ -2083,11 +2090,12 @@ impl App {
         let tx = self.events.clone();
         std::thread::spawn(move || {
             let result = git::remove_worktree(&root, &path, force);
-            // The `<repo>.worktrees` folder meat-proxy made goes with its
-            // last worktree (`remove_dir` leaves one that isn't empty).
+            // The folder meat-proxy makes its worktrees in goes with the
+            // last one (`remove_dir` leaves one that isn't empty).
+            let ours = config::worktree_path(&root, "x");
             if result.is_ok()
                 && let Some(parent) = path.parent()
-                && parent.extension().is_some_and(|e| e == "worktrees")
+                && ours.parent().is_some_and(|ours| same_dir(ours, parent))
             {
                 let _ = std::fs::remove_dir(parent);
             }
@@ -2170,7 +2178,7 @@ impl App {
                 } else if e.downcast_ref::<git::NewChanges>().is_some()
                     || msg.contains("contains modified or untracked files")
                 {
-                    "Git refused: it has uncommitted changes now.".into()
+                    "It has new uncommitted changes.".into()
                 } else {
                     msg.replace(&*path.to_string_lossy(), &name)
                 };
@@ -2695,6 +2703,7 @@ mod tests {
             locked: false,
             prunable: false,
             changed: Some(2),
+            changes: vec![],
             unkept: false,
         });
         app.mode = Mode::ConfirmRemove {
@@ -2731,6 +2740,7 @@ mod tests {
             locked: false,
             prunable: false,
             changed: Some(0),
+            changes: vec![],
             unkept: false,
         }
     }
@@ -4477,7 +4487,8 @@ mod tests {
         let path = app.selected_path().unwrap();
         let result = git::remove_worktree(&root, &path, None);
         assert!(result.unwrap_err().downcast_ref::<git::Unkept>().is_some());
-        git::remove_worktree(&root, &path, Some(git::Losing::ALL)).unwrap();
+        let losing = app.repos[0].worktrees[1].losing();
+        git::remove_worktree(&root, &path, Some(losing)).unwrap();
     }
 
     #[test]
@@ -4576,11 +4587,19 @@ mod tests {
         let only_the_lock = git::Losing::default();
         let result = git::remove_worktree(&root, &path, Some(only_the_lock));
         assert!(result.unwrap_err().downcast_ref::<git::Unkept>().is_some());
-        let commits_too = git::Losing {
-            commits: true,
-            ..only_the_lock
+        let head = String::from_utf8(
+            std::process::Command::new("git")
+                .args(["-C", d.to_str().unwrap(), "rev-parse", "--short=8", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap();
+        let that_commit = git::Losing {
+            head: Some(head.trim().to_string()),
+            ..Default::default()
         };
-        let result = git::remove_worktree(&root, &path, Some(commits_too));
+        let result = git::remove_worktree(&root, &path, Some(that_commit.clone()));
         assert!(
             result
                 .as_ref()
@@ -4597,6 +4616,23 @@ mod tests {
             shown.contains("f discard changes and commits & remove"),
             "{shown}"
         );
+        // Then yet another commit, and another file: what it lists now
+        // doesn't cover them either.
+        let listed = app.repos[0].worktrees[1].losing();
+        run_git(&d, &["commit", "-q", "--allow-empty", "-m", "later"]);
+        let result = git::remove_worktree(&root, &path, Some(listed.clone()));
+        assert!(result.unwrap_err().downcast_ref::<git::Unkept>().is_some());
+        run_git(&d, &["reset", "-q", "--soft", "HEAD~1"]);
+        std::fs::write(d.join("newer.txt"), "x").unwrap();
+        let result = git::remove_worktree(&root, &path, Some(listed.clone()));
+        assert!(
+            result
+                .unwrap_err()
+                .downcast_ref::<git::NewChanges>()
+                .is_some()
+        );
+        std::fs::remove_file(d.join("newer.txt")).unwrap();
+        // As listed, f removes it.
         app.on_key(key(KeyCode::Char('f')));
         assert!(matches!(
             app.mode,
@@ -4620,7 +4656,7 @@ mod tests {
             git::remove_worktree(&root, &a, None).is_err(),
             "y is refused"
         );
-        git::remove_worktree(&root, &a, Some(git::Losing::ALL)).unwrap();
+        git::remove_worktree(&root, &a, Some(git::Losing::default())).unwrap();
         assert!(!a.exists());
     }
 
@@ -4666,8 +4702,9 @@ mod tests {
         );
         assert!(shown.contains("f lose its commits & remove"), "{shown}");
         assert!(!shown.contains("y remove"), "{shown}");
-        // With force it goes.
-        git::remove_worktree(&root, &path, Some(git::Losing::ALL)).unwrap();
+        // With f, losing what the popup lists, it goes.
+        let losing = app.repos[0].worktrees[1].losing();
+        git::remove_worktree(&root, &path, Some(losing)).unwrap();
         assert!(!d.exists());
     }
 

@@ -16,6 +16,8 @@ pub struct Worktree {
     pub prunable: bool,
     /// Number of changed files, filled in by the caller (`None` if unknown).
     pub changed: Option<usize>,
+    /// Those files, as `git status --porcelain` lines: what `f` loses.
+    pub changes: Vec<String>,
     /// Detached on a commit no branch or tag holds: removing the worktree
     /// loses its commits.
     pub unkept: bool,
@@ -56,6 +58,14 @@ impl Worktree {
     /// What removing it is called: a missing folder's row is cleaned up.
     pub fn remove_verb(&self) -> &'static str {
         if self.prunable { "clean up" } else { "remove" }
+    }
+
+    /// What its remove popup lists as lost, which is all `f` may lose.
+    pub fn losing(&self) -> Losing {
+        Losing {
+            changes: self.changes.clone(),
+            head: self.unkept.then(|| self.head.clone()),
+        }
     }
 
     /// What `f` does: what it loses, then the removal (which also gets
@@ -210,6 +220,7 @@ pub fn list_worktrees(repo: &Path) -> Result<Vec<Worktree>> {
                         locked: false,
                         prunable: false,
                         changed: None,
+                        changes: vec![],
                         unkept: false,
                     })
                 }
@@ -291,21 +302,14 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuses to lose commits only the worktree has ([`Unkept`]), or with
-/// `force` changes ([`NewChanges`]), unless `force` says they may go.
-/// What a forced removal was agreed to lose.
-#[derive(Debug, Clone, Copy, Default)]
+/// What a forced removal was agreed to lose: exactly what its popup
+/// listed, so nothing that turned up since goes with it.
+#[derive(Debug, Clone, Default)]
 pub struct Losing {
-    pub changes: bool,
-    pub commits: bool,
-}
-
-impl Losing {
-    #[cfg(test)]
-    pub const ALL: Losing = Losing {
-        changes: true,
-        commits: true,
-    };
+    /// `git status --porcelain` lines (status and path) of its changes.
+    pub changes: Vec<String>,
+    /// Its HEAD (short), when that's on no branch.
+    pub head: Option<String>,
 }
 
 /// A forced removal refused for uncommitted changes it wasn't agreed to
@@ -321,11 +325,14 @@ impl std::fmt::Display for NewChanges {
 
 impl std::error::Error for NewChanges {}
 
+/// Refuses to lose commits only the worktree has ([`Unkept`]), or with
+/// `force` changes ([`NewChanges`]), beyond those `force` agreed to.
 pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Result<()> {
     // Forced or not, it loses only what was agreed to, as of now: its
     // Claude may have committed or changed files since the last read.
+    let forced = force.is_some();
     let losing = force.unwrap_or_default();
-    if !losing.commits {
+    {
         let unkept = if path.exists() {
             head_unkept(path)
         } else {
@@ -335,17 +342,19 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Resul
                 .find(|w| w.path == path && w.unkept)
                 .map(|w| w.head)
         };
-        if let Some(head) = unkept {
+        if let Some(head) = unkept
+            && losing.head.as_ref() != Some(&head)
+        {
             return Err(Unkept(head).into());
         }
     }
     // Without force git refuses changes itself.
-    if force.is_some() && !losing.changes && path.exists() && changed_files(path)? > 0 {
+    if forced && path.exists() && changes(path)?.iter().any(|c| !losing.changes.contains(c)) {
         return Err(NewChanges.into());
     }
     let path = path.to_string_lossy();
     let mut args = vec!["worktree", "remove"];
-    if force.is_some() {
+    if forced {
         // Twice: once for changes, again for a lock.
         args.extend(["--force", "--force"]);
     }
@@ -354,15 +363,20 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: Option<Losing>) -> Resul
     Ok(())
 }
 
-/// Number of changed/untracked files in a worktree. Without optional
-/// locks, so it never takes `index.lock` (to write back refreshed stat
-/// info) under a Claude session running `git add` or `git commit` there.
-pub fn changed_files(path: &Path) -> Result<usize> {
-    Ok(
-        git(path, &["--no-optional-locks", "status", "--porcelain"])?
-            .lines()
-            .count(),
-    )
+/// A worktree's changed/untracked files, as `git status --porcelain`
+/// lines (status and path). Without optional locks, so it never takes
+/// `index.lock` (to write back refreshed stat info) under a Claude
+/// session running `git add` or `git commit` there.
+pub fn changes(path: &Path) -> Result<Vec<String>> {
+    // Each untracked file, not just its folder: one added to an untracked
+    // folder is a new change.
+    let args = [
+        "--no-optional-locks",
+        "status",
+        "--porcelain",
+        "--untracked-files=all",
+    ];
+    Ok(git(path, &args)?.lines().map(String::from).collect())
 }
 
 /// The prompt a worktree was created with is stored as the git branch
@@ -422,7 +436,7 @@ mod tests {
         drop(f);
         let index = root.join(".git/index");
         let before = std::fs::read(&index).unwrap();
-        assert_eq!(changed_files(&root).unwrap(), 0);
+        assert!(changes(&root).unwrap().is_empty());
         assert_eq!(std::fs::read(&index).unwrap(), before, "index rewritten");
     }
 

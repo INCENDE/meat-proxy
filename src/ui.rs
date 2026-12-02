@@ -944,7 +944,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                     &[(
                         "d",
                         if wt.unkept {
-                            "clean up: git forgets it; its commits on no branch are lost"
+                            "clean up: its commits on no branch are lost"
                         } else {
                             "clean up: git forgets the missing folder"
                         },
@@ -1420,6 +1420,7 @@ mod tests {
             locked: false,
             prunable: false,
             changed: Some(0),
+            changes: vec![],
             unkept: false,
         };
         let mut app = App::with_repos(vec![Repo {
