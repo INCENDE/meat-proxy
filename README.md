@@ -122,7 +122,9 @@ it), so use `Ctrl-X Ctrl-S` for send-now. Pastes are bracketed and stripped of
 escape characters.
 
 Sessions live per worktree and keep running when you select something else.
-meat-proxy reads each session's state from Claude's screen:
+meat-proxy learns each session's state from Claude Code hooks it adds to the
+session, with Claude's screen as the fallback (see [How statuses are
+read](#how-statuses-are-read)):
 
 | Sidebar badge | Pane header   | Meaning                                                        |
 | ------------- | ------------- | -------------------------------------------------------------- |
@@ -137,13 +139,70 @@ meat-proxy reads each session's state from Claude's screen:
 
 The `✓` and `✗` badges for a finished turn stay until you focus that
 session. The status bar also tells you when a session in the background is
-done, needs you or hits an error. A turn counts as finished once Claude's
-screen has stopped showing it working for 0.8 seconds. Error detection looks
-for "API Error" in the last lines of the screen, so it is best effort.
+done, needs you or hits an error, and a desktop notification can too (see
+[Notifications](#notifications)). With hooks, "done" and "error" show the
+moment Claude ends the turn, and they are exact. Without hooks, a turn counts
+as finished once Claude's screen has stopped showing it working for 0.8
+seconds, and an error is found by looking for "API Error" in the last lines
+of the screen, so both are best effort. Turns Claude starts by itself
+(scheduled wake-ups, loops, prompts the system adds) count as turns too, so a
+session can turn working and then done, and notify you, without you typing
+anything.
 Quitting stops all sessions; `Enter` later resumes with
 `--continue`. Claude's own copy (OSC 52) reaches your clipboard; the
 `Shift`-drag (or `Option`-drag, depending on the terminal) still gives the
 terminal's own selection, which spans the sidebar.
+
+### How statuses are read
+
+Each pane session is started as `claude --settings '<json>'`, which adds a few
+hooks for that session only. Your own settings files and the repo's are not
+touched, and your own hooks still run. Claude's `/hooks` menu shows these as
+coming from the command line. Each hook runs `meat-proxy --hook …`, which
+sends one line to a private socket in `$TMPDIR` and prints nothing. Quitting
+removes the socket's folder; closing the terminal window leaves it behind
+until meat-proxy next starts, which clears out folders left by earlier runs.
+
+With the hooks working:
+
+- A turn starts when Claude receives a prompt, and ends at once when Claude
+  finishes it (done) or stops on an API error (error). Errors in a subagent
+  don't end the turn, and "API Error" text on the screen is ignored.
+- "Needs you" comes from a permission request, from Claude's multiple-choice
+  questions, or from an MCP server asking for input. A question seen on the
+  screen also counts at once. It lasts until you answer: `Esc`, `Enter`, a
+  digit, `Ctrl-C` or a paste, then 0.8 seconds without the question (moving
+  through the choices with the arrows doesn't count). If Claude starts its
+  working spinner again more than 0.3 seconds after a permission request
+  (another hook allowed it, or you answered first), "needs you" is dropped.
+- The screen still covers what hooks don't report: working again after you
+  answer (0.8 seconds of spinner), a question you cancel with `Esc`, an
+  `Esc` interrupt (0.8 seconds each), and work with no prompt, such as
+  compaction (0.8 seconds). If a turn ends without its hook and without a
+  key from you, the screen decides after 3 seconds.
+- If the screen doesn't agree with a hook's "working" or "done" within 3
+  seconds, the screen wins.
+- When hooks are working, a turn that only the screen shows starts after 0.8
+  seconds rather than at once.
+
+Statuses come from the screen alone, as described above, in these cases:
+probably a folder Claude doesn't trust yet (not checked); `disableAllHooks`
+in your own settings, the project's (`.claude/settings.json`) or managed
+settings; managed settings that allow only managed hooks; `MEAT_PROXY_HOOKS=off`; and sessions opened in a
+Ghostty window, which meat-proxy doesn't track at all. If an older Claude
+version complains about the settings, set `MEAT_PROXY_HOOKS=off`.
+
+### Notifications
+
+meat-proxy sends a desktop notification when a session you aren't looking at
+(or any session, while the terminal window is in the background) finishes a
+turn, needs you, or hits an error. "Done" waits until Claude is really back at
+its prompt. Switching to a session cancels its pending notification.
+
+In Ghostty these become macOS notifications: macOS must allow Ghostty to send
+notifications, and Ghostty's `desktop-notifications` setting must be on (it
+is by default). They are sent as OSC 777 (OSC 9 in iTerm2), which doesn't get
+through tmux. Set `MEAT_PROXY_NOTIFY=off` to turn them off.
 
 ### Mouse
 
@@ -220,3 +279,5 @@ has it), `Esc` quickly followed by a letter reads as `⌥` + that letter.
 | `MEAT_PROXY_NAMER=slug`   | skip the `claude -p` call; name worktrees with a local heuristic       |
 | `MEAT_PROXY_WORKTREE_DIR` | put worktrees in `$DIR/<repo>/<name>` (default `<repo>/../<repo>.worktrees/<name>`) |
 | `MEAT_PROXY_CLAUDE`       | path to the `claude` binary (also used for naming)                     |
+| `MEAT_PROXY_NOTIFY`       | desktop notifications: `auto` (default: OSC 9 in iTerm2, OSC 777 elsewhere), `off`, `osc777`, `osc9` or `bell` (a plain bell) |
+| `MEAT_PROXY_HOOKS=off`    | don't add hooks to Claude sessions; read their state from the screen only (`off`, `0` or `none`; default `on`) |

@@ -3,8 +3,10 @@ mod claude;
 mod config;
 mod event;
 mod git;
+mod hook;
 mod keys;
 mod naming;
+mod notify;
 mod pane;
 #[cfg(test)]
 mod testutil;
@@ -16,9 +18,9 @@ use event::AppEvent;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{
-    self as term_event, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste,
-    EnableMouseCapture, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags,
-    PushKeyboardEnhancementFlags,
+    self as term_event, DisableBracketedPaste, DisableFocusChange, DisableMouseCapture,
+    EnableBracketedPaste, EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
@@ -50,6 +52,8 @@ fn enter() -> Result<()> {
         // For the wheel (scrolls the Claude pane), dragging (selects and
         // copies its text) and clicks on the sidebar.
         EnableMouseCapture,
+        // Whether the window is in the background, for notifications.
+        EnableFocusChange,
         cursor::Hide
     )?;
     // The kitty keyboard protocol (Ghostty has it) tells ⇧⏎ apart from ⏎.
@@ -73,6 +77,7 @@ fn leave() {
         stdout(),
         DisableBracketedPaste,
         DisableMouseCapture,
+        DisableFocusChange,
         LeaveAlternateScreen,
         cursor::Show
     );
@@ -80,6 +85,11 @@ fn leave() {
 
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Run by a Claude Code hook (see `hook`): before anything that writes
+    // files or touches the terminal.
+    if args.first().is_some_and(|a| a == "--hook") {
+        hook::run_client(&args[1..]);
+    }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
             "meat-proxy — worktree manager for Claude Code\n\n\
@@ -95,7 +105,11 @@ fn main() -> Result<()> {
              MEAT_PROXY_NAMER=slug         name worktrees locally instead of via `claude -p`\n  \
              MEAT_PROXY_WORKTREE_DIR=DIR   put worktrees in DIR/<repo>/<name>\n                                \
              (default: <repo>/../<repo>.worktrees/<name>)\n  \
-             MEAT_PROXY_CLAUDE=PATH        claude binary (default: claude)"
+             MEAT_PROXY_CLAUDE=PATH        claude binary (default: claude)\n  \
+             MEAT_PROXY_NOTIFY=HOW         desktop notifications: auto (default), off, osc777,\n                                \
+             osc9, bell\n  \
+             MEAT_PROXY_HOOKS=off          read Claude's state from its screen only, without\n                                \
+             Claude Code hooks"
         );
         return Ok(());
     }
@@ -120,6 +134,23 @@ fn main() -> Result<()> {
 fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
     let (tx, rx) = mpsc::channel::<AppEvent>();
     app.events = tx.clone();
+    let hooks_on = match hook::hooks_enabled(std::env::var("MEAT_PROXY_HOOKS").ok().as_deref()) {
+        Ok(on) => on,
+        Err(warning) => {
+            app.info(warning);
+            true
+        }
+    };
+    // Dropped (removing the socket) when this returns.
+    let hooks = hooks_on
+        .then(|| hook::HookServer::start(tx.clone()).ok())
+        .flatten();
+    if let Some(server) = &hooks
+        && let Ok(exe) = std::env::current_exe()
+        && exe.to_str().is_some()
+    {
+        app.set_hooks(exe, server.path().to_owned());
+    }
     // The only reader of terminal input from here on: nothing else may call
     // crossterm's `event::poll`/`read`, `supports_keyboard_enhancement` or
     // `cursor::position`, which share its global event source.
@@ -174,6 +205,13 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
             out.flush()?;
         }
 
+        // Desktop notifications, between frames: they change no cells.
+        if let Some(bytes) = app.take_notification(Instant::now()) {
+            let out = terminal.backend_mut();
+            out.write_all(&bytes)?;
+            out.flush()?;
+        }
+
         // Wait for something to happen, then take the whole burst so it
         // costs one frame.
         let timeout = if gated {
@@ -183,6 +221,10 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
         } else {
             Duration::from_secs(1)
         };
+        // Wake for a held notification.
+        let timeout = app.notifier.next_deadline().map_or(timeout, |d| {
+            timeout.min(d.saturating_duration_since(Instant::now()))
+        });
         let mut events = vec![];
         if let Ok(ev) = rx.recv_timeout(timeout) {
             events.push(ev);

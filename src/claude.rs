@@ -1,5 +1,7 @@
 //! Launching Claude Code in a worktree.
 
+use crate::hook;
+use crate::pane::SessionId;
 use anyhow::{Context, Result, ensure};
 use portable_pty::CommandBuilder;
 use std::path::{Path, PathBuf};
@@ -56,12 +58,29 @@ fn has_conversation(cwd: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Where a pane session's hooks report (see `hook`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct HookTarget {
+    /// This program, which the hooks run as `meat-proxy --hook …`.
+    pub exe: PathBuf,
+    pub sock: PathBuf,
+    pub id: SessionId,
+}
+
 /// The command for a Claude session in the pane. The child sees a plain
 /// xterm: variables naming the outer terminal are removed, or Claude might
-/// use features the pane's emulator lacks.
-pub fn pane_command(cwd: &Path, session: &Session) -> Result<CommandBuilder> {
+/// use features the pane's emulator lacks. With `hooks`, `--settings` adds
+/// the hooks that report its turns.
+pub fn pane_command(
+    cwd: &Path,
+    session: &Session,
+    hooks: Option<&HookTarget>,
+) -> Result<CommandBuilder> {
     ensure_dir(cwd)?;
     let mut cmd = CommandBuilder::new(claude_bin());
+    if let Some(json) = hooks.and_then(|h| hook::settings_json(&h.exe, &h.sock, h.id)) {
+        cmd.args(["--settings".to_string(), json]);
+    }
     cmd.args(session.args(cwd));
     cmd.cwd(cwd);
     cmd.env("TERM", "xterm-256color");
@@ -113,6 +132,44 @@ pub fn open_ghostty_window(cwd: &Path, session: &Session) -> Result<()> {
     Ok(())
 }
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::TempDir;
+
+    #[test]
+    fn pane_command_settings_arg() {
+        let tmp = TempDir::new("panecmd");
+        let target = HookTarget {
+            exe: PathBuf::from("/bin/meat-proxy"),
+            sock: PathBuf::from("/t/hooks.sock"),
+            id: 42,
+        };
+        let session = Session::New("p".into());
+        let cmd = pane_command(tmp.path(), &session, Some(&target)).unwrap();
+        let argv: Vec<String> = cmd
+            .get_argv()
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(argv.len(), 4, "{argv:?}");
+        assert_eq!(argv[0], claude_bin());
+        assert_eq!(argv[1], "--settings");
+        assert!(argv[2].starts_with("{\"hooks\":"), "{}", argv[2]);
+        assert!(
+            argv[2].contains("--hook '/t/hooks.sock' 42 Stop"),
+            "{}",
+            argv[2]
+        );
+        assert_eq!(argv[3], "p");
+
+        let cmd = pane_command(tmp.path(), &session, None).unwrap();
+        let argv: Vec<_> = cmd.get_argv().iter().collect();
+        assert_eq!(argv.len(), 2);
+        assert_eq!(argv[1], "p");
+    }
 }

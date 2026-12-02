@@ -1,9 +1,11 @@
 //! Application state and key handling.
 
-use crate::claude::{self, Session};
+use crate::claude::{self, HookTarget, Session};
 use crate::config::{FocusKey, expand_tilde, tilde};
 use crate::event::AppEvent;
-use crate::pane::{Activity, Change, Outcome, PaneSession, PtyEvent, SessionId, State};
+use crate::hook::HookEvent;
+use crate::notify::{self, Method, Note, Notifier, Verdict};
+use crate::pane::{Activity, Change, Outcome, PaneSession, PtyEvent, SETTLE, SessionId, State};
 use crate::{config, git, keys, naming};
 use ratatui::crossterm::event::{
     Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
@@ -228,7 +230,14 @@ pub enum Action {
 
 /// Starts a session's process: Claude in a PTY, or a fake in tests.
 type Spawner = Box<
-    dyn Fn(SessionId, &Path, &Session, (u16, u16), Sender<AppEvent>) -> anyhow::Result<PaneSession>,
+    dyn Fn(
+        SessionId,
+        &Path,
+        &Session,
+        (u16, u16),
+        Sender<AppEvent>,
+        Option<&HookTarget>,
+    ) -> anyhow::Result<PaneSession>,
 >;
 
 fn spawn_claude(
@@ -237,9 +246,23 @@ fn spawn_claude(
     session: &Session,
     size: (u16, u16),
     tx: Sender<AppEvent>,
+    hooks: Option<&HookTarget>,
 ) -> anyhow::Result<PaneSession> {
-    let cmd = claude::pane_command(path, session)?;
+    let cmd = claude::pane_command(path, session, hooks)?;
     PaneSession::spawn(id, path.to_path_buf(), cmd, size, tx)
+}
+
+/// Keys that can answer or cancel a question Claude asks: they end a
+/// "needs you" from a hook once the screen stops showing the question.
+/// Moving through a menu (arrows, Tab, pages) doesn't.
+fn counts_as_answer(key: &KeyEvent) -> bool {
+    let mods = key.modifiers;
+    match key.code {
+        KeyCode::Esc | KeyCode::Enter => true,
+        KeyCode::Char('c' | 'C') if mods.contains(KeyModifiers::CONTROL) => true,
+        KeyCode::Char('0'..='9') => !mods.intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
+        _ => false,
+    }
 }
 
 struct CreateResult {
@@ -310,6 +333,13 @@ pub struct App {
     /// Where background threads (reloads, sessions) send their events.
     pub events: Sender<AppEvent>,
     spawner: Spawner,
+    /// This program and the hook socket, when sessions get hooks.
+    hooks: Option<(PathBuf, PathBuf)>,
+    /// Desktop notifications waiting to go to the outer terminal.
+    pub notifier: Notifier,
+    /// The outer terminal's window has focus (true unless it reports
+    /// otherwise).
+    pub window_focused: bool,
 }
 
 impl App {
@@ -328,6 +358,11 @@ impl App {
         let mut app = Self::with_repos(roots.into_iter().map(Repo::load).collect());
         app.reload = true;
         app.confirm_guard = CONFIRM_GUARD;
+        let (method, warning) = notify::method_from_env();
+        app.notifier.method = method;
+        if let Some(w) = warning {
+            app.info(w);
+        }
         match config::focus_key_from_env() {
             Ok((key, warning)) => {
                 app.focus_key = key;
@@ -379,10 +414,19 @@ impl App {
             loaded_at: Some(Instant::now()),
             events: mpsc::channel().0,
             spawner: Box::new(spawn_claude),
+            hooks: None,
+            notifier: Notifier::new(Method::Off),
+            window_focused: true,
         };
         app.rebuild_rows();
         app.list.select((!app.rows.is_empty()).then_some(0));
         app
+    }
+
+    /// Start pane sessions with hooks that run `exe --hook` and report
+    /// to `sock`.
+    pub fn set_hooks(&mut self, exe: PathBuf, sock: PathBuf) {
+        self.hooks = Some((exe, sock));
     }
 
     pub fn info(&mut self, text: impl Into<String>) {
@@ -546,6 +590,8 @@ impl App {
             if focus == Focus::Pane {
                 s.attention = false;
                 s.unseen = false;
+                let id = s.id;
+                self.notifier.cancel(id);
             }
         }
         if focus == Focus::Sidebar {
@@ -713,9 +759,21 @@ impl App {
                 self.on_mouse(m);
                 Action::None
             }
+            AppEvent::Term(Event::FocusGained) => {
+                self.on_window_focus(true);
+                Action::None
+            }
+            AppEvent::Term(Event::FocusLost) => {
+                self.on_window_focus(false);
+                Action::None
+            }
             AppEvent::Term(_) => Action::None,
             AppEvent::Pty(ev) => {
                 self.on_pty(ev);
+                Action::None
+            }
+            AppEvent::Hook(ev) => {
+                self.on_hook(ev);
                 Action::None
             }
             AppEvent::Reload(loaded) => {
@@ -771,7 +829,19 @@ impl App {
         let size = self.pane_size.unwrap_or((24, 80));
         let id = self.next_session_id;
         self.next_session_id += 1;
-        let spawned = (self.spawner)(id, &path, &session, size, self.events.clone());
+        let target = self.hooks.as_ref().map(|(exe, sock)| HookTarget {
+            exe: exe.clone(),
+            sock: sock.clone(),
+            id,
+        });
+        let spawned = (self.spawner)(
+            id,
+            &path,
+            &session,
+            size,
+            self.events.clone(),
+            target.as_ref(),
+        );
         match spawned {
             Ok(mut s) => {
                 s.attention = !focus;
@@ -795,6 +865,7 @@ impl App {
     pub fn on_pty(&mut self, ev: PtyEvent) {
         let shown = self.shown_session().map(|s| s.id);
         let focused = self.focus == Focus::Pane;
+        let window_focused = self.window_focused;
         match ev {
             PtyEvent::Output(id) => {
                 let Some(s) = self.sessions.values_mut().find(|s| s.id == id) else {
@@ -812,10 +883,17 @@ impl App {
                 // Claude rings when it finishes a turn too: a finished
                 // turn not yet looked at says more than the bell (and one
                 // that settles later clears it, see `PaneSession::settle`).
-                let rang = (bell && !(is_shown && focused) && !(s.unseen && !s.working()))
-                    .then(|| path_name(&s.path));
+                let watched = is_shown && focused && window_focused;
+                let rang =
+                    (bell && !watched && !(s.unseen && !s.working())).then(|| path_name(&s.path));
                 if rang.is_some() {
                     s.attention = true;
+                    // With hooks a bell never notifies: they say more.
+                    if !s.hooks_live() && !is_visible(window_focused, shown, id) {
+                        let now = Instant::now();
+                        let note = Self::note(&self.repos, s, notify::Kind::NeedsYou, None);
+                        self.notifier.push(note, now + SETTLE + notify::HOLD);
+                    }
                 }
                 if let Some(data) = clipboard
                     && is_shown
@@ -864,46 +942,163 @@ impl App {
     }
 
     /// Settle each session's activity from its screen as of `now`, and
-    /// report turns that finish or ask something while the user looks
-    /// elsewhere (and every turn that ends on an error). Called on output
-    /// and from `poll`, as a turn's end may print nothing more.
+    /// report what changed. Called on output and from `poll`, as a turn's
+    /// end may print nothing more.
     pub fn settle_sessions(&mut self, now: Instant) {
-        let shown = self.shown_session().map(|s| s.id);
-        let focused = self.focus == Focus::Pane;
-        let mut notes = vec![];
-        for s in self.sessions.values_mut() {
-            let Some(change) = s.settle(now) else {
-                continue;
-            };
-            let watched = shown == Some(s.id) && focused;
-            let name = path_name(&s.path);
-            match change {
-                Change::Started => {}
-                Change::Finished(outcome) => {
-                    s.unseen = !watched;
-                    match outcome {
-                        Outcome::Error => {
-                            notes.push((format!("Claude in {name} hit an error"), true))
-                        }
-                        Outcome::Done if !watched => {
-                            notes.push((format!("Claude in {name} is done"), false))
-                        }
-                        Outcome::Done => {}
-                    }
+        let changes: Vec<(SessionId, Change)> = self
+            .sessions
+            .values_mut()
+            .filter_map(|s| Some((s.id, s.settle(now)?)))
+            .collect();
+        for (id, change) in changes {
+            self.report(id, change, None, now);
+        }
+    }
+
+    /// A Claude Code hook reported on a session. Unknown sessions (an
+    /// exited process's late hooks) are ignored.
+    pub fn on_hook(&mut self, ev: HookEvent) {
+        let now = Instant::now();
+        let Some(s) = self.sessions.values_mut().find(|s| s.id == ev.session) else {
+            return;
+        };
+        if let Some(change) = s.on_hook(ev.kind, &ev.detail, now) {
+            let tool = (change == Change::Waiting && !ev.detail.is_empty()).then_some(ev.detail);
+            self.report(ev.session, change, tool, now);
+        }
+    }
+
+    /// The user can see this session: it's shown and the window has focus.
+    fn visible(&self, id: SessionId) -> bool {
+        is_visible(self.window_focused, self.shown_session().map(|s| s.id), id)
+    }
+
+    /// Tell the user about a session's change, when they aren't watching
+    /// it (every turn that ends on an error goes on the status line), and
+    /// queue a desktop notification when they can't see it. `tool` is the
+    /// tool a permission request is for.
+    fn report(&mut self, id: SessionId, change: Change, tool: Option<String>, now: Instant) {
+        let visible = self.visible(id);
+        let watched = visible && self.focus == Focus::Pane;
+        let Some(s) = self.sessions.values_mut().find(|s| s.id == id) else {
+            return;
+        };
+        let name = path_name(&s.path);
+        let mut note = None;
+        match change {
+            Change::Started => self.notifier.cancel(id),
+            Change::Finished(outcome) => {
+                s.unseen = !watched;
+                let kind = match outcome {
+                    Outcome::Done => notify::Kind::Done,
+                    Outcome::Error => notify::Kind::Error,
+                };
+                if !visible {
+                    let detail = s.last_error.clone().filter(|_| outcome == Outcome::Error);
+                    let n = Self::note(&self.repos, s, kind, detail);
+                    self.notifier.push(n, now);
                 }
-                Change::Waiting if !watched => {
+                note = match outcome {
+                    Outcome::Error => Some((format!("Claude in {name} hit an error"), true)),
+                    Outcome::Done if !watched => Some((format!("Claude in {name} is done"), false)),
+                    Outcome::Done => None,
+                };
+            }
+            Change::Waiting => {
+                if !watched {
                     s.attention = true;
-                    notes.push((format!("Claude in {name} needs you"), false));
+                    note = Some((format!("Claude in {name} needs you"), false));
                 }
-                Change::Waiting => {}
+                if !visible {
+                    let n = Self::note(&self.repos, s, notify::Kind::NeedsYou, tool);
+                    self.notifier.push(n, now + notify::HOLD);
+                }
             }
         }
-        for (text, is_error) in notes {
-            if is_error {
-                self.error(text);
-            } else {
-                self.info(text);
+        match note {
+            Some((text, true)) => self.error(text),
+            Some((text, false)) => self.info(text),
+            None => {}
+        }
+    }
+
+    /// A notification about session `s`.
+    fn note(repos: &[Repo], s: &PaneSession, kind: notify::Kind, detail: Option<String>) -> Note {
+        let repo = repos
+            .iter()
+            .find(|r| r.root == s.path || r.worktrees.iter().any(|w| w.path == s.path))
+            .map(Repo::name);
+        Note {
+            session: s.id,
+            kind,
+            name: path_name(&s.path),
+            repo,
+            detail,
+        }
+    }
+
+    /// The notifications due by `now` that still hold, as bytes for the
+    /// outer terminal, one sequence each.
+    pub fn take_notification(&mut self, now: Instant) -> Option<Vec<u8>> {
+        let shown = self.shown_session().map(|s| s.id);
+        let window_focused = self.window_focused;
+        let sessions = &self.sessions;
+        let notes = self.notifier.take(now, |n| {
+            let Some(s) = sessions.values().find(|s| s.id == n.session) else {
+                return Verdict::Drop;
+            };
+            if !s.is_running() || is_visible(window_focused, shown, s.id) {
+                return Verdict::Drop;
             }
+            let outcome = match n.kind {
+                notify::Kind::NeedsYou => {
+                    return if s.activity == Activity::Waiting || s.attention {
+                        Verdict::Send
+                    } else {
+                        Verdict::Drop
+                    };
+                }
+                notify::Kind::Done => Outcome::Done,
+                notify::Kind::Error => Outcome::Error,
+            };
+            if s.activity != Activity::Idle || s.last_turn != Some(outcome) {
+                Verdict::Drop
+            } else if !s.hooks_confirmed() {
+                // A hook's "done" waits until the screen agrees.
+                Verdict::Wait
+            } else {
+                Verdict::Send
+            }
+        });
+        let method = self.notifier.method;
+        let bytes: Vec<u8> = notes
+            .iter()
+            .filter_map(|n| notify::encode(method, n))
+            .flatten()
+            .collect();
+        (!bytes.is_empty()).then_some(bytes)
+    }
+
+    /// The outer terminal's window gained or lost focus. The shown Claude
+    /// hears of it if the pane has the keyboard; on gain, it counts as
+    /// looked at.
+    pub fn on_window_focus(&mut self, focused: bool) {
+        self.window_focused = focused;
+        if self.focus != Focus::Pane {
+            return;
+        }
+        let Some(s) = self.shown_session_mut() else {
+            return;
+        };
+        if s.lock().callbacks().focus_reporting {
+            let report = if focused { "\x1b[I" } else { "\x1b[O" };
+            s.send(report.as_bytes().to_vec());
+        }
+        if focused {
+            s.attention = false;
+            s.unseen = false;
+            let id = s.id;
+            self.notifier.cancel(id);
         }
     }
 
@@ -1217,6 +1412,9 @@ impl App {
                 let app_cursor = s.lock().screen().application_cursor();
                 if let Some(bytes) = keys::encode(&key, app_cursor) {
                     s.send(bytes);
+                    if counts_as_answer(&key) {
+                        s.note_input(Instant::now());
+                    }
                     // Typing brings the view back to the live screen.
                     s.scroll_to_bottom();
                     self.selection = None;
@@ -1491,6 +1689,7 @@ impl App {
                 && s.is_running()
             {
                 s.paste(text);
+                s.note_input(Instant::now());
                 s.scroll_to_bottom();
                 self.selection = None;
             }
@@ -1728,6 +1927,11 @@ impl App {
         }
         Action::None
     }
+}
+
+/// Session `id` can be seen: it's the `shown` one and the window has focus.
+fn is_visible(window_focused: bool, shown: Option<SessionId>, id: SessionId) -> bool {
+    window_focused && shown == Some(id)
 }
 
 /// `n` and `noun`, plural when `n` isn't 1: "1 file", "3 files".
@@ -2789,6 +2993,335 @@ mod tests {
         assert!(s.unseen && !s.attention, "✓ rather than !");
     }
 
+    // --- Hooks and notifications ---
+
+    use crate::hook::HookKind;
+    use crate::pane::{ASK_GRACE, HOOK_GRACE};
+
+    fn hook(app: &mut App, session: SessionId, kind: HookKind, detail: &str) {
+        app.on_hook(HookEvent {
+            session,
+            kind,
+            detail: detail.into(),
+        });
+    }
+
+    /// Show `bytes` on a cleared screen of the session at `path`, observed
+    /// at `at`.
+    fn show_at(app: &mut App, path: &Path, bytes: &[u8], at: Instant) {
+        let s = app.sessions.get_mut(path).unwrap();
+        s.lock().process(b"\x1b[H\x1b[2J");
+        s.lock().process(bytes);
+        s.observe(at);
+    }
+
+    /// `focused_app` (pane on `a`) plus a background session at ROOT whose
+    /// hooks are live, mid-turn with a busy screen; OSC 777 notifications.
+    fn background_turn() -> (App, SessionId, PathBuf, Instant) {
+        let (mut app, _id, _rx) = focused_app();
+        app.notifier.method = Method::Osc777;
+        let root = PathBuf::from(ROOT);
+        let (other, _rx2) = add_fake(&mut app, &root);
+        hook(&mut app, other, HookKind::SessionStart, "");
+        hook(&mut app, other, HookKind::Prompt, "");
+        let t = Instant::now();
+        show_at(&mut app, &root, b"esc to interrupt", t);
+        app.settle_sessions(t);
+        assert!(app.sessions[&root].working());
+        (app, other, root, t)
+    }
+
+    fn text(bytes: Option<Vec<u8>>) -> String {
+        String::from_utf8(bytes.unwrap_or_default()).unwrap()
+    }
+
+    #[test]
+    fn hook_done_notifies_after_screen_agrees() {
+        let (mut app, other, root, _) = background_turn();
+        hook(&mut app, other, HookKind::Stop, "");
+        assert!(app.status.text.contains("is done"), "{}", app.status.text);
+        assert!(app.sessions[&root].unseen);
+        assert_eq!(app.take_notification(Instant::now()), None, "screen busy");
+
+        let t = Instant::now();
+        show_at(&mut app, &root, b"> ", t);
+        app.settle_sessions(t + SETTLE);
+        let sent = text(app.take_notification(t + SETTLE));
+        assert_eq!(sent, "\x1b]777;notify;Claude · repo;Finished its turn\x07");
+        assert_eq!(app.take_notification(t + SETTLE * 2), None, "once");
+    }
+
+    #[test]
+    fn unconfirmed_stop_sends_nothing() {
+        let (mut app, other, root, _) = background_turn();
+        let t = Instant::now();
+        show_at(&mut app, &root, b"> ", t);
+        hook(&mut app, other, HookKind::Stop, "");
+        assert_eq!(app.take_notification(t), None);
+        // Claude carries on.
+        let t1 = t + SETTLE / 4;
+        show_at(&mut app, &root, b"esc to interrupt", t1);
+        app.settle_sessions(t1 + SETTLE);
+        assert!(app.sessions[&root].working());
+        for at in [t1 + SETTLE, t + HOOK_GRACE, t + HOOK_GRACE * 2] {
+            app.settle_sessions(at);
+            assert_eq!(app.take_notification(at), None);
+        }
+    }
+
+    #[test]
+    fn ask_with_busy_screen_no_needs_you() {
+        let (mut app, other, root, _) = background_turn();
+        hook(&mut app, other, HookKind::Ask, "Bash");
+        let t = Instant::now();
+        assert!(app.sessions[&root].attention);
+        // The spinner stops for a moment, then comes back well after.
+        show_at(&mut app, &root, b"> ", t + Duration::from_millis(10));
+        let busy = t + ASK_GRACE + Duration::from_millis(1);
+        show_at(&mut app, &root, b"esc to interrupt", busy);
+        app.settle_sessions(busy);
+        assert_eq!(app.take_notification(t + notify::HOLD), None);
+        assert!(!app.sessions[&root].attention);
+        assert!(app.sessions[&root].working());
+
+        // Unchallenged, it's sent after HOLD, naming the tool.
+        hook(&mut app, other, HookKind::Ask, "Bash");
+        let t = Instant::now();
+        assert_eq!(app.take_notification(t), None, "held");
+        let sent = text(app.take_notification(t + notify::HOLD));
+        assert_eq!(
+            sent,
+            "\x1b]777;notify;Claude · repo;Needs you: permission for Bash\x07"
+        );
+    }
+
+    #[test]
+    fn arrow_keys_during_ask_keep_waiting() {
+        let (mut app, id, _rx) = focused_app();
+        hook(&mut app, id, HookKind::SessionStart, "");
+        hook(&mut app, id, HookKind::Ask, "");
+        let t = Instant::now();
+        assert_eq!(app.shown_session().unwrap().activity, Activity::Waiting);
+        app.on_key(key(KeyCode::Down));
+        app.settle_sessions(t + SETTLE * 2);
+        assert_eq!(app.shown_session().unwrap().activity, Activity::Waiting);
+        app.on_key(key(KeyCode::Esc));
+        let t = Instant::now();
+        app.settle_sessions(t + SETTLE);
+        assert_eq!(app.shown_session().unwrap().activity, Activity::Idle);
+    }
+
+    #[test]
+    fn counts_as_answer_keys() {
+        for k in [
+            key(KeyCode::Esc),
+            key(KeyCode::Enter),
+            key(KeyCode::Char('1')),
+            ctrl('c'),
+        ] {
+            assert!(counts_as_answer(&k), "{k:?}");
+        }
+        for k in [
+            key(KeyCode::Down),
+            key(KeyCode::Tab),
+            key(KeyCode::PageUp),
+            key(KeyCode::Char('y')),
+            alt('1'),
+            ctrl('1'),
+        ] {
+            assert!(!counts_as_answer(&k), "{k:?}");
+        }
+    }
+
+    #[test]
+    fn shown_session_not_notified_while_window_focused() {
+        let (mut app, id, _rx) = focused_app();
+        app.notifier.method = Method::Osc777;
+        let path = wt_a();
+        let turn = |app: &mut App| {
+            hook(app, id, HookKind::Prompt, "");
+            let t = Instant::now();
+            show_at(app, &path, b"esc to interrupt", t);
+            app.settle_sessions(t + SETTLE);
+            show_at(app, &path, b"> ", t + SETTLE);
+            hook(app, id, HookKind::Stop, "");
+            let t = Instant::now().max(t + SETTLE);
+            app.settle_sessions(t + SETTLE);
+            app.take_notification(t + SETTLE)
+        };
+        hook(&mut app, id, HookKind::SessionStart, "");
+        assert_eq!(turn(&mut app), None, "watched");
+
+        app.handle(AppEvent::Term(Event::FocusLost)).unwrap();
+        assert!(!app.window_focused);
+        let sent = text(turn(&mut app));
+        assert_eq!(
+            sent,
+            "\x1b]777;notify;Claude · a;Finished its turn · repo\x07"
+        );
+        assert!(app.shown_session().unwrap().unseen);
+    }
+
+    #[test]
+    fn window_focus_forwarded_only_from_pane() {
+        let (mut app, _id, rx) = focused_app();
+        app.shown_session().unwrap().lock().process(b"\x1b[?1004h");
+        app.handle(AppEvent::Term(Event::FocusLost)).unwrap();
+        assert_eq!(sent(&rx), b"\x1b[O");
+        app.handle(AppEvent::Term(Event::FocusGained)).unwrap();
+        assert_eq!(sent(&rx), b"\x1b[I");
+
+        app.set_focus(Focus::Sidebar);
+        sent(&rx);
+        app.handle(AppEvent::Term(Event::FocusLost)).unwrap();
+        app.handle(AppEvent::Term(Event::FocusGained)).unwrap();
+        assert_eq!(sent(&rx), b"");
+    }
+
+    #[test]
+    fn focus_gained_clears_badge_and_pending() {
+        let (mut app, id, _rx) = focused_app();
+        app.notifier.method = Method::Osc777;
+        app.handle(AppEvent::Term(Event::FocusLost)).unwrap();
+        hook(&mut app, id, HookKind::SessionStart, "");
+        hook(&mut app, id, HookKind::Prompt, "");
+        hook(&mut app, id, HookKind::Stop, "");
+        let s = app.shown_session().unwrap();
+        assert!(s.unseen);
+        assert!(app.notifier.next_deadline().is_some());
+        app.shown_session_mut().unwrap().attention = true;
+
+        app.handle(AppEvent::Term(Event::FocusGained)).unwrap();
+        let s = app.shown_session().unwrap();
+        assert!(!s.unseen && !s.attention);
+        assert_eq!(app.notifier.next_deadline(), None);
+    }
+
+    #[test]
+    fn paste_answers_hook_ask() {
+        let (mut app, id, _rx) = focused_app();
+        hook(&mut app, id, HookKind::SessionStart, "");
+        hook(&mut app, id, HookKind::Ask, "");
+        app.on_paste("2");
+        let t = Instant::now();
+        app.settle_sessions(t + SETTLE);
+        assert_eq!(app.shown_session().unwrap().activity, Activity::Idle);
+    }
+
+    #[test]
+    fn queued_note_dropped_once_visible() {
+        let (mut app, _id, _rx) = focused_app();
+        app.notifier.method = Method::Osc777;
+        app.set_focus(Focus::Sidebar);
+        let root = PathBuf::from(ROOT);
+        let (other, _rx2) = add_fake(&mut app, &root);
+        hook(&mut app, other, HookKind::SessionStart, "");
+        hook(&mut app, other, HookKind::Ask, "");
+        let t = Instant::now();
+        assert!(app.notifier.next_deadline().is_some());
+        // Selected in the sidebar, with the window focused, before it's due.
+        app.list.select(Some(0));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.take_notification(t + notify::HOLD), None);
+        assert_eq!(app.notifier.next_deadline(), None, "dropped, not held");
+    }
+
+    #[test]
+    fn bell_counts_while_window_unfocused() {
+        let (mut app, id, _rx) = focused_app();
+        app.notifier.method = Method::Osc777;
+        app.shown_session().unwrap().lock().process(b"\x07");
+        app.on_pty(PtyEvent::Output(id));
+        assert!(!app.shown_session().unwrap().attention, "watched");
+        assert_eq!(app.notifier.next_deadline(), None);
+
+        app.handle(AppEvent::Term(Event::FocusLost)).unwrap();
+        app.shown_session().unwrap().lock().process(b"\x07");
+        app.on_pty(PtyEvent::Output(id));
+        assert!(app.shown_session().unwrap().attention);
+        let t = Instant::now();
+        let sent = text(app.take_notification(t + SETTLE + notify::HOLD));
+        assert_eq!(sent, "\x1b]777;notify;Claude · a;Needs you · repo\x07");
+    }
+
+    #[test]
+    fn unknown_hook_session_ignored() {
+        let (mut app, id, _rx) = focused_app();
+        hook(&mut app, id + 100, HookKind::Prompt, "");
+        let s = app.shown_session().unwrap();
+        assert!(!s.working());
+        assert!(!s.hooks_live());
+    }
+
+    #[test]
+    fn bell_superseded_by_done() {
+        let (mut app, _id, _rx) = focused_app();
+        app.notifier.method = Method::Osc777;
+        let root = PathBuf::from(ROOT);
+        let (other, _rx2) = add_fake(&mut app, &root);
+        app.sessions[&root].lock().process(b"esc to interrupt");
+        app.on_pty(PtyEvent::Output(other));
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"\x1b[2K\r> \x07");
+        app.on_pty(PtyEvent::Output(other));
+        let t = Instant::now();
+        assert!(app.notifier.next_deadline().is_some(), "the bell's note");
+        app.settle_sessions(t + SETTLE);
+        let sent = text(app.take_notification(t + SETTLE + notify::HOLD));
+        assert_eq!(sent, "\x1b]777;notify;Claude · repo;Finished its turn\x07");
+
+        // With hooks live a bell never notifies.
+        hook(&mut app, other, HookKind::SessionStart, "");
+        // (The ✓ alone would swallow the bell.)
+        app.sessions.get_mut(&root).unwrap().unseen = false;
+        app.sessions[&root].lock().process(b"\x07");
+        app.on_pty(PtyEvent::Output(other));
+        assert!(app.sessions[&root].attention);
+        assert_eq!(app.notifier.next_deadline(), None);
+    }
+
+    #[test]
+    fn prompt_hook_cancels_pending_done() {
+        let (mut app, other, root, _) = background_turn();
+        hook(&mut app, other, HookKind::Stop, "");
+        assert!(app.notifier.next_deadline().is_some());
+        hook(&mut app, other, HookKind::Prompt, "");
+        assert_eq!(app.notifier.next_deadline(), None);
+        assert!(app.sessions[&root].working());
+    }
+
+    #[test]
+    fn start_pane_passes_hook_target() {
+        type Targets = std::sync::Arc<std::sync::Mutex<Vec<Option<HookTarget>>>>;
+        let record = |app: &mut App| {
+            let targets = Targets::default();
+            let seen = targets.clone();
+            app.spawner = Box::new(move |id, path, _, _, _, hooks| {
+                seen.lock().unwrap().push(hooks.cloned());
+                Ok(PaneSession::fake(id, path.to_path_buf()).0)
+            });
+            targets
+        };
+        let mut app = pane_app();
+        let targets = record(&mut app);
+        app.start_pane(wt_a(), Session::Resume, false);
+        assert_eq!(targets.lock().unwrap().as_slice(), &[None]);
+
+        let mut app = pane_app();
+        let targets = record(&mut app);
+        app.set_hooks(PathBuf::from("/bin/mp"), PathBuf::from("/t/hooks.sock"));
+        app.start_pane(wt_a(), Session::Resume, false);
+        let id = app.sessions[&wt_a()].id;
+        assert_eq!(
+            targets.lock().unwrap().as_slice(),
+            &[Some(HookTarget {
+                exe: PathBuf::from("/bin/mp"),
+                sock: PathBuf::from("/t/hooks.sock"),
+                id,
+            })]
+        );
+    }
+
     #[test]
     fn spinner_frame_is_time_based() {
         let (mut app, id, _rx) = focused_app();
@@ -3007,7 +3540,7 @@ mod tests {
     fn fake_spawns(app: &mut App) -> Spawned {
         let spawned = Spawned::default();
         let record = spawned.clone();
-        app.spawner = Box::new(move |id, path, _, _, _| {
+        app.spawner = Box::new(move |id, path, _, _, _, _| {
             let (s, rx) = PaneSession::fake(id, path.to_path_buf());
             record.lock().unwrap().push((path.to_path_buf(), rx));
             Ok(s)
