@@ -92,7 +92,7 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!(
-            "meat-proxy — worktree manager for Claude Code\n\n\
+            "meat-proxy - worktree manager for Claude Code\n\n\
              Usage: meat-proxy [REPO_PATH...]\n\n\
              Tracks the git repository you launch it from plus any paths given.\n\
              Repos are remembered in ~/.config/meat-proxy/repos.\n\n\
