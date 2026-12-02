@@ -295,11 +295,19 @@ pub fn delete_branch(repo: &Path, branch: &str) -> Result<()> {
 /// worktree has, checked now: its Claude may have committed since the
 /// last read.
 pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
-    if !force
-        && path.exists()
-        && let Some(head) = head_unkept(path)
-    {
-        return Err(Unkept(head).into());
+    if !force {
+        let unkept = if path.exists() {
+            head_unkept(path)
+        } else {
+            // No folder to ask: git's own list knows its HEAD.
+            list_worktrees(repo)?
+                .into_iter()
+                .find(|w| w.path == path && w.unkept)
+                .map(|w| w.head)
+        };
+        if let Some(head) = unkept {
+            return Err(Unkept(head).into());
+        }
     }
     let path = path.to_string_lossy();
     let mut args = vec!["worktree", "remove"];

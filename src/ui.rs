@@ -944,7 +944,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                     &[(
                         "d",
                         if wt.unkept {
-                            "clean up: git forgets it, and its commits on no branch"
+                            "clean up (its commits on no branch are lost)"
                         } else {
                             "clean up: git forgets the missing folder"
                         },

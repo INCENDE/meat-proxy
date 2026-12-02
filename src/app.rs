@@ -1877,7 +1877,12 @@ impl App {
                     // `y` is the reflex key: explain rather than cancel.
                     Answer::Confirm('y') if force => {
                         let error = Some(if wt.at_risk() {
-                            "Removing it loses work: press f if you mean to.".into()
+                            let doing = if wt.prunable {
+                                "Cleaning it up"
+                            } else {
+                                "Removing it"
+                            };
+                            format!("{doing} loses work: press f if you mean to.")
                         } else {
                             format!("It's locked: press f to {} anyway.", wt.remove_it())
                         });
@@ -4449,6 +4454,11 @@ mod tests {
         );
         assert!(shown.contains("f lose its commits & clean up"), "{shown}");
         assert!(!shown.contains("y clean up"), "{shown}");
+        // Git is asked without force all the same: refused.
+        let path = app.selected_path().unwrap();
+        let result = git::remove_worktree(&root, &path, false);
+        assert!(result.unwrap_err().downcast_ref::<git::Unkept>().is_some());
+        git::remove_worktree(&root, &path, true).unwrap();
     }
 
     #[test]
