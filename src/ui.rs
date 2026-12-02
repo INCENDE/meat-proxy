@@ -2,13 +2,14 @@
 
 use crate::app::{App, Focus, Mode, Row};
 use crate::config::tilde;
-use crate::pane::{PaneSession, State};
+use crate::pane::{Activity, Outcome, PaneSession, State};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Wrap,
+    Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Scrollbar,
+    ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use std::path::Path;
 use tui_term::widget::{Cursor, PseudoTerminal};
@@ -203,6 +204,8 @@ const PANE_KEYS: &[(&str, &str)] = &[
     ("⌥ + key", "j k J K g G l n x d a r ? q, as above"),
     ("⌥H  {key}", "back to the sidebar"),
     ("⇧⏎ ⌥⏎ \\⏎", "newline (⌃⏎ arrives as ⏎)"),
+    ("⇧PgUp/Dn", "scroll back · forward (or the wheel)"),
+    ("⇧Home/End", "oldest line · back to live"),
     ("⏎  x", "once exited: restart · close"),
     ("esc  ⌃C", "once exited: back to the sidebar"),
     ("⌃Z", "disabled"),
@@ -263,9 +266,13 @@ fn badge(app: &App, s: Option<&PaneSession>) -> Span<'static> {
             Style::new().fg(ACCENT),
         ),
         // How it ended matters more than an old bell or unseen start.
-        State::Exited(info) if info.success => Span::styled("✓", Style::new().dim()),
-        State::Exited(_) => Span::styled("✗", Style::new().red()),
+        State::Exited(info) if info.success => Span::styled("■", Style::new().dim()),
+        State::Exited(_) => Span::styled("✗", Style::new().red().bold()),
         _ if s.attention => Span::styled("!", Style::new().yellow().bold()),
+        State::Running if s.unseen => match s.last_turn {
+            Some(Outcome::Error) => Span::styled("✗", Style::new().red().bold()),
+            _ => Span::styled("✓", Style::new().green().bold()),
+        },
         State::Running => Span::styled("◉", Style::new().green()),
         State::Stopping => Span::styled("◌", Style::new().dim()),
     }
@@ -387,6 +394,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         .iter()
         .flat_map(|r| &r.worktrees)
         .find(|w| w.path == s.path);
+    let history = s.history_len();
     let parser = s.lock();
     let screen = parser.screen();
 
@@ -409,21 +417,20 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
     {
         title.push_str(&format!(" — {t}"));
     }
-    let state = match &s.state {
-        State::Running if s.working() => "working".to_string(),
-        State::Running => "running".into(),
-        State::Stopping => "stopping…".into(),
-        State::Exited(info) => info.describe(),
-    };
+    let (state, state_style) = session_state(app, s);
     let width = usize::from(area.width);
     // The state label gives way first when the title needs the room.
     let mut state = format!(" {state} ");
+    let scrolled = screen.scrollback();
     let mut title_room = width.saturating_sub(state.chars().count() + 4);
     if title_room < 12 {
         state.clear();
         title_room = width.saturating_sub(3);
     }
     let hint = match (&s.state, focused) {
+        _ if scrolled > 0 => {
+            format!(" ↑ {scrolled} line(s) back · ⇧PgDn down · ⇧End live ")
+        }
         (_, true) => " ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? keys ".to_string(),
         (State::Running, false) => format!(" ⏎/{key} focus · x stop "),
         (State::Stopping, false) => format!(" {key} focus "),
@@ -441,7 +448,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
             ellipsize_end(&format!(" {title} "), title_room),
             Style::new().bold(),
         ))
-        .title_top(Line::from(state).right_aligned().dim())
+        .title_top(Line::from(Span::styled(state, state_style)).right_aligned())
         .title_bottom(Line::from(ellipsize_end(&hint, width.saturating_sub(2))).dim());
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -456,7 +463,24 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         PseudoTerminal::new(screen).cursor(Cursor::default().visibility(false)),
         inner,
     );
-    if focused && s.is_running() && !screen.hide_cursor() {
+    if scrolled > 0 {
+        let mut bar = ScrollbarState::new(history + 1)
+            .position(history - scrolled.min(history))
+            .viewport_content_length(usize::from(inner.height));
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .thumb_style(Style::new().fg(ACCENT)),
+            Rect {
+                x: inner.x + inner.width,
+                width: 1,
+                ..inner
+            },
+            &mut bar,
+        );
+    }
+    if focused && s.is_running() && scrolled == 0 && !screen.hide_cursor() {
         let (row, col) = screen.cursor_position();
         if row < inner.height && col < inner.width {
             f.set_cursor_position((inner.x + col, inner.y + row));
@@ -482,6 +506,28 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
             Paragraph::new(ellipsize_end(&banner, usize::from(inner.width))).style(style),
             last,
         );
+    }
+}
+
+/// The pane's state label and its colour: what Claude is doing, or how
+/// its last turn or the session ended.
+fn session_state(app: &App, s: &PaneSession) -> (String, Style) {
+    match &s.state {
+        State::Running => match s.activity {
+            Activity::Busy => (
+                format!("{} working", SPINNER[app.spinner_frame() % SPINNER.len()]),
+                Style::new().fg(ACCENT).bold(),
+            ),
+            Activity::Waiting => ("! needs you".into(), Style::new().yellow().bold()),
+            Activity::Idle => match s.last_turn {
+                Some(Outcome::Done) => ("✓ done".into(), Style::new().green().bold()),
+                Some(Outcome::Error) => ("✗ error".into(), Style::new().red().bold()),
+                None => ("ready".into(), Style::new().dim()),
+            },
+        },
+        State::Stopping => ("◌ stopping…".into(), Style::new().dim()),
+        State::Exited(info) if info.success => (info.describe(), Style::new().dim()),
+        State::Exited(info) => (format!("✗ {}", info.describe()), Style::new().red().bold()),
     }
 }
 
@@ -766,7 +812,6 @@ mod tests {
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use std::path::PathBuf;
-    use std::time::{Duration, Instant};
 
     fn rect(w: u16, h: u16) -> Rect {
         Rect::new(0, 0, w, h)
@@ -815,9 +860,8 @@ mod tests {
             worktrees: vec![wt("/nonexistent/repo", true), wt(WT, false)],
             error: None,
         }]);
-        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from(WT));
+        let (s, _rx) = PaneSession::fake(1, PathBuf::from(WT));
         s.lock().process(text);
-        s.last_output = Instant::now() - Duration::from_secs(5);
         app.sessions.insert(PathBuf::from(WT), s);
         app.list.select(Some(2));
         app
@@ -892,6 +936,35 @@ mod tests {
             success: false,
         });
         assert_eq!(badge(&app, app.sessions.get(Path::new(WT))).content, "✗");
+    }
+
+    #[test]
+    fn pane_header_shows_turn_state_and_scroll() {
+        use crate::pane::Outcome;
+        let mut app = app_with_session(b"");
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[0].contains(" ready "), "{}", rows[0]);
+
+        let s = app.sessions.get_mut(Path::new(WT)).unwrap();
+        s.activity = Activity::Busy;
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[0].contains(" working "), "{}", rows[0]);
+
+        let s = app.sessions.get_mut(Path::new(WT)).unwrap();
+        s.activity = Activity::Idle;
+        s.last_turn = Some(Outcome::Error);
+        s.unseen = true;
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[0].contains("✗ error"), "{}", rows[0]);
+        assert!(rows.iter().any(|r| r.contains("○✗ a-rather")), "{rows:#?}");
+
+        let s = app.sessions.get_mut(Path::new(WT)).unwrap();
+        for i in 0..50 {
+            s.lock().process(format!("line {i}\r\n").as_bytes());
+        }
+        s.scroll(4);
+        let rows = render(&mut app, 100, 20);
+        assert!(rows[19 - 1].contains("↑ 4 line(s) back"), "{}", rows[18]);
     }
 
     #[test]

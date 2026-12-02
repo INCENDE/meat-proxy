@@ -66,6 +66,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `d`                    | remove worktree (asks first; branch is kept — `y` remove, or `f` discard & remove if it has changes; its Claude is stopped); on a repo: stop tracking it (asks first, nothing deleted) |
 | `a`                    | add a repository by path                                 |
 | `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
+| `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
 | `?`                    | help                                                     |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created) |
 
@@ -91,6 +92,8 @@ Every key goes to Claude (including `Ctrl-C`, `Esc`, `Shift-Tab`, `Ctrl-R`,
 | `Enter`         | once Claude has exited: restart it (`--continue`)               |
 | `x`             | once Claude has exited: close the session                       |
 | `Esc`, `Ctrl-C` | once Claude has exited: back to the sidebar                     |
+| `Shift-PgUp`/`Shift-PgDn` | scroll back / forward a page (see [Scrolling](#scrolling)) |
+| `Shift-Home`/`Shift-End`  | scroll to the oldest line / back to the live screen        |
 
 `Ctrl-\` is free because Claude Code reserves it (it's the terminal's quit
 signal); set `MEAT_PROXY_FOCUS_KEY` to use another key. `Shift-Enter` and
@@ -100,12 +103,40 @@ it), so use `Ctrl-X Ctrl-S` for send-now. Pastes are bracketed and stripped of
 escape characters.
 
 Sessions live per worktree and keep running when you select something else.
-The badge after a worktree's icon shows its session: a spinner while Claude is
-printing, `!` when it rang for you (best effort: it depends on Claude's
-notification setting), `◉` running, `◌` stopping, `✓` exited, `✗` failed or
-was stopped. Quitting stops all sessions; `Enter` later resumes with
+meat-proxy reads each session's state from Claude's screen:
+
+| Sidebar badge | Pane header   | Meaning                                                        |
+| ------------- | ------------- | -------------------------------------------------------------- |
+| spinner       | `working`     | Claude is working on a turn (it shows "esc to interrupt")      |
+| `!`           | `needs you`   | Claude asks a question, such as a permission prompt, or rang the bell |
+| `✓` (green)   | `done`        | Claude finished a turn while you were looking elsewhere        |
+| `✗` (red)     | `error`       | the turn ended on an API error, or Claude exited with an error |
+| `◉`           | `ready` or `done` | Claude waits at its prompt                                 |
+| `◌`           | `stopping…`   | Claude is stopping                                             |
+| `■`           | `exited`      | Claude exited normally                                         |
+
+The `✓` and `✗` badges for a finished turn stay until you focus that
+session. The status bar also tells you when a session in the background is
+done, needs you or hits an error. A turn counts as finished once Claude's
+screen has stopped showing it working for 0.8 seconds. Error detection looks
+for "API Error" in the last lines of the screen, so it is best effort.
+Quitting stops all sessions; `Enter` later resumes with
 `--continue`. Claude's own copy (OSC 52) reaches your clipboard; the
-terminal's mouse selection works too, but spans the sidebar.
+terminal's mouse selection works with Shift held (or Option, depending on the
+terminal), but spans the sidebar.
+
+### Scrolling
+
+Each session keeps 10,000 lines of history. To scroll the Claude pane:
+
+- Turn the mouse wheel over the pane.
+- In the pane, press `Shift-PgUp` / `Shift-PgDn`. `Shift-Home` goes to the
+  oldest line and `Shift-End` back to the live screen.
+- In the sidebar, press `PgUp` / `PgDn`.
+
+While scrolled back, a scrollbar shows on the pane's right edge and the
+bottom border shows how many lines back you are. Typing or pasting into
+Claude returns to the live screen.
 
 ### Option keys
 

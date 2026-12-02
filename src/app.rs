@@ -3,9 +3,12 @@
 use crate::claude::{self, Session};
 use crate::config::{FocusKey, expand_tilde, tilde};
 use crate::event::AppEvent;
-use crate::pane::{PaneSession, PtyEvent, SessionId, State};
+use crate::pane::{Change, Outcome, PaneSession, PtyEvent, SessionId, State};
 use crate::{config, git, keys, naming};
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::crossterm::event::{
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -220,6 +223,9 @@ pub struct App {
     /// The pane's inner size (rows, cols) when it has room; set by main
     /// before each draw.
     pub pane_size: Option<(u16, u16)>,
+    /// Where the pane's terminal is on screen, for the mouse wheel; set by
+    /// main before each draw.
+    pub pane_rect: Option<Rect>,
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
     /// Where the user was when the pending creation was submitted; `None`
@@ -295,6 +301,7 @@ impl App {
             started: Instant::now(),
             clipboard_out: vec![],
             pane_size: None,
+            pane_rect: None,
             details: HashMap::new(),
             pending: None,
             create_origin: None,
@@ -468,6 +475,7 @@ impl App {
             }
             if focus == Focus::Pane {
                 s.attention = false;
+                s.unseen = false;
             }
         }
         if focus == Focus::Sidebar {
@@ -629,6 +637,10 @@ impl App {
                 Action::None
             }
             // Resizes need nothing: the next frame uses the new size.
+            AppEvent::Term(Event::Mouse(m)) => {
+                self.on_mouse(m);
+                Action::None
+            }
             AppEvent::Term(_) => Action::None,
             AppEvent::Pty(ev) => {
                 self.on_pty(ev);
@@ -714,23 +726,29 @@ impl App {
                 };
                 // Before locking: output parsed after this sends a new event.
                 s.clear_wake();
-                s.last_output = Instant::now();
+                s.observe(Instant::now());
                 let (bell, clipboard) = {
                     let mut p = s.lock();
                     let hooks = p.callbacks_mut();
                     (std::mem::take(&mut hooks.bell), hooks.clipboard.take())
                 };
                 let is_shown = shown == Some(id);
-                if bell && !(is_shown && focused) {
+                // Claude rings when it finishes a turn too: a finished
+                // turn not yet looked at says more than the bell.
+                let bell = bell && !(is_shown && focused) && !(s.unseen && !s.working());
+                if bell {
                     s.attention = true;
-                    let name = path_name(&s.path);
-                    self.info(format!("Claude in {name} needs you"));
                 }
+                let path = s.path.clone();
                 if let Some(data) = clipboard
                     && is_shown
                 {
                     self.clipboard_out.push(data);
                 }
+                if bell {
+                    self.info(format!("Claude in {} needs you", path_name(&path)));
+                }
+                self.settle_sessions();
             }
             PtyEvent::Exited(id, info) => {
                 let Some(path) = self
@@ -745,6 +763,7 @@ impl App {
                 let was = self.focus;
                 let s = self.sessions.get_mut(&path).expect("found above");
                 s.state = State::Exited(info.clone());
+                s.activity = crate::pane::Activity::Idle;
                 if s.close_on_exit {
                     self.sessions.remove(&path);
                     self.info(format!("Stopped Claude · {name}"));
@@ -767,6 +786,94 @@ impl App {
         }
     }
 
+    /// Settle each session's activity from its screen, and report turns
+    /// that finish or ask something while the user looks elsewhere. Called
+    /// on output and from `poll`, as a turn's end may print nothing more.
+    pub fn settle_sessions(&mut self) {
+        let now = Instant::now();
+        let shown = self.shown_session().map(|s| s.id);
+        let focused = self.focus == Focus::Pane;
+        let mut notes = vec![];
+        for s in self.sessions.values_mut() {
+            let Some(change) = s.settle(now) else {
+                continue;
+            };
+            let watched = shown == Some(s.id) && focused;
+            let name = path_name(&s.path);
+            match change {
+                Change::Started => {}
+                Change::Finished(outcome) => {
+                    s.unseen = !watched;
+                    match outcome {
+                        Outcome::Error => {
+                            notes.push((format!("Claude in {name} hit an error"), true))
+                        }
+                        Outcome::Done if !watched => {
+                            notes.push((format!("Claude in {name} is done"), false))
+                        }
+                        Outcome::Done => {}
+                    }
+                }
+                Change::Waiting if !watched => {
+                    s.attention = true;
+                    notes.push((format!("Claude in {name} needs you"), false));
+                }
+                Change::Waiting => {}
+            }
+        }
+        for (text, is_error) in notes {
+            if is_error {
+                self.error(text);
+            } else {
+                self.info(text);
+            }
+        }
+    }
+
+    /// The wheel scrolls the shown session's history when over the pane.
+    fn on_mouse(&mut self, m: MouseEvent) {
+        let over_pane = self.pane_rect.is_some_and(|r| {
+            r.contains(ratatui::layout::Position {
+                x: m.column,
+                y: m.row,
+            })
+        });
+        if !over_pane || !matches!(self.mode, Mode::Normal) {
+            return;
+        }
+        let lines = match m.kind {
+            MouseEventKind::ScrollUp => 3,
+            MouseEventKind::ScrollDown => -3,
+            _ => return,
+        };
+        if let Some(s) = self.shown_session_mut() {
+            s.scroll(lines);
+        }
+    }
+
+    /// ⇧PgUp ⇧PgDn ⇧Home ⇧End (and, in the sidebar, PgUp PgDn) scroll the
+    /// shown session. True if `key` was one of them.
+    fn scroll_key(&mut self, key: &KeyEvent, plain_too: bool) -> bool {
+        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+        if !(shift || plain_too) {
+            return false;
+        }
+        let page = self
+            .pane_size
+            .map_or(10, |(rows, _)| (rows.max(2) - 1) as isize);
+        let Some(s) = self.shown_session_mut() else {
+            return false;
+        };
+        match key.code {
+            KeyCode::PageUp => s.scroll(page),
+            KeyCode::PageDown => s.scroll(-page),
+            KeyCode::Home if shift => s.scroll(isize::MAX),
+            KeyCode::End if shift => s.scroll_to_bottom(),
+            _ => return false,
+        }
+        true
+    }
+
     /// Poll the background worktree-creation job. A new worktree always
     /// gets a Claude session in the pane, even in window mode or while a
     /// popup is open. It takes focus only if the user is still where they
@@ -774,6 +881,7 @@ impl App {
     /// nothing typed into a Claude since); otherwise it starts in the
     /// background.
     pub fn poll(&mut self) -> Action {
+        self.settle_sessions();
         let Some(rx) = &self.pending else {
             return Action::None;
         };
@@ -891,6 +999,9 @@ impl App {
             self.return_to_pane = true;
             return self.on_key_normal(command);
         }
+        if self.scroll_key(&key, false) {
+            return Action::None;
+        }
         // Busy with this Claude: a creation finishing now mustn't take
         // the keyboard away.
         self.create_origin = None;
@@ -910,6 +1021,10 @@ impl App {
                 let app_cursor = s.lock().screen().application_cursor();
                 if let Some(bytes) = keys::encode(&key, app_cursor) {
                     s.send(bytes);
+                    // Typing brings the view back to the live screen.
+                    if let Some(s) = self.sessions.get_mut(&path) {
+                        s.scroll_to_bottom();
+                    }
                 }
             }
             State::Stopping => {}
@@ -1127,10 +1242,11 @@ impl App {
     pub fn on_paste(&mut self, text: &str) {
         if self.focus == Focus::Pane {
             self.create_origin = None;
-            if let Some(s) = self.shown_session()
+            if let Some(s) = self.shown_session_mut()
                 && s.is_running()
             {
                 s.paste(text);
+                s.scroll_to_bottom();
             }
             return;
         }
@@ -1261,6 +1377,9 @@ impl App {
             } else {
                 self.info("No Claude session here — ⏎ to start one");
             }
+            return Action::None;
+        }
+        if self.scroll_key(&key, true) {
             return Action::None;
         }
         let key = alt_command(&key).unwrap_or(key);
@@ -2100,6 +2219,101 @@ mod tests {
         app.on_pty(PtyEvent::Output(id));
         assert!(!app.shown_session().unwrap().attention, "focused: no badge");
         assert_eq!(app.clipboard_out, vec![b"aGk=".to_vec()]);
+    }
+
+    #[test]
+    fn background_turn_end_is_signalled() {
+        use crate::pane::SETTLE;
+        let (mut app, _id, _rx) = focused_app();
+        let (other, _rx2) = add_fake(&mut app, Path::new(ROOT));
+        let root = PathBuf::from(ROOT);
+        let past = Instant::now() - SETTLE * 2;
+
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"esc to interrupt");
+        app.on_pty(PtyEvent::Output(other));
+        assert!(app.sessions[&root].working());
+        assert!(app.animating());
+
+        let s = app.sessions.get_mut(&root).unwrap();
+        s.lock().process(b"\x1b[2K\r> ");
+        s.observe(past);
+        app.settle_sessions();
+        let s = &app.sessions[&root];
+        assert!(!s.working());
+        assert!(s.unseen, "finished while looking elsewhere");
+        assert_eq!(s.last_turn, Some(Outcome::Done));
+        assert!(app.status.text.contains("is done"), "{}", app.status.text);
+
+        // A bell for the finished turn doesn't hide the ✓ behind a "!".
+        app.sessions[&root].lock().process(b"\x07");
+        app.on_pty(PtyEvent::Output(other));
+        assert!(!app.sessions[&root].attention);
+
+        // Looking at it clears the badge.
+        app.set_focus(Focus::Sidebar);
+        app.list.select(Some(0));
+        app.set_focus(Focus::Pane);
+        assert!(!app.sessions[&root].unseen);
+    }
+
+    #[test]
+    fn turn_error_is_reported_as_error() {
+        use crate::pane::SETTLE;
+        let (mut app, id, _rx) = focused_app();
+        let s = app.shown_session_mut().unwrap();
+        s.lock().process(b"esc to interrupt");
+        app.on_pty(PtyEvent::Output(id));
+        let s = app.shown_session_mut().unwrap();
+        s.lock().process(b"\x1b[2K\rAPI Error: 401\r\n> ");
+        s.observe(Instant::now() - SETTLE * 2);
+        app.settle_sessions();
+        let s = app.shown_session().unwrap();
+        assert_eq!(s.last_turn, Some(Outcome::Error));
+        assert!(!s.unseen, "watched as it happened");
+        assert!(app.status.is_error);
+    }
+
+    #[test]
+    fn scroll_keys_and_typing() {
+        let (mut app, _id, rx) = focused_app();
+        app.pane_size = Some((10, 80));
+        for i in 0..100 {
+            app.shown_session()
+                .unwrap()
+                .lock()
+                .process(format!("line {i}\r\n").as_bytes());
+        }
+        let scrolled = |app: &App| app.shown_session().unwrap().lock().screen().scrollback();
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+        assert_eq!(scrolled(&app), 9);
+        assert!(sent(&rx).is_empty(), "scroll keys stay here");
+        app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::SHIFT));
+        assert_eq!(scrolled(&app), 0);
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        assert_eq!(scrolled(&app), 0, "plain PgUp goes to Claude");
+        assert_eq!(sent(&rx), b"\x1b[5~");
+
+        app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT));
+        assert!(scrolled(&app) > 9);
+        app.on_key(key(KeyCode::Char('a')));
+        assert_eq!(scrolled(&app), 0, "typing returns to the live screen");
+
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 60, 10));
+        let wheel = |kind, column| {
+            AppEvent::Term(Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row: 5,
+                modifiers: KeyModifiers::NONE,
+            }))
+        };
+        app.handle(wheel(MouseEventKind::ScrollUp, 40)).unwrap();
+        assert_eq!(scrolled(&app), 3);
+        app.handle(wheel(MouseEventKind::ScrollUp, 5)).unwrap();
+        assert_eq!(scrolled(&app), 3, "not over the pane");
+        app.handle(wheel(MouseEventKind::ScrollDown, 40)).unwrap();
+        assert_eq!(scrolled(&app), 0);
     }
 
     #[test]
