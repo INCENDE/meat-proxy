@@ -589,11 +589,19 @@ impl App {
         self.loaded_at = Some(loaded.at);
         let mut selected = self.selected_path();
         let shown = self.selected_target().ok().flatten();
-        // Each session's worktree as last read: its repo and branch, to
-        // follow it if it's moved.
-        let homes: Vec<(PathBuf, PathBuf, String)> = self
-            .sessions
-            .keys()
+        // The worktrees of sessions, the selection and the remove popup as
+        // last read: their repo and branch, to follow them if moved.
+        let popup = match &self.mode {
+            Mode::ConfirmRemove { path, .. } => Some(path.clone()),
+            _ => None,
+        };
+        let mut watched: Vec<PathBuf> = self.sessions.keys().cloned().collect();
+        watched.extend(selected.clone());
+        watched.extend(popup);
+        watched.sort();
+        watched.dedup();
+        let homes: Vec<(PathBuf, PathBuf, String)> = watched
+            .iter()
             .filter_map(|p| {
                 let (r, w) = self.find_worktree(p)?;
                 let branch = self.repos[r].worktrees[w].branch.clone()?;
@@ -641,7 +649,11 @@ impl App {
             if let Mode::ConfirmRemove { path, .. } = &mut self.mode
                 && path == from
             {
+                // Its name and path read differently now: a change.
                 *path = to.clone();
+                self.confirm_opened = Instant::now();
+                self.popup_changed = true;
+                self.too_soon = None;
             }
         }
         // The popup changed under the user (Claude's turn ended, say): a
@@ -681,7 +693,22 @@ impl App {
         // The Claude being shown went with its worktree: as after removing
         // it here, the keyboard doesn't go on to whichever is shown next.
         // Always, whatever is shown.
-        let (orphans, stopped, note) = self.stop_orphans(&moves);
+        let (orphans, stopped, note) = self.stop_orphans(&moves, selected.as_ref());
+        // Moves of worktrees without a session (the selection's, the
+        // popup's) are news too.
+        let mut parts: Vec<String> = moves
+            .iter()
+            .filter(|(from, _)| !orphans.contains(from))
+            .map(|(from, to)| {
+                format!(
+                    "{} was moved to {} outside meat-proxy",
+                    path_name(from),
+                    path_name(to)
+                )
+            })
+            .collect();
+        parts.extend(note);
+        let note = (!parts.is_empty()).then(|| parts.join("; "));
         if shown.is_some_and(|p| orphans.contains(&p)) {
             self.return_to_pane = false;
             self.set_focus(Focus::Sidebar);
@@ -746,6 +773,7 @@ impl App {
     fn stop_orphans(
         &mut self,
         moves: &[(PathBuf, PathBuf)],
+        selected: Option<&PathBuf>,
     ) -> (Vec<PathBuf>, Vec<PathBuf>, Option<String>) {
         if self.repos.iter().any(|r| r.error.is_some()) {
             return (vec![], vec![], None);
@@ -803,8 +831,14 @@ impl App {
             n => note.push_str(&format!(" · {} stopped", count(n, "Claude session"))),
         }
         // Claude keeps the folder's old path, so it can't go along.
-        if stopped.iter().any(|p| moved_to(p).is_some()) {
-            note.push_str(" (Claude can't follow a move; ⏎ starts a new one)");
+        // ⏎ starts a new one only where the selection followed it.
+        let moved: Vec<&PathBuf> = stopped.iter().filter_map(moved_to).collect();
+        if !moved.is_empty() {
+            note.push_str(if moved.iter().any(|t| Some(*t) == selected) {
+                " (Claude can't follow a move; ⏎ starts a new one)"
+            } else {
+                " (Claude can't follow a move)"
+            });
         }
         (orphans, stopped, (!note.is_empty()).then_some(note))
     }
@@ -3405,6 +3439,27 @@ mod tests {
     }
 
     #[test]
+    fn a_remove_popup_follows_its_worktree_moved_outside() {
+        let tmp = TempDir::new("popmoved");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        let (mut app, rx) = git_app(&root);
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        let moved = tmp.path().join("wts/a-moved");
+        let (from, to) = (a.to_str().unwrap(), moved.to_str().unwrap());
+        run_git(&root, &["worktree", "move", from, to]);
+        app.request_reload();
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        assert!(matches!(&app.mode, Mode::ConfirmRemove { path, .. } if *path == moved));
+        assert_eq!(app.status.text, "a was moved to a-moved outside meat-proxy");
+        let s = screen(&mut app);
+        assert!(s.contains("Remove worktree a-moved?"), "{s}");
+        assert!(s.contains("changed since it opened"), "{s}");
+    }
+
+    #[test]
     fn an_exited_session_removed_outside_is_announced() {
         let mut app = pane_app();
         let (id, _rx) = add_fake(&mut app, &wt_a());
@@ -3415,7 +3470,7 @@ mod tests {
             .position(|w| w.path == wt_a())
             .unwrap();
         app.repos[0].worktrees.remove(a);
-        let (_, _, note) = app.stop_orphans(&[]);
+        let (_, _, note) = app.stop_orphans(&[], None);
         assert_eq!(note.as_deref(), Some("a was removed outside meat-proxy"));
     }
 
