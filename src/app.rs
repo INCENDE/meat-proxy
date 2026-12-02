@@ -720,15 +720,12 @@ impl App {
         }
     }
 
-    /// Poll the background worktree-creation job. Results are only acted on
-    /// in Normal mode, so a finished job never interrupts an open popup.
-    /// The new Claude takes focus only if the user is still where they
-    /// were when they submitted (sidebar focused, same selection);
-    /// otherwise it starts in the background.
+    /// Poll the background worktree-creation job. A new worktree always
+    /// gets a Claude session in the pane, even in window mode or while a
+    /// popup is open. It takes focus only if the user is still where they
+    /// were when they submitted (no popup, sidebar focused, same
+    /// selection); otherwise it starts in the background.
     pub fn poll(&mut self) -> Action {
-        if !matches!(self.mode, Mode::Normal) {
-            return Action::None;
-        }
         let Some(rx) = &self.pending else {
             return Action::None;
         };
@@ -740,8 +737,9 @@ impl App {
         let origin = self.create_origin.take();
         match done.result {
             Ok(path) => {
-                let unmoved =
-                    self.focus == Focus::Sidebar && self.selected_target().ok().flatten() == origin;
+                let unmoved = matches!(self.mode, Mode::Normal)
+                    && self.focus == Focus::Sidebar
+                    && self.selected_target().ok().flatten() == origin;
                 if let Some(loaded) = done.loaded {
                     self.apply_loaded(loaded);
                 }
@@ -750,10 +748,6 @@ impl App {
                 let session = Session::New(done.prompt);
                 if unmoved {
                     self.select_path(&path);
-                }
-                if self.open_in_window {
-                    self.info(format!("Created {name}"));
-                    return Action::OpenWindow(path, session);
                 }
                 if unmoved {
                     self.info(format!("Created {name}"));
@@ -1807,6 +1801,28 @@ mod tests {
         assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
         assert_eq!(app.focus, Focus::Pane);
         assert_eq!(app.list.selected(), Some(2));
+    }
+
+    #[test]
+    fn creation_always_starts_a_pane_session() {
+        const NEW: &str = "/nonexistent/repo.worktrees/new";
+        // Window mode: still the pane, not a Ghostty window.
+        let mut app = pane_app();
+        app.open_in_window = true;
+        app.list.select(Some(0));
+        app.create_origin = app.selected_target().unwrap();
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: true, .. }));
+
+        // A popup is open: start now, in the background, popup untouched.
+        let mut app = pane_app();
+        app.list.select(Some(0));
+        app.create_origin = app.selected_target().unwrap();
+        app.mode = Mode::Help;
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
+        assert!(matches!(app.mode, Mode::Help));
+        assert_eq!(app.focus, Focus::Sidebar);
     }
 
     #[test]

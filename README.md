@@ -56,7 +56,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `g`/`G`, Home/End      | first / last row                                         |
 | `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`) |
 | `Ctrl-\`               | focus the Claude pane (if the selection has a session)   |
-| `n`                    | new worktree from a prompt (in the selected repo); its Claude takes focus unless you've moved on meanwhile |
+| `n`                    | new worktree from a prompt (in the selected repo); its Claude always starts in the pane (also in window mode), and takes focus unless you've moved on or opened a popup meanwhile |
 | `o`                    | open Claude in a new Ghostty window                      |
 | `w`                    | toggle what Enter does: Claude in the pane vs. a new Ghostty window |
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
