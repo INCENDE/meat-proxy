@@ -6,6 +6,7 @@ use std::io::Write;
 use std::os::unix::net::UnixDatagram;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Once;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -48,6 +49,16 @@ impl Drop for Sock {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// Run the binary once, so a timed run measures the hook and not the
+/// first launch of a freshly built binary (which macOS checks first, and
+/// that can take seconds).
+fn warm_up() {
+    static ONCE: Once = Once::new();
+    ONCE.call_once(|| {
+        let _ = Command::new(BIN).arg("--help").output();
+    });
 }
 
 /// Run `meat-proxy --hook <sock> <id> <event>` with `input` on stdin.
@@ -122,6 +133,7 @@ fn subagent_stop_failure_dropped() {
 #[test]
 fn missing_socket_silent_and_fast() {
     let s = Sock::new();
+    warm_up();
     let start = Instant::now();
     let out = run(&s.dir.join("missing.sock"), "7", "Stop", "{}");
     assert_silent_success(&out);
@@ -135,6 +147,7 @@ fn missing_socket_silent_and_fast() {
 #[test]
 fn watchdog_when_stdin_never_closes() {
     let s = Sock::new();
+    warm_up();
     let start = Instant::now();
     let mut child = Command::new(BIN)
         .arg("--hook")

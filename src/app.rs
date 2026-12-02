@@ -301,6 +301,15 @@ pub struct App {
     pub sidebar_rect: Option<Rect>,
     /// Text selected in the pane with the mouse.
     pub selection: Option<Selection>,
+    /// How far down the help is scrolled, in rows.
+    pub help_scroll: u16,
+    /// The help's rows on screen and how far it can scroll; set by ui as
+    /// it draws the help.
+    pub help_view: (u16, u16),
+    /// The session told of a mouse button press that hasn't been released
+    /// yet: the rest of that press (drags, the release) goes to it too,
+    /// wherever the mouse goes.
+    mouse_held: Option<SessionId>,
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
     /// Where the user was when the pending creation was submitted; `None`
@@ -399,6 +408,9 @@ impl App {
             pane_rect: None,
             sidebar_rect: None,
             selection: None,
+            mouse_held: None,
+            help_scroll: 0,
+            help_view: (0, 0),
             details: HashMap::new(),
             pending: None,
             create_origin: None,
@@ -1102,14 +1114,28 @@ impl App {
         }
     }
 
-    /// The mouse: the wheel scrolls the pane's history; in the pane a
-    /// drag selects text and copies it on release; a click on a sidebar
+    /// The mouse: over the pane it is Claude's if Claude reads the mouse
+    /// (its fullscreen renderer scrolls, selects and copies by itself).
+    /// Otherwise the wheel scrolls the pane's history and a drag in the
+    /// pane selects text and copies it on release. A click on a sidebar
     /// row selects it. Under a popup only a release counts, so a drag
     /// that a popup interrupted still ends.
     fn on_mouse(&mut self, m: MouseEvent) {
+        if self.forward_mouse(&m) {
+            self.ensure_focus_valid();
+            return;
+        }
         if m.kind == MouseEventKind::Up(MouseButton::Left) {
             self.finish_selection();
             return;
+        }
+        if matches!(self.mode, Mode::Help) {
+            let (_, max) = self.help_view;
+            match m.kind {
+                MouseEventKind::ScrollUp => self.help_scroll = self.help_scroll.saturating_sub(3),
+                MouseEventKind::ScrollDown => self.help_scroll = (self.help_scroll + 3).min(max),
+                _ => {}
+            }
         }
         if !matches!(self.mode, Mode::Normal) {
             return;
@@ -1143,6 +1169,73 @@ impl App {
             _ => {}
         }
         self.ensure_focus_valid();
+    }
+
+    /// Where a key scrolls the help to, if the help doesn't fit and the key
+    /// is one that scrolls it (↑ ↓ j k, PgUp PgDn space, Home End g G).
+    fn help_scroll_key(&self, key: &KeyEvent) -> Option<u16> {
+        let (rows, max) = self.help_view;
+        if max == 0
+            || key
+                .modifiers
+                .intersects(KeyModifiers::ALT | KeyModifiers::CONTROL)
+        {
+            return None;
+        }
+        let at = self.help_scroll;
+        let page = rows.saturating_sub(1).max(1);
+        let to = match key.code {
+            KeyCode::Up | KeyCode::Char('k') => at.saturating_sub(1),
+            KeyCode::Down | KeyCode::Char('j') => at + 1,
+            KeyCode::PageUp => at.saturating_sub(page),
+            KeyCode::PageDown | KeyCode::Char(' ') => at + page,
+            KeyCode::Home | KeyCode::Char('g') => 0,
+            KeyCode::End | KeyCode::Char('G') => max,
+            _ => return None,
+        };
+        Some(to.min(max))
+    }
+
+    /// Pass `m` to the Claude it belongs to: the one shown, if it reads the
+    /// mouse and `m` is over the pane, or the one holding a button. A press
+    /// also gives it the keyboard. True if `m` was Claude's.
+    fn forward_mouse(&mut self, m: &MouseEvent) -> bool {
+        let Some(r) = self.pane_rect.filter(|r| r.width > 0 && r.height > 0) else {
+            return false;
+        };
+        let at = ratatui::layout::Position {
+            x: m.column,
+            y: m.row,
+        };
+        let claude_over_pane = || {
+            let s = self.shown_session()?;
+            let over = matches!(self.mode, Mode::Normal) && r.contains(at);
+            (over && s.reads_mouse()).then_some(s.id)
+        };
+        let Some(id) = self.mouse_held.or_else(claude_over_pane) else {
+            return false;
+        };
+        let Some(s) = self.sessions.values_mut().find(|s| s.id == id) else {
+            self.mouse_held = None;
+            return false;
+        };
+        let col = m.column.saturating_sub(r.x).min(r.width - 1);
+        let row = m.row.saturating_sub(r.y).min(r.height - 1);
+        s.send_mouse(m, col, row);
+        match m.kind {
+            MouseEventKind::Down(button) => {
+                if button == MouseButton::Left {
+                    // A click can answer a question.
+                    s.note_input(Instant::now());
+                }
+                self.mouse_held = Some(id);
+                self.selection = None;
+                self.set_focus(Focus::Pane);
+            }
+            MouseEventKind::Up(_) => self.mouse_held = None,
+            _ => {}
+        }
+        true
     }
 
     /// Scroll the shown session back (positive) or forward (negative).
@@ -1241,7 +1334,8 @@ impl App {
     }
 
     /// ⇧PgUp ⇧PgDn ⇧Home ⇧End (and, in the sidebar, PgUp PgDn) scroll the
-    /// shown session. True if `key` was one of them.
+    /// shown session. True if `key` was one of them. When Claude scrolls
+    /// its own view they become its keys: PgUp, PgDn, ⌃Home and ⌃End.
     fn scroll_key(&mut self, key: &KeyEvent, plain_too: bool) -> bool {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
         if !(shift || plain_too) {
@@ -1254,6 +1348,19 @@ impl App {
         let Some(s) = self.shown_session_mut() else {
             return false;
         };
+        if s.scrolls_itself() {
+            let ctrl = KeyModifiers::CONTROL;
+            let (code, mods) = match key.code {
+                KeyCode::PageUp | KeyCode::PageDown => (key.code, KeyModifiers::NONE),
+                KeyCode::Home | KeyCode::End if shift => (key.code, ctrl),
+                _ => return false,
+            };
+            let app_cursor = s.lock().screen().application_cursor();
+            if let Some(bytes) = keys::encode(&KeyEvent::new(code, mods), app_cursor) {
+                s.send(bytes);
+            }
+            return true;
+        }
         match key.code {
             KeyCode::PageUp => s.scroll(page),
             KeyCode::PageDown => s.scroll(-page),
@@ -1523,6 +1630,10 @@ impl App {
         match &mut self.mode {
             Mode::Normal => return self.on_key_normal(key),
             Mode::Help => {
+                if let Some(to) = self.help_scroll_key(&key) {
+                    self.help_scroll = to;
+                    return Action::None;
+                }
                 self.mode = Mode::Normal;
                 // An ⌥ command closes help and still runs, as it would
                 // have without it (⌥? just closes it).
@@ -1856,7 +1967,10 @@ impl App {
                 self.list.select((!self.rows.is_empty()).then_some(0))
             }
             KeyCode::Char('G') | KeyCode::End => self.list.select(self.rows.len().checked_sub(1)),
-            KeyCode::Char('?') => self.mode = Mode::Help,
+            KeyCode::Char('?') => {
+                self.help_scroll = 0;
+                self.mode = Mode::Help;
+            }
             KeyCode::Char('r') => {
                 if self.reload {
                     self.info("Refreshing…");
@@ -2850,6 +2964,75 @@ mod tests {
         assert_eq!(scrolled(&app), 3, "not over the pane");
         app.handle(wheel(MouseEventKind::ScrollDown, 40)).unwrap();
         assert_eq!(scrolled(&app), 0);
+    }
+
+    #[test]
+    fn help_scroll_keys_scroll_only_when_it_overflows() {
+        let mut app = pane_app();
+        app.on_key(key(KeyCode::Char('?')));
+        assert!(matches!(app.mode, Mode::Help));
+        app.help_view = (10, 25);
+        app.on_key(key(KeyCode::Down));
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.help_scroll, 2);
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(app.help_scroll, 11);
+        app.on_key(key(KeyCode::End));
+        assert_eq!(app.help_scroll, 25);
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(app.help_scroll, 25, "clamped");
+        app.handle(mouse(MouseEventKind::ScrollUp, 50, 5)).unwrap();
+        assert_eq!(app.help_scroll, 22);
+        assert!(matches!(app.mode, Mode::Help));
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(matches!(app.mode, Mode::Normal), "other keys close it");
+
+        // Reopened, it starts at the top; when it fits, ↓ closes it too.
+        app.on_key(key(KeyCode::Char('?')));
+        assert_eq!(app.help_scroll, 0);
+        app.help_view = (30, 0);
+        app.on_key(key(KeyCode::Down));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn fullscreen_claude_gets_the_mouse_and_scroll_keys() {
+        let (mut app, _id, rx) = focused_app();
+        app.pane_rect = Some(ratatui::layout::Rect::new(30, 1, 60, 10));
+        // Claude's fullscreen renderer: the alternate screen, SGR mouse
+        // reports for presses, drags and motion.
+        app.shown_session()
+            .unwrap()
+            .lock()
+            .process(b"\x1b[?1049h\x1b[?1003h\x1b[?1006h");
+
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::SHIFT));
+        assert_eq!(sent(&rx), b"\x1b[5~");
+        app.on_key(KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT));
+        assert_eq!(sent(&rx), b"\x1b[1;5H");
+        app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT));
+        assert_eq!(sent(&rx), b"\x1b[1;5F");
+
+        app.handle(mouse(MouseEventKind::ScrollUp, 40, 5)).unwrap();
+        assert_eq!(sent(&rx), b"\x1b[<64;11;5M", "pane-relative, 1-based");
+        app.handle(mouse(MouseEventKind::ScrollUp, 5, 5)).unwrap();
+        assert!(sent(&rx).is_empty(), "not over the pane");
+
+        // From the sidebar, PgUp scrolls Claude too, and a press over the
+        // pane is Claude's (no selection of our own) and focuses it.
+        app.set_focus(Focus::Sidebar);
+        app.on_key(key(KeyCode::PageDown));
+        assert_eq!(sent(&rx), b"\x1b[6~");
+        let left = MouseButton::Left;
+        app.handle(mouse(MouseEventKind::Down(left), 31, 2))
+            .unwrap();
+        assert_eq!(app.focus, Focus::Pane);
+        // The drag leaves the pane: Claude still gets it, at the edge.
+        app.handle(mouse(MouseEventKind::Drag(left), 0, 2)).unwrap();
+        app.handle(mouse(MouseEventKind::Up(left), 0, 2)).unwrap();
+        assert_eq!(sent(&rx), b"\x1b[<0;2;2M\x1b[<32;1;2M\x1b[<0;1;2m".to_vec());
+        assert!(app.selection.is_none());
+        assert!(app.mouse_held.is_none());
     }
 
     fn mouse(kind: MouseEventKind, column: u16, row: u16) -> AppEvent {

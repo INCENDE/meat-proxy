@@ -4,6 +4,7 @@ use crate::hook;
 use crate::pane::SessionId;
 use anyhow::{Context, Result, ensure};
 use portable_pty::CommandBuilder;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -51,9 +52,29 @@ fn has_conversation(cwd: &Path) -> bool {
         .collect();
     std::fs::read_dir(projects.join(encoded))
         .map(|entries| {
-            entries
-                .flatten()
-                .any(|e| e.path().extension().is_some_and(|x| x == "jsonl"))
+            entries.flatten().any(|e| {
+                let path = e.path();
+                path.extension().is_some_and(|x| x == "jsonl") && interactive(&path)
+            })
+        })
+        .unwrap_or(false)
+}
+
+/// Whether a transcript is of an interactive session. `--continue` skips
+/// the others, such as `claude -p` runs (an older meat-proxy saved one in
+/// the repo for each worktree it named), so with only those it fails.
+/// Its first entry that says where it came from decides.
+fn interactive(transcript: &Path) -> bool {
+    const KEY: &str = "\"entrypoint\":\"";
+    let Ok(file) = std::fs::File::open(transcript) else {
+        return false;
+    };
+    BufReader::new(file)
+        .lines()
+        .map_while(Result::ok)
+        .find_map(|line| {
+            let at = line.find(KEY)? + KEY.len();
+            Some(line[at..].starts_with("cli\""))
         })
         .unwrap_or(false)
 }
@@ -140,6 +161,29 @@ pub(crate) fn shell_quote(s: &str) -> String {
 mod tests {
     use super::*;
     use crate::testutil::TempDir;
+
+    #[test]
+    fn only_interactive_transcripts_count() {
+        let tmp = TempDir::new("transcripts");
+        let write = |name: &str, text: &str| {
+            let path = tmp.path().join(name);
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let meta = "{\"type\":\"session-owner\"}\n";
+        let cli = write(
+            "a.jsonl",
+            &format!("{meta}{{\"type\":\"user\",\"entrypoint\":\"cli\"}}\n"),
+        );
+        let sdk = write(
+            "b.jsonl",
+            &format!("{meta}{{\"type\":\"user\",\"entrypoint\":\"sdk-cli\"}}\n"),
+        );
+        let none = write("c.jsonl", meta);
+        assert!(interactive(&cli));
+        assert!(!interactive(&sdk));
+        assert!(!interactive(&none));
+    }
 
     #[test]
     fn pane_command_settings_arg() {

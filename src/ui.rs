@@ -190,6 +190,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             let sessions = format!("{} running", count(*running, "Claude session"));
             let (text, question) = match (*running, *creating) {
                 (0, _) => ("A worktree is being created.".into(), "Quit anyway?"),
+                (1, false) => (format!("{sessions}."), "Quit and stop it?"),
                 (_, false) => (format!("{sessions}."), "Quit and stop them?"),
                 (_, true) => (
                     format!("{sessions}, and a worktree is being created."),
@@ -210,22 +211,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             push_too_soon(&mut lines, app);
             draw_popup(f, " Stop Claude ", lines, &[("y", "stop"), CANCEL]);
         }
-        Mode::Help => {
-            let area = f.area();
-            let lines = help_lines(
-                area.width,
-                area.height,
-                app.focus_key.label(),
-                app.open_in_window,
-            );
-            draw_popup(
-                f,
-                " Help ",
-                lines,
-                &[("", "any key closes"), ("⌥ + key", "also runs it")],
-            );
-        }
-        Mode::Normal => {}
+        // Drawn below: it notes in `app` how far it can scroll.
+        Mode::Help | Mode::Normal => {}
+    }
+    if matches!(app.mode, Mode::Help) {
+        draw_help(f, app);
     }
 }
 
@@ -292,15 +282,9 @@ const LEGEND: &[(&str, &str)] = &[
     ("", "other keys cancel · y f work after 0.4 s"),
 ];
 
-/// The help text for a screen `width` × `height`. Sections that don't
-/// fit are left out (the pane's first, then the legend, then the
-/// prompt's), with a note naming them when there's a row for it.
-fn help_lines(
-    width: u16,
-    height: u16,
-    focus_key: &str,
-    open_in_window: bool,
-) -> Vec<Line<'static>> {
+/// The help text: the sidebar's keys, the pane's, the icons and the
+/// prompt's keys.
+fn help_lines(focus_key: &str, open_in_window: bool) -> Vec<Line<'static>> {
     let accent = Style::new().fg(ACCENT).bold();
     let key_text = |key: &str| key.replace("{key}", focus_key);
     let opens = if open_in_window {
@@ -314,57 +298,60 @@ fn help_lines(
             Span::raw(desc.replace("{opens}", opens)),
         ])
     };
-    // Rows a set of lines takes in the popup (see `draw_popup`), wrapped.
-    let inner = popup_width(width).saturating_sub(POPUP_CHROME);
-    let rows = |lines: &[Line<'static>]| {
-        Paragraph::new(lines.to_vec())
-            .wrap(Wrap { trim: false })
-            .line_count(inner)
-    };
-    let section = |title: &'static str, keys: &[(&str, &str)]| {
-        let mut lines = vec![Line::default(), Line::from(title.bold())];
-        lines.extend(keys.iter().map(row));
-        lines
-    };
-    // In display order, with their priority (lower is kept first) and the
-    // name the note uses.
-    let sections = [
-        (section("In the Claude pane", PANE_KEYS), 0, "pane keys"),
-        (section("Icons and confirmations", LEGEND), 1, "icons"),
-        (section("In a prompt", PROMPT_KEYS), 2, "prompt keys"),
-    ];
     let mut lines: Vec<Line> = KEYS.iter().map(row).collect();
-    // Borders and a margin row above and below.
-    let budget = usize::from(height).saturating_sub(4);
-    let mut used = rows(&lines);
-    let mut shown = [false; 3];
-    for priority in 0..3 {
-        for (i, (lines, p, _)) in sections.iter().enumerate() {
-            let n = rows(lines);
-            if *p == priority && used + n <= budget {
-                used += n;
-                shown[i] = true;
-            }
-        }
-    }
-    let mut left_out = vec![];
-    for ((section, _, name), shown) in sections.into_iter().zip(shown) {
-        if shown {
-            lines.extend(section);
-        } else {
-            left_out.push(name);
-        }
-    }
-    let note = Line::from(format!(
-        "A taller window also shows {}.",
-        left_out.join(", ")
-    ));
-    if !left_out.is_empty() && used + 1 + rows(std::slice::from_ref(&note)) <= budget {
+    for (title, keys) in [
+        ("In the Claude pane", PANE_KEYS),
+        ("Icons and confirmations", LEGEND),
+        ("In a prompt", PROMPT_KEYS),
+    ] {
         lines.push(Line::default());
-        lines.push(note);
+        lines.push(Line::from(title.bold()));
+        lines.extend(keys.iter().map(row));
     }
     lines
 }
+
+/// The help popup. On a screen too short for all of it, it scrolls (see
+/// `App::help_scroll`) and shows a scrollbar on its right border.
+fn draw_help(f: &mut Frame, app: &mut App) {
+    let screen = f.area();
+    let lines = help_lines(app.focus_key.label(), app.open_in_window);
+    let width = popup_fit_width(screen.width, &lines, HELP_HINT);
+    let text = Paragraph::new(lines).wrap(Wrap { trim: false });
+    let total = text.line_count(width.saturating_sub(POPUP_CHROME)) as u16;
+    // Borders, and a margin row above and below.
+    let height = (total + 2).min(screen.height.saturating_sub(2));
+    let rows = height.saturating_sub(2);
+    let max = total.saturating_sub(rows);
+    app.help_view = (rows, max);
+    app.help_scroll = app.help_scroll.min(max);
+    let hint = if max > 0 { HELP_SCROLL_HINT } else { HELP_HINT };
+    let area = centered(screen, width, height);
+    f.render_widget(Clear, area);
+    let block = popup_block(" Help ", hint).padding(Padding::horizontal(1));
+    f.render_widget(text.scroll((app.help_scroll, 0)).block(block), area);
+    if max > 0 {
+        let mut bar = ScrollbarState::new(usize::from(max) + 1)
+            .position(usize::from(app.help_scroll))
+            .viewport_content_length(usize::from(rows));
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(None)
+                .thumb_style(Style::new().fg(ACCENT)),
+            Rect {
+                y: area.y + 1,
+                height: rows,
+                ..area
+            },
+            &mut bar,
+        );
+    }
+}
+
+const HELP_HINT: &[(&str, &str)] = &[("", "any key closes"), ("⌥ + key", "also runs it")];
+const HELP_SCROLL_HINT: &[(&str, &str)] = &[("↑↓", "scroll"), ("", "other keys close")];
 
 /// A session at `path` is running (so removing it would stop Claude).
 fn running_at(app: &App, path: &Path) -> bool {
@@ -513,6 +500,17 @@ fn panel(focused: bool) -> Block<'static> {
 }
 
 /// The shown Claude session in a bordered terminal.
+/// What a session's window title says it's about, for the pane's header.
+/// Claude starts its title with a status glyph (a spinner while working),
+/// which the header's state label already covers, and says just "Claude
+/// Code" until it has a topic, which the header already says.
+fn topic(title: &str) -> Option<&str> {
+    let t = title
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_end();
+    (!t.is_empty() && t != "Claude Code").then_some(t)
+}
+
 fn draw_session(f: &mut Frame, app: &App, area: Rect) {
     let Some(s) = app.shown_session() else {
         return;
@@ -539,12 +537,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
             title.push_str(&format!(" +{n}"));
         }
     }
-    if let Some(t) = parser
-        .callbacks()
-        .title
-        .as_deref()
-        .filter(|t| !t.is_empty())
-    {
+    if let Some(t) = parser.callbacks().title.as_deref().and_then(topic) {
         title.push_str(&format!(" — {t}"));
     }
     let (state, state_style) = session_state(app, s);
@@ -935,16 +928,20 @@ fn popup_width(screen_width: u16) -> u16 {
     screen_width.saturating_sub(2).min(64)
 }
 
+/// The width of a popup for `lines` and `hint`, on a screen
+/// `screen_width` wide: as wide as they are, within `popup_width`.
+fn popup_fit_width(screen_width: u16, lines: &[Line], hint: &[(&str, &str)]) -> u16 {
+    let content = lines.iter().map(Line::width).max().unwrap_or(0);
+    let width = content.max(hint_line(hint, false).width()) as u16 + POPUP_CHROME;
+    width.min(popup_width(screen_width))
+}
+
 /// A popup sized to fit its content (wrapping on narrow screens), with key
 /// hints on the bottom border.
 fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, hint: &[(&str, &str)]) {
-    const CHROME: u16 = POPUP_CHROME;
-    let content = lines.iter().map(Line::width).max().unwrap_or(0);
-    let width = content.max(hint_line(hint, false).width()) as u16 + CHROME;
-    let width = width.min(popup_width(f.area().width));
-
+    let width = popup_fit_width(f.area().width, &lines, hint);
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
-    let height = text.line_count(width.saturating_sub(CHROME)) as u16 + 2;
+    let height = text.line_count(width.saturating_sub(POPUP_CHROME)) as u16 + 2;
     let area = centered(f.area(), width, height);
     f.render_widget(Clear, area);
     let block = popup_block(title, hint).padding(Padding::horizontal(1));
@@ -1126,16 +1123,26 @@ mod tests {
     }
 
     #[test]
-    fn help_fits_short_screen() {
-        assert!(help_lines(100, 16, "⌃\\", false).len() + 4 <= 16);
-        assert!(help_lines(100, 18, "⌃\\", false).len() + 4 <= 18);
-        let full: Vec<String> = help_lines(100, 40, "⌃\\", false)
-            .iter()
-            .map(|l| l.to_string())
-            .collect();
-        assert!(full.iter().any(|l| l == "In the Claude pane"));
-        assert!(full.iter().any(|l| l.starts_with("⌃\\")), "{full:?}");
-        assert!(full.len() + 4 <= 40);
+    fn help_scrolls_on_a_short_screen() {
+        let mut app = app_with_session(b"");
+        app.mode = Mode::Help;
+        let all = render(&mut app, 100, 60).join("\n");
+        assert!(all.contains("any key closes"), "fits: {all}");
+        assert_eq!(app.help_view.1, 0);
+
+        let top = render(&mut app, 100, 20).join("\n");
+        let (rows, max) = app.help_view;
+        assert_eq!(rows, 16, "borders and a margin row above and below");
+        assert!(max > 0);
+        assert!(top.contains("↑↓ scroll · other keys close"), "{top}");
+        assert!(top.contains("move · g G first / last"), "{top}");
+        assert!(!top.contains("delete word"), "{top}");
+
+        app.help_scroll = u16::MAX;
+        let bottom = render(&mut app, 100, 20).join("\n");
+        assert_eq!(app.help_scroll, max, "clamped");
+        assert!(bottom.contains("delete word"), "{bottom}");
+        assert!(!bottom.contains("first / last"), "{bottom}");
     }
 
     #[test]
@@ -1278,7 +1285,7 @@ mod tests {
     #[test]
     fn help_says_where_enter_starts_claude() {
         let text = |window| {
-            help_lines(100, 40, "⌃\\", window)
+            help_lines("⌃\\", window)
                 .iter()
                 .map(|l| l.to_string())
                 .collect::<Vec<_>>()
@@ -1288,11 +1295,7 @@ mod tests {
         assert!(text(true).contains("or start it in a Ghostty window"));
         // Within the popup (64 wide, less borders and padding): no wrapping.
         for window in [false, true] {
-            assert!(
-                help_lines(100, 40, "⌃\\", window)
-                    .iter()
-                    .all(|l| l.width() <= 60)
-            );
+            assert!(help_lines("⌃\\", window).iter().all(|l| l.width() <= 60));
         }
         assert!(!text(true).contains("in the pane\n"));
     }
@@ -1388,28 +1391,28 @@ mod tests {
     }
 
     #[test]
-    fn help_has_a_legend_and_says_what_it_left_out() {
-        let text = |w, h| {
-            help_lines(w, h, "⌃\\", false)
-                .iter()
-                .map(|l| l.to_string())
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let full = text(100, 40);
+    fn header_topic_drops_claude_status_glyph() {
+        assert_eq!(topic("✳ Printing integers"), Some("Printing integers"));
+        assert_eq!(topic("⠂ Fixing the build"), Some("Fixing the build"));
+        assert_eq!(topic("✳ Claude Code"), None);
+        assert_eq!(topic(""), None);
+        assert_eq!(topic("vim"), Some("vim"));
+    }
+
+    #[test]
+    fn help_has_a_legend() {
+        let full = help_lines("⌃\\", false)
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(full.contains("Icons and confirmations"), "{full}");
         for icon in ["●", "○", "◆", "◇", "⊘", "✗", "!", "✓", "◉", "■"] {
             assert!(full.contains(icon), "{icon} in the legend");
         }
         assert!(full.contains("other keys cancel"), "{full}");
-        assert!(!full.contains("taller window"), "{full}");
-        // Shorter: the pane keys stay, the rest is named.
-        let short = text(100, 30);
-        assert!(short.contains("In the Claude pane"), "{short}");
-        assert!(
-            short.contains("A taller window also shows icons, prompt keys."),
-            "{short}"
-        );
+        assert!(full.contains("In the Claude pane"), "{full}");
+        assert!(full.lines().any(|l| l.starts_with("⌃\\")), "{full}");
     }
 
     #[test]
@@ -1419,7 +1422,7 @@ mod tests {
         for (w, h) in [(50, 40), (40, 24), (100, 16)] {
             let rows = render(&mut app, w, h);
             assert!(
-                rows.iter().any(|r| r.contains("any key closes")),
+                rows.iter().any(|r| r.contains("other keys close")),
                 "{w}x{h}: the bottom border is on screen\n{}",
                 rows.join("\n")
             );
