@@ -11,17 +11,20 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 │   ○  fix-login-redirect  ││                                                   │
 │ api-server (1)           ││ > _                                               │
 │   ◆! main                ││                                                   │
-╰──────────────────────────╯╰ ⌃\ sidebar ───────────────────────────────────────╯
+╰──────────────────────────╯╰ ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? keys ─────╯
 ```
 
 - **Sidebar grouped by git repository**, listing every worktree of each repo.
-- **New worktree from a prompt** (`n`): type what you want Claude to do. A short
-  kebab-case name is generated from the prompt (via `claude -p --model haiku`,
+- **New worktree from a prompt** (`n`, or `⌥N` from anywhere, even while
+  typing to Claude): type what you want Claude to do. A short kebab-case name is generated from the prompt (via `claude -p --model haiku`,
   with a local fallback), a branch + worktree of that name is created off the
   repo's current `HEAD`, and Claude Code starts in it with your prompt.
 - **Claude runs in the right pane**, next to the sidebar, which stays visible
   and navigable. Each worktree keeps its own Claude session running while you
-  look at others. `Ctrl-\` moves the keyboard between the sidebar and Claude.
+  look at others. `Ctrl-\` moves the keyboard between the sidebar and Claude,
+  and holding `⌥` (Option) uses the sidebar's keys without leaving Claude:
+  `⌥J`/`⌥K` switch to the next / previous worktree's Claude, `⌥N` starts a
+  new one, `⌥?` lists the keys.
 - **Enter** on a worktree focuses its Claude, or starts one there (`claude
   --continue` if it has a previous conversation); on a repository it opens
   Claude in its main worktree (the same session as the main worktree's row).
@@ -82,7 +85,8 @@ Every key goes to Claude (including `Ctrl-C`, `Esc`, `Shift-Tab`, `Ctrl-R`,
 
 | Key             | Action                                                          |
 | --------------- | --------------------------------------------------------------- |
-| `Ctrl-\`        | back to the sidebar (Claude keeps running)                      |
+| `Ctrl-\`, `⌥H`  | back to the sidebar (Claude keeps running)                      |
+| `⌥` + a sidebar key | that key's sidebar action, for `j k J K g G l n x d a r ? q` (see [Option keys](#option-keys)) |
 | `Ctrl-Z`        | disabled (nothing in the pane could resume a suspended Claude)  |
 | `Enter`         | once Claude has exited: restart it (`--continue`)               |
 | `x`             | once Claude has exited: close the session                       |
@@ -102,6 +106,45 @@ notification setting), `◉` running, `◌` stopping, `✓` exited, `✗` failed
 was stopped. Quitting stops all sessions; `Enter` later resumes with
 `--continue`. Claude's own copy (OSC 52) reaches your clipboard; the
 terminal's mouse selection works too, but spans the sidebar.
+
+### Option keys
+
+Holding `⌥` with a sidebar key does what the key does in the sidebar, from
+anywhere, so you can drive meat-proxy without leaving Claude:
+
+| Key                  | Action                                                       |
+| -------------------- | ------------------------------------------------------------ |
+| `⌥J` / `⌥K`          | next / previous worktree; the keyboard stays with Claude if that one has a session, else goes to the sidebar |
+| `⌥⇧J` / `⌥⇧K`        | next / previous repository                                   |
+| `⌥G` / `⌥⇧G`         | first / last row                                             |
+| `⌥H`                 | back to the sidebar                                          |
+| `⌥L`                 | focus the selection's Claude, or start one                   |
+| `⌥N`                 | new worktree from a prompt, in this worktree's repo          |
+| `⌥X`                 | stop this Claude (asks first) · close it once exited         |
+| `⌥D`                 | remove this worktree (asks first)                            |
+| `⌥A` / `⌥R`          | add a repository / refresh                                   |
+| `⌥?`                 | help                                                         |
+| `⌥Q`                 | quit (asks first while Claude sessions run)                  |
+
+A popup opened from the pane (the prompt, help, a confirmation) gives the
+keyboard back to Claude when it closes. A new worktree's Claude takes over
+once it's ready, unless you've typed to the old one meanwhile.
+
+**What this takes from Claude.** Claude Code (2.1.333) uses these `⌥` keys:
+`⌥B` `⌥F` (word left / right), `⌥D` (delete word forward), `⌥Y` (paste an
+earlier cut), `⌥⌫`, `⌥←` `⌥→`, `⌥↑` `⌥↓`, `⌥Enter` (newline), `⌥O` (fast
+mode), `⌥P` (model picker), `⌥T` (thinking) and `⌥W` (workflow keyword).
+Only `⌥D` is taken by meat-proxy; all the others still reach Claude, which is
+why `o` and `w` have no `⌥` form. (Giving up the prompt-editing ones, `⌥B`
+`⌥F` `⌥D` `⌥Y` `⌥⌫` `⌥←` `⌥→`, is fine if more keys are needed later.)
+
+**Terminal setup.** On macOS, Option types characters (`⌥N` is the `˜` dead
+key) unless the terminal sends it as Alt. In Ghostty set
+`macos-option-as-alt = left` (or `true`) in its config; `left` keeps the
+right Option key for typing characters such as `é` or, on some layouts, `@`.
+Without it the `⌥` keys do nothing, and `Ctrl-\` and the sidebar keys are
+the way around. In terminals without the kitty keyboard protocol (Ghostty
+has it), `Esc` quickly followed by a letter reads as `⌥` + that letter.
 
 ## Configuration (env vars)
 

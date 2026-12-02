@@ -115,6 +115,42 @@ pub enum Focus {
     Pane,
 }
 
+/// The sidebar keys that also work from the Claude pane with ⌥ held, plus
+/// `h` (back to the sidebar). Claude Code 2.1.333 binds ⌥B ⌥F ⌥D ⌥Y in its
+/// prompt and ⌥O ⌥P ⌥T ⌥W app-wide; of those only ⌥D (delete word forward)
+/// is taken here.
+const ALT_COMMANDS: &str = "jkJKgGhlnxdar?q";
+
+/// The plain sidebar key for an ⌥ command chord, so `on_key_normal` handles
+/// both. With the kitty keyboard protocol ⌥⇧J arrives as ⌥⇧j and ⌥? as ⌥⇧/
+/// (the base key plus Shift), so those are mapped back.
+fn alt_command(key: &KeyEvent) -> Option<KeyEvent> {
+    let mods = key.modifiers;
+    if !mods.contains(KeyModifiers::ALT)
+        || mods.intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
+    {
+        return None;
+    }
+    let KeyCode::Char(c) = key.code else {
+        return None;
+    };
+    let c = match c {
+        '/' if mods.contains(KeyModifiers::SHIFT) => '?',
+        c if mods.contains(KeyModifiers::SHIFT) => c.to_ascii_uppercase(),
+        c => c,
+    };
+    ALT_COMMANDS
+        .contains(c)
+        .then(|| KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE))
+}
+
+/// Where the user was when a creation was submitted, to tell whether they
+/// have moved on by the time it's done.
+struct CreateOrigin {
+    target: Option<PathBuf>,
+    focus: Focus,
+}
+
 /// The message on the status line.
 pub struct Status {
     pub text: String,
@@ -186,8 +222,12 @@ pub struct App {
     pub pane_size: Option<(u16, u16)>,
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
-    /// What was selected when the pending creation was submitted.
-    create_origin: Option<PathBuf>,
+    /// Where the user was when the pending creation was submitted; `None`
+    /// once they have typed into a Claude since.
+    create_origin: Option<CreateOrigin>,
+    /// An ⌥ command or popup took the keyboard from the pane: give it back
+    /// once it's done (see `ensure_focus_valid`).
+    return_to_pane: bool,
     next_session_id: SessionId,
     /// An unsent prompt (cancelled, or whose creation failed), restored on
     /// the next `n`.
@@ -258,6 +298,7 @@ impl App {
             details: HashMap::new(),
             pending: None,
             create_origin: None,
+            return_to_pane: false,
             next_session_id: 1,
             draft: String::new(),
             reload: false,
@@ -435,12 +476,18 @@ impl App {
     }
 
     /// Return focus to the sidebar if the pane can't have it (no session
-    /// shown, or a popup is open).
+    /// shown, or a popup is open). A popup or ⌥ command that took it from
+    /// the pane gives it back when done, if a session is shown then.
     pub fn ensure_focus_valid(&mut self) {
-        if self.focus == Focus::Pane
-            && (self.shown_session().is_none() || !matches!(self.mode, Mode::Normal))
-        {
+        let popup = !matches!(self.mode, Mode::Normal);
+        if self.focus == Focus::Pane && (popup || self.shown_session().is_none()) {
+            self.return_to_pane = popup;
             self.set_focus(Focus::Sidebar);
+        } else if self.return_to_pane && !popup {
+            self.return_to_pane = false;
+            if self.shown_session().is_some() {
+                self.set_focus(Focus::Pane);
+            }
         }
     }
 
@@ -723,8 +770,9 @@ impl App {
     /// Poll the background worktree-creation job. A new worktree always
     /// gets a Claude session in the pane, even in window mode or while a
     /// popup is open. It takes focus only if the user is still where they
-    /// were when they submitted (no popup, sidebar focused, same
-    /// selection); otherwise it starts in the background.
+    /// were when they submitted (no popup, same focus and selection, and
+    /// nothing typed into a Claude since); otherwise it starts in the
+    /// background.
     pub fn poll(&mut self) -> Action {
         let Some(rx) = &self.pending else {
             return Action::None;
@@ -737,9 +785,11 @@ impl App {
         let origin = self.create_origin.take();
         match done.result {
             Ok(path) => {
-                let unmoved = matches!(self.mode, Mode::Normal)
-                    && self.focus == Focus::Sidebar
-                    && self.selected_target().ok().flatten() == origin;
+                let unmoved = origin.is_some_and(|o| {
+                    matches!(self.mode, Mode::Normal)
+                        && self.focus == o.focus
+                        && self.selected_target().ok().flatten() == o.target
+                });
                 if let Some(loaded) = done.loaded {
                     self.apply_loaded(loaded);
                 }
@@ -747,9 +797,10 @@ impl App {
                 let name = path_name(&path);
                 let session = Session::New(done.prompt);
                 if unmoved {
+                    // Leave the pane it was submitted from (if any) the way
+                    // the focus key would, before the new one takes over.
+                    self.set_focus(Focus::Sidebar);
                     self.select_path(&path);
-                }
-                if unmoved {
                     self.info(format!("Created {name}"));
                 } else {
                     self.info(format!("Claude started in {name} — select it and press ⏎"));
@@ -778,7 +829,7 @@ impl App {
         let reload = self.reload;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
-        self.create_origin = self.selected_target().ok().flatten();
+        self.mark_create_origin();
         self.busy = Some("Creating".into());
         self.info("");
         std::thread::spawn(move || {
@@ -793,6 +844,28 @@ impl App {
         });
     }
 
+    fn mark_create_origin(&mut self) {
+        self.create_origin = Some(CreateOrigin {
+            target: self.selected_target().ok().flatten(),
+            focus: self.focus,
+        });
+    }
+
+    /// Open the new-worktree prompt in the selected repo, with the draft.
+    fn open_new_worktree(&mut self) {
+        if self.is_creating() {
+            self.info("Still creating the previous worktree…");
+        } else if let Some(repo) = self.selected_repo() {
+            self.mode = Mode::NewWorktree {
+                repo,
+                input: std::mem::take(&mut self.draft),
+                error: None,
+            };
+        } else {
+            self.info("Add a repository first (a)");
+        }
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
         let action = if self.focus == Focus::Pane && matches!(self.mode, Mode::Normal) {
             self.on_key_pane(key)
@@ -804,12 +877,23 @@ impl App {
     }
 
     /// Keys while the pane has focus: all go to Claude except the focus
-    /// key (and Ctrl-Z, which would suspend it with nothing to resume it).
+    /// key, the ⌥ commands and Ctrl-Z (which would suspend it with nothing
+    /// to resume it).
     fn on_key_pane(&mut self, key: KeyEvent) -> Action {
         if self.focus_key.matches(&key) {
             self.set_focus(Focus::Sidebar);
             return Action::None;
         }
+        if let Some(command) = alt_command(&key) {
+            // Run it as the sidebar would, then come back (unless it was
+            // ⌥H, or what's selected then has no Claude).
+            self.set_focus(Focus::Sidebar);
+            self.return_to_pane = true;
+            return self.on_key_normal(command);
+        }
+        // Busy with this Claude: a creation finishing now mustn't take
+        // the keyboard away.
+        self.create_origin = None;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let Some(path) = self.selected_target().ok().flatten() else {
             return Action::None;
@@ -1042,6 +1126,7 @@ impl App {
     /// single line), ignore everywhere else so pasted text never runs as keys.
     pub fn on_paste(&mut self, text: &str) {
         if self.focus == Focus::Pane {
+            self.create_origin = None;
             if let Some(s) = self.shown_session()
                 && s.is_running()
             {
@@ -1124,6 +1209,9 @@ impl App {
                         error: Some("Type what Claude should work on".into()),
                     };
                 } else {
+                    // Back to the pane first if it came from there, so that
+                    // is where the user was.
+                    self.ensure_focus_valid();
                     self.start_create(repo, prompt);
                 }
             }
@@ -1175,6 +1263,7 @@ impl App {
             }
             return Action::None;
         }
+        let key = alt_command(&key).unwrap_or(key);
         match key.code {
             KeyCode::Char('q') => return self.quit_request(),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
@@ -1206,19 +1295,9 @@ impl App {
                     "Enter opens Claude in this pane"
                 });
             }
-            KeyCode::Char('n') => {
-                if self.is_creating() {
-                    self.info("Still creating the previous worktree…");
-                } else if let Some(repo) = self.selected_repo() {
-                    self.mode = Mode::NewWorktree {
-                        repo,
-                        input: std::mem::take(&mut self.draft),
-                        error: None,
-                    };
-                } else {
-                    self.info("Add a repository first (a)");
-                }
-            }
+            KeyCode::Char('n') => self.open_new_worktree(),
+            // From the pane, ⌥H stays here.
+            KeyCode::Char('h') => self.return_to_pane = false,
             KeyCode::Enter | KeyCode::Right | KeyCode::Char('o') | KeyCode::Char('l') => {
                 let path = match self.selected_target() {
                     Ok(Some(path)) => path,
@@ -1780,7 +1859,7 @@ mod tests {
         // Unmoved: focus the new session.
         let mut app = pane_app();
         app.list.select(Some(0));
-        app.create_origin = app.selected_target().unwrap();
+        app.mark_create_origin();
         finish_creation(&mut app, NEW);
         assert!(matches!(app.poll(), Action::StartPane { focus: true, .. }));
         assert_eq!(app.selected_target().unwrap().unwrap(), PathBuf::from(NEW));
@@ -1788,19 +1867,184 @@ mod tests {
         // Moved the selection: start in the background.
         let mut app = pane_app();
         app.list.select(Some(0));
-        app.create_origin = app.selected_target().unwrap();
+        app.mark_create_origin();
         app.list.select(Some(3));
         finish_creation(&mut app, NEW);
         assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
         assert_eq!(app.list.selected(), Some(3));
 
-        // Typing in another pane: same.
+        // Went to another pane since: same.
         let (mut app, _, _rx) = focused_app();
-        app.create_origin = app.selected_target().unwrap();
+        app.set_focus(Focus::Sidebar);
+        app.mark_create_origin();
+        app.set_focus(Focus::Pane);
         finish_creation(&mut app, NEW);
         assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
         assert_eq!(app.focus, Focus::Pane);
         assert_eq!(app.list.selected(), Some(2));
+    }
+
+    fn type_prompt(app: &mut App, text: &str) {
+        for c in text.chars() {
+            app.on_key(key(KeyCode::Char(c)));
+        }
+    }
+
+    fn alt(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::ALT)
+    }
+
+    #[test]
+    fn alt_commands_map_to_sidebar_keys() {
+        let a = KeyModifiers::ALT;
+        let sh = KeyModifiers::SHIFT;
+        let cmd = |code, mods| alt_command(&KeyEvent::new(code, mods)).map(|k| k.code);
+        assert_eq!(cmd(KeyCode::Char('n'), a), Some(KeyCode::Char('n')));
+        // Legacy (ESC J) and kitty (⌥⇧ + base key) spellings.
+        assert_eq!(cmd(KeyCode::Char('J'), a | sh), Some(KeyCode::Char('J')));
+        assert_eq!(cmd(KeyCode::Char('j'), a | sh), Some(KeyCode::Char('J')));
+        assert_eq!(cmd(KeyCode::Char('?'), a), Some(KeyCode::Char('?')));
+        assert_eq!(cmd(KeyCode::Char('/'), a | sh), Some(KeyCode::Char('?')));
+        assert_eq!(cmd(KeyCode::Char('n'), KeyModifiers::NONE), None);
+        assert_eq!(cmd(KeyCode::Char('n'), a | KeyModifiers::CONTROL), None);
+        assert_eq!(cmd(KeyCode::Enter, a), None, "⌥⏎ is Claude's newline");
+        // Claude Code 2.1.333's ⌥ keys, but for ⌥D (delete word forward).
+        for c in "bfyoptw".chars() {
+            assert_eq!(cmd(KeyCode::Char(c), a), None, "⌥{c} is Claude's");
+        }
+    }
+
+    #[test]
+    fn alt_n_in_pane_opens_prompt_and_esc_returns() {
+        let (mut app, _, rx) = focused_app();
+        app.on_key(alt('n'));
+        assert!(matches!(app.mode, Mode::NewWorktree { repo: 0, .. }));
+        assert_eq!(app.focus, Focus::Sidebar, "the prompt has the keyboard");
+        type_prompt(&mut app, "hi");
+        assert_eq!(input(&app), "hi", "typed into the prompt");
+        assert!(
+            rx.try_recv().is_err(),
+            "⌥N and the prompt never reach Claude"
+        );
+
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.focus, Focus::Pane, "back to the pane");
+        assert_eq!(app.list.selected(), Some(2));
+        app.on_key(key(KeyCode::Char('x')));
+        app.on_key(ctrl('n'));
+        assert_eq!(sent(&rx), b"x\x0e", "⌃N is Claude's");
+
+        // The draft comes back, also from an exited session.
+        app.sessions.get_mut(&wt_a()).unwrap().state = State::Exited(exit(0, None));
+        app.on_key(alt('n'));
+        assert_eq!(input(&app), "hi");
+    }
+
+    #[test]
+    fn alt_keys_in_sidebar_act_like_plain_ones() {
+        let mut app = pane_app();
+        app.list.select(Some(3));
+        app.on_key(alt('n'));
+        assert!(matches!(app.mode, Mode::NewWorktree { .. }));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.on_key(KeyEvent::new(
+            KeyCode::Char('/'),
+            KeyModifiers::ALT | KeyModifiers::SHIFT,
+        ));
+        assert!(matches!(app.mode, Mode::Help));
+    }
+
+    #[test]
+    fn alt_j_k_switch_sessions_without_leaving_the_pane() {
+        let (mut app, _, rx_a) = focused_app();
+        let (_, rx_b) = add_fake(&mut app, Path::new("/nonexistent/repo.worktrees/b"));
+        app.on_key(alt('j'));
+        assert_eq!(app.list.selected(), Some(3));
+        assert_eq!(app.focus, Focus::Pane, "b's Claude has the keyboard");
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(sent(&rx_b), b"1");
+
+        app.on_key(alt('k'));
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(sent(&rx_a), b"2");
+
+        // main has no Claude: the sidebar gets the keyboard, and ⌥L starts
+        // one there.
+        app.on_key(alt('k'));
+        assert_eq!(app.list.selected(), Some(1));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(matches!(
+            app.on_key(alt('l')),
+            Action::StartPane { focus: true, .. }
+        ));
+    }
+
+    #[test]
+    fn alt_h_and_popups_from_the_pane() {
+        let (mut app, _, rx) = focused_app();
+        app.on_key(alt('h'));
+        assert_eq!(app.focus, Focus::Sidebar, "⌥H stays in the sidebar");
+        app.set_focus(Focus::Pane);
+
+        // Help, quit and stop all come back to the pane when cancelled.
+        let help = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        for (open, popup) in [(help, "help"), (alt('q'), "quit"), (alt('x'), "stop")] {
+            app.on_key(open);
+            assert!(!matches!(app.mode, Mode::Normal), "{popup}");
+            app.on_key(key(KeyCode::Esc));
+            assert!(matches!(app.mode, Mode::Normal), "{popup}");
+            assert_eq!(app.focus, Focus::Pane, "{popup}");
+        }
+        app.on_key(alt('d'));
+        assert!(matches!(app.mode, Mode::ConfirmRemove { .. }));
+        app.on_key(key(KeyCode::Esc));
+        assert!(rx.try_recv().is_err(), "nothing reached Claude");
+
+        // ⌥ keys that aren't commands go to Claude.
+        app.on_key(alt('o'));
+        app.on_key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::ALT));
+        assert_eq!(sent(&rx), b"\x1bo\x1bb");
+    }
+
+    #[test]
+    fn creation_from_pane_takes_focus_unless_typed_into_claude() {
+        const NEW: &str = "/nonexistent/repo.worktrees/new";
+        let submit = |app: &mut App| {
+            app.on_key(alt('n'));
+            type_prompt(app, "do it");
+            app.on_key(key(KeyCode::Enter));
+            assert!(app.is_creating());
+            assert_eq!(app.focus, Focus::Pane, "back to the pane while it's made");
+            // The test's stand-in for the background job.
+            app.pending = None;
+        };
+
+        // Idle meanwhile: the new worktree's Claude takes over.
+        let (mut app, _, rx) = focused_app();
+        submit(&mut app);
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: true, .. }));
+        assert_eq!(app.selected_target().unwrap().unwrap(), PathBuf::from(NEW));
+        assert!(rx.try_recv().is_err(), "the old Claude got no keys");
+
+        // Typed into the old Claude meanwhile: it keeps the keyboard.
+        let (mut app, _, rx) = focused_app();
+        submit(&mut app);
+        app.on_key(key(KeyCode::Char('z')));
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
+        assert_eq!(app.list.selected(), Some(2));
+        assert_eq!(app.focus, Focus::Pane);
+        assert_eq!(sent(&rx), b"z");
+
+        // A paste counts as typing.
+        let (mut app, _, _rx) = focused_app();
+        submit(&mut app);
+        app.on_paste("more");
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
     }
 
     #[test]
@@ -1810,14 +2054,14 @@ mod tests {
         let mut app = pane_app();
         app.open_in_window = true;
         app.list.select(Some(0));
-        app.create_origin = app.selected_target().unwrap();
+        app.mark_create_origin();
         finish_creation(&mut app, NEW);
         assert!(matches!(app.poll(), Action::StartPane { focus: true, .. }));
 
         // A popup is open: start now, in the background, popup untouched.
         let mut app = pane_app();
         app.list.select(Some(0));
-        app.create_origin = app.selected_target().unwrap();
+        app.mark_create_origin();
         app.mode = Mode::Help;
         finish_creation(&mut app, NEW);
         assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
@@ -2138,7 +2382,7 @@ mod tests {
         // So the new row is found and its session shown and focused.
         let (mut app, _rx) = git_app(&root);
         fake_spawns(&mut app);
-        app.create_origin = app.selected_target().unwrap();
+        app.mark_create_origin();
         app.pending = Some({
             let (tx, rx) = mpsc::channel();
             tx.send(CreateResult {

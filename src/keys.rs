@@ -44,6 +44,8 @@ pub fn encode(key: &KeyEvent, app_cursor: bool) -> Option<Vec<u8>> {
 
     Some(match key.code {
         KeyCode::Char(c) if ctrl => with_alt(vec![ctrl_byte(c)?]),
+        // The kitty protocol reports ⌥⇧J as ⌥⇧ plus the base key, j.
+        KeyCode::Char(c) if shift => with_alt(c.to_ascii_uppercase().to_string().into_bytes()),
         KeyCode::Char(c) => with_alt(c.to_string().into_bytes()),
         KeyCode::Enter if shift || alt => b"\x1b\r".to_vec(),
         // Legacy terminals have no Ctrl+Enter; it arrives as a plain Enter.
@@ -180,6 +182,8 @@ mod tests {
         assert_eq!(enc_b(KeyCode::Char('x'), A), b"\x1bx");
         assert_eq!(enc_b(KeyCode::Char('a'), A | C), [0x1b, 0x01]);
         assert_eq!(enc_b(KeyCode::Backspace, A), [0x1b, 0x7f]);
+        assert_eq!(enc_b(KeyCode::Char('j'), A | S), b"\x1bJ");
+        assert_eq!(enc_b(KeyCode::Char('J'), A | S), b"\x1bJ");
     }
 
     #[test]

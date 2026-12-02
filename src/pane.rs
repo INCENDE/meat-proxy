@@ -35,9 +35,25 @@ impl From<portable_pty::ExitStatus> for ExitInfo {
     fn from(st: portable_pty::ExitStatus) -> Self {
         ExitInfo {
             code: st.exit_code(),
-            signal: st.signal().map(String::from),
+            signal: st.signal().map(signal_name),
             success: st.success(),
         }
+    }
+}
+
+/// portable-pty names signals with `strsignal`, which on recent macOS
+/// appends the number ("Hangup: 1"); keep just the name, except for an
+/// unknown signal, where the number is all there is.
+fn signal_name(desc: &str) -> String {
+    match desc.rsplit_once(": ") {
+        Some((name, num))
+            if !name.starts_with("Unknown")
+                && !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            name.into()
+        }
+        _ => desc.into(),
     }
 }
 
@@ -632,6 +648,14 @@ mod pty_tests {
         s.send(b"\r".to_vec());
         assert!(wait_until(|| text(&s.parser).contains("40 120")));
         assert!(wait_exit(&rx).success);
+    }
+
+    #[test]
+    fn signal_name_drops_number() {
+        assert_eq!(signal_name("Hangup: 1"), "Hangup");
+        assert_eq!(signal_name("Hangup"), "Hangup");
+        assert_eq!(signal_name("Unknown signal: 99"), "Unknown signal: 99");
+        assert_eq!(signal_name("a: b"), "a: b");
     }
 
     #[test]
