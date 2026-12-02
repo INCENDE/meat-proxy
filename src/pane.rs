@@ -6,6 +6,7 @@
 //! main thread draws from the shared parser.
 
 use crate::event::AppEvent;
+use crate::hook::HookKind;
 use crate::keys;
 use portable_pty::CommandBuilder;
 use std::path::PathBuf;
@@ -109,6 +110,13 @@ pub enum Change {
 /// How long the screen must stop looking busy before a turn counts as
 /// finished. A redraw read half-way can briefly lose the status line.
 pub const SETTLE: Duration = Duration::from_millis(800);
+
+/// Busy frames this long after an Ask hook mean no dialog is open: another
+/// hook allowed the call, or the user answered before the hook arrived.
+pub const ASK_GRACE: Duration = Duration::from_millis(300);
+
+/// How long a hook and the screen each wait for the other to agree.
+pub const HOOK_GRACE: Duration = Duration::from_secs(3);
 
 /// Lines of history kept per session for scrolling back.
 pub const SCROLLBACK: usize = 10_000;
@@ -286,6 +294,28 @@ pub struct PaneSession {
     pub last_turn: Option<Outcome>,
     /// `last_turn` happened while the user was looking elsewhere.
     pub unseen: bool,
+    /// The error kind a StopFailure hook reported for the last turn.
+    pub last_error: Option<String>,
+    hooks: HookTrack,
+    /// When the screen last showed Claude busy.
+    last_busy_frame: Option<Instant>,
+}
+
+/// What the session's Claude Code hooks (see `hook`) have said.
+#[derive(Default)]
+struct HookTrack {
+    /// Any hook event arrived for this process.
+    live: bool,
+    /// When the last Prompt, Ask, Stop or StopFailure was applied.
+    last_at: Option<Instant>,
+    /// The current Waiting came from a hook.
+    ask: bool,
+    /// The screen agreed with `activity` after `last_at` (see
+    /// `screen_agrees`).
+    confirmed: bool,
+    /// The last key or paste that can answer a question (see
+    /// `App::on_key_pane`).
+    input_at: Option<Instant>,
 }
 
 struct PtyHandles {
@@ -421,6 +451,9 @@ impl PaneSession {
             seen: (IDLE_SCAN, Instant::now()),
             last_turn: None,
             unseen: false,
+            last_error: None,
+            hooks: HookTrack::default(),
+            last_busy_frame: None,
         })
     }
 
@@ -461,6 +494,9 @@ impl PaneSession {
             seen: (IDLE_SCAN, Instant::now()),
             last_turn: None,
             unseen: false,
+            last_error: None,
+            hooks: HookTrack::default(),
+            last_busy_frame: None,
         };
         (session, rx)
     }
@@ -528,6 +564,9 @@ impl PaneSession {
             }
             scan(&mut p)
         };
+        if scan.activity == Activity::Busy {
+            self.last_busy_frame = Some(now);
+        }
         if scan.activity != self.seen.0.activity {
             self.seen = (scan, now);
         } else {
@@ -535,13 +574,92 @@ impl PaneSession {
         }
     }
 
-    /// Bring `activity` up to what the screen has shown. Busy counts at
-    /// once; leaving Busy for the prompt only once it has held for
-    /// `SETTLE`. Returns the change, if it's one to report.
+    /// Hooks have reported on this process.
+    pub fn hooks_live(&self) -> bool {
+        self.hooks.live
+    }
+
+    /// The screen has agreed with what the last hook said (always true
+    /// without hooks).
+    pub fn hooks_confirmed(&self) -> bool {
+        !self.hooks.live || self.hooks.last_at.is_none() || self.hooks.confirmed
+    }
+
+    /// A key or paste that can answer a question reached Claude.
+    pub fn note_input(&mut self, now: Instant) {
+        self.hooks.input_at = Some(now);
+    }
+
+    /// The screen has shown `activity` without a break for `SETTLE` since
+    /// the later of when it started showing it and the last hook.
+    fn screen_agrees(&self, now: Instant) -> bool {
+        let (scan, since) = self.seen;
+        let from = self.hooks.last_at.map_or(since, |t| since.max(t));
+        scan.activity == self.activity && now.saturating_duration_since(from) >= SETTLE
+    }
+
+    /// Apply a hook's report: a turn starts, asks something or ends at
+    /// once. `detail` is a StopFailure's error kind. Returns the change, if
+    /// it's one to report.
+    pub fn on_hook(&mut self, kind: HookKind, detail: &str, now: Instant) -> Option<Change> {
+        if !self.is_running() {
+            return None;
+        }
+        self.hooks.live = true;
+        if kind == HookKind::SessionStart {
+            return None;
+        }
+        self.hooks.last_at = Some(now);
+        self.hooks.confirmed = false;
+        self.hooks.ask = kind == HookKind::Ask;
+        let prev = self.activity;
+        match kind {
+            HookKind::Prompt if prev != Activity::Busy => {
+                self.activity = Activity::Busy;
+                self.last_turn = None;
+                self.unseen = false;
+                self.attention = false;
+                self.last_error = None;
+                Some(Change::Started)
+            }
+            HookKind::Ask if prev != Activity::Waiting => {
+                self.activity = Activity::Waiting;
+                Some(Change::Waiting)
+            }
+            HookKind::Stop if prev != Activity::Idle => {
+                self.activity = Activity::Idle;
+                self.last_turn = Some(Outcome::Done);
+                self.attention = false;
+                Some(Change::Finished(Outcome::Done))
+            }
+            // Also corrects a turn already counted as done.
+            HookKind::StopFailure
+                if !(prev == Activity::Idle && self.last_turn == Some(Outcome::Error)) =>
+            {
+                self.activity = Activity::Idle;
+                self.last_turn = Some(Outcome::Error);
+                self.last_error = (!detail.is_empty()).then(|| detail.to_string());
+                self.attention = false;
+                Some(Change::Finished(Outcome::Error))
+            }
+            _ => None,
+        }
+    }
+
+    /// Bring `activity` up to what the screen has shown. Without hooks,
+    /// Busy counts at once; leaving Busy for the prompt only once it has
+    /// held for `SETTLE`. With hooks, see `settle_with_hooks`. Returns the
+    /// change, if it's one to report.
     pub fn settle(&mut self, now: Instant) -> Option<Change> {
         let (scan, since) = self.seen;
         let prev = self.activity;
-        if !self.is_running() || scan.activity == prev {
+        if !self.is_running() {
+            return None;
+        }
+        if self.hooks.live {
+            return self.settle_with_hooks(now);
+        }
+        if scan.activity == prev {
             return None;
         }
         if prev == Activity::Busy
@@ -550,10 +668,86 @@ impl PaneSession {
         {
             return None;
         }
+        self.screen_change(prev, scan)
+    }
+
+    /// `settle` while hooks report. Hooks lead; the screen confirms them,
+    /// overrules an Ask that busy frames contradict, wins after
+    /// `HOOK_GRACE` when it never agreed, and covers what hooks don't
+    /// report (an Esc interrupt, a cancelled question, compaction).
+    /// Anything it showed before the last hook is old news.
+    fn settle_with_hooks(&mut self, now: Instant) -> Option<Change> {
+        let (scan, since) = self.seen;
+        let prev = self.activity;
+        let last_at = self.hooks.last_at;
+        if scan.activity == prev {
+            if self.screen_agrees(now) {
+                self.hooks.confirmed = true;
+            }
+            return None;
+        }
+        // An Ask is wrong if Claude keeps drawing busy frames after it.
+        if prev == Activity::Waiting
+            && self.hooks.ask
+            && let (Some(busy), Some(t)) = (self.last_busy_frame, last_at)
+            && busy > t + ASK_GRACE
+        {
+            self.activity = Activity::Busy;
+            self.attention = false;
+            self.hooks.ask = false;
+            self.hooks.confirmed = true;
+            return None;
+        }
+        // A hook's claim the screen never confirmed gives way, silently;
+        // only a question on the screen is still reported.
+        if !self.hooks.confirmed
+            && prev != Activity::Waiting
+            && last_at.is_some_and(|t| now.saturating_duration_since(t) >= HOOK_GRACE)
+        {
+            self.activity = scan.activity;
+            self.hooks.ask = false;
+            self.hooks.confirmed = true;
+            return match scan.activity {
+                Activity::Busy => {
+                    self.last_turn = None;
+                    self.unseen = false;
+                    self.attention = false;
+                    None
+                }
+                Activity::Waiting => Some(Change::Waiting),
+                Activity::Idle => None,
+            };
+        }
+        // A change the screen shows, timed from when it began or from the
+        // last answer key, whichever is later.
+        let input_at = self.hooks.input_at;
+        let fresh = input_at.map_or(since, |i| since.max(i));
+        if last_at.is_some_and(|t| fresh < t) {
+            return None;
+        }
+        let answered = input_at.is_some_and(|i| last_at.is_none_or(|t| i > t));
+        let hold = match (prev, scan.activity) {
+            (_, Activity::Waiting) => Duration::ZERO,
+            // The Stop hook should have come.
+            (Activity::Busy, Activity::Idle) if !answered => HOOK_GRACE,
+            // A turn starting, an Esc interrupt, a cancelled question.
+            _ => SETTLE,
+        };
+        if now.saturating_duration_since(fresh) < hold {
+            return None;
+        }
+        self.hooks.ask = false;
+        self.hooks.confirmed = true;
+        self.screen_change(prev, scan)
+    }
+
+    /// Take the activity the screen shows, coming from `prev`.
+    fn screen_change(&mut self, prev: Activity, scan: Scan) -> Option<Change> {
         self.activity = scan.activity;
         match (prev, scan.activity) {
             (_, Activity::Busy) => {
                 self.last_turn = None;
+                self.last_error = None;
                 self.unseen = false;
                 self.attention = false;
                 Some(Change::Started)
@@ -843,6 +1037,284 @@ mod tests {
             None,
             "cancelled: not a finished turn"
         );
+    }
+
+    // --- Hooks ---
+
+    const BUSY: &[u8] = b"esc to interrupt";
+    const PROMPT: &[u8] = b"> ";
+
+    /// A fake session whose hooks are live, showing the prompt since `t0`.
+    fn hooked(t0: Instant) -> (PaneSession, mpsc::Receiver<Vec<u8>>) {
+        let (mut s, rx) = PaneSession::fake(1, PathBuf::from("/"));
+        show(&mut s, PROMPT, t0);
+        assert_eq!(s.on_hook(HookKind::SessionStart, "", t0), None);
+        assert!(s.hooks_live());
+        (s, rx)
+    }
+
+    /// `hooked`, then a turn started by its Prompt hook at `t0` with a
+    /// busy screen, confirmed.
+    fn mid_turn(t0: Instant) -> (PaneSession, mpsc::Receiver<Vec<u8>>) {
+        let (mut s, rx) = hooked(t0);
+        assert_eq!(s.on_hook(HookKind::Prompt, "", t0), Some(Change::Started));
+        show(&mut s, BUSY, t0);
+        assert_eq!(s.settle(t0 + SETTLE), None);
+        assert!(s.hooks_confirmed());
+        (s, rx)
+    }
+
+    #[test]
+    fn hook_prompt_starts_turn_at_once() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = hooked(t0);
+        s.last_turn = Some(Outcome::Done);
+        s.unseen = true;
+        s.attention = true;
+        assert_eq!(s.on_hook(HookKind::Prompt, "", t0), Some(Change::Started));
+        assert!(s.working());
+        assert_eq!(s.last_turn, None);
+        assert!(!s.unseen && !s.attention);
+        assert!(!s.hooks_confirmed(), "the screen still shows the prompt");
+        assert_eq!(s.on_hook(HookKind::Prompt, "", t0), None, "already busy");
+        assert_eq!(s.settle(t0 + SETTLE), None, "old prompt on screen");
+        assert!(s.working());
+    }
+
+    #[test]
+    fn hook_stop_flips_at_once_confirms_later() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t1 = t0 + SETTLE * 2;
+        assert_eq!(
+            s.on_hook(HookKind::Stop, "", t1),
+            Some(Change::Finished(Outcome::Done))
+        );
+        assert_eq!(s.activity, Activity::Idle);
+        assert_eq!(s.last_turn, Some(Outcome::Done));
+        assert!(!s.hooks_confirmed());
+        assert_eq!(s.settle(t1 + SETTLE * 2), None, "old busy screen");
+        assert_eq!(s.activity, Activity::Idle);
+        assert!(!s.hooks_confirmed());
+
+        let t2 = t1 + SETTLE * 2;
+        show(&mut s, PROMPT, t2);
+        assert_eq!(s.settle(t2 + SETTLE / 2), None);
+        assert!(!s.hooks_confirmed());
+        assert_eq!(s.settle(t2 + SETTLE), None);
+        assert!(s.hooks_confirmed());
+        assert_eq!(s.last_turn, Some(Outcome::Done));
+    }
+
+    #[test]
+    fn stop_on_already_idle_screen_confirms() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = hooked(t0);
+        s.on_hook(HookKind::Prompt, "", t0);
+        // Claude drew its prompt before the Stop hook ran.
+        let t1 = t0 + Duration::from_millis(100);
+        assert_eq!(
+            s.on_hook(HookKind::Stop, "", t1),
+            Some(Change::Finished(Outcome::Done))
+        );
+        assert_eq!(s.settle(t1 + SETTLE - Duration::from_millis(1)), None);
+        assert!(!s.hooks_confirmed());
+        assert_eq!(s.settle(t1 + SETTLE), None);
+        assert!(s.hooks_confirmed());
+    }
+
+    #[test]
+    fn stop_failure_beats_screen() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t1 = t0 + SETTLE * 2;
+        show(&mut s, PROMPT, t1);
+        assert_eq!(
+            s.on_hook(HookKind::StopFailure, "rate_limit", t1),
+            Some(Change::Finished(Outcome::Error))
+        );
+        assert_eq!(s.last_turn, Some(Outcome::Error));
+        assert_eq!(s.last_error.as_deref(), Some("rate_limit"));
+
+        assert_eq!(s.on_hook(HookKind::Prompt, "", t1), Some(Change::Started));
+        assert_eq!(s.last_error, None);
+        show(&mut s, "⎿  API Error: 500\r\n> ".as_bytes(), t1);
+        assert_eq!(
+            s.on_hook(HookKind::Stop, "", t1),
+            Some(Change::Finished(Outcome::Done))
+        );
+        assert_eq!(s.settle(t1 + SETTLE), None);
+        assert_eq!(
+            s.last_turn,
+            Some(Outcome::Done),
+            "the screen's text ignored"
+        );
+    }
+
+    #[test]
+    fn late_stop_failure_corrects_done() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t1 = t0 + SETTLE * 2;
+        s.on_hook(HookKind::Stop, "", t1);
+        assert_eq!(
+            s.on_hook(HookKind::StopFailure, "", t1),
+            Some(Change::Finished(Outcome::Error))
+        );
+        assert_eq!(s.last_turn, Some(Outcome::Error));
+        assert_eq!(s.last_error, None, "no kind given");
+        assert_eq!(s.on_hook(HookKind::StopFailure, "", t1), None, "once");
+        assert_eq!(s.on_hook(HookKind::Stop, "", t1), None);
+        assert_eq!(s.last_turn, Some(Outcome::Error));
+    }
+
+    #[test]
+    fn ask_overruled_by_busy_frames() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t1 = t0 + SETTLE * 2;
+        assert_eq!(s.on_hook(HookKind::Ask, "Bash", t1), Some(Change::Waiting));
+        s.attention = true; // As the app sets it.
+        show(&mut s, BUSY, t1 + Duration::from_millis(100));
+        assert_eq!(s.settle(t1 + Duration::from_millis(100)), None);
+        assert_eq!(s.activity, Activity::Waiting);
+
+        let late = t1 + ASK_GRACE + Duration::from_millis(1);
+        show(&mut s, BUSY, late);
+        assert_eq!(s.settle(late), None);
+        assert_eq!(s.activity, Activity::Busy);
+        assert!(!s.attention);
+    }
+
+    #[test]
+    fn ask_survives_old_idle_screen() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = hooked(t0);
+        let t1 = t0 + SETTLE;
+        assert_eq!(s.on_hook(HookKind::Ask, "", t1), Some(Change::Waiting));
+        assert_eq!(s.settle(t1 + Duration::from_secs(60)), None);
+        assert_eq!(s.activity, Activity::Waiting);
+    }
+
+    #[test]
+    fn answer_input_clears_ask() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = hooked(t0);
+        let t1 = t0 + SETTLE;
+        s.on_hook(HookKind::Ask, "", t1);
+        s.attention = true;
+        let t2 = t1 + SETTLE;
+        s.note_input(t2);
+        assert_eq!(s.settle(t2 + SETTLE / 2), None);
+        assert_eq!(s.activity, Activity::Waiting);
+        assert_eq!(s.settle(t2 + SETTLE), None);
+        assert_eq!(s.activity, Activity::Idle);
+        assert!(!s.attention);
+    }
+
+    #[test]
+    fn turn_without_stop_falls_back() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t2 = t0 + SETTLE * 2;
+        show(&mut s, PROMPT, t2);
+        assert_eq!(s.settle(t2 + SETTLE), None);
+        assert!(s.working(), "waits for the Stop hook");
+        assert_eq!(
+            s.settle(t2 + HOOK_GRACE),
+            Some(Change::Finished(Outcome::Done))
+        );
+        assert!(s.hooks_confirmed());
+    }
+
+    #[test]
+    fn esc_interrupt_settles_in_settle() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t2 = t0 + SETTLE * 2;
+        show(&mut s, PROMPT, t2);
+        s.note_input(t2);
+        assert_eq!(s.settle(t2 + SETTLE / 2), None);
+        assert_eq!(s.settle(t2 + SETTLE), Some(Change::Finished(Outcome::Done)));
+    }
+
+    #[test]
+    fn unconfirmed_prompt_reverts_silently() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = hooked(t0);
+        let t1 = t0 + SETTLE;
+        s.on_hook(HookKind::Prompt, "", t1);
+        assert_eq!(s.settle(t1 + HOOK_GRACE - Duration::from_millis(1)), None);
+        assert!(s.working());
+        assert_eq!(s.settle(t1 + HOOK_GRACE), None);
+        assert_eq!(s.activity, Activity::Idle);
+        assert_eq!(s.last_turn, None);
+        assert!(s.hooks_confirmed());
+    }
+
+    #[test]
+    fn blocking_stop_hook_reverts_to_working() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t1 = t0 + SETTLE * 2;
+        s.on_hook(HookKind::Stop, "", t1);
+        s.unseen = true;
+        // The busy screen goes on: a user's Stop hook made Claude carry on.
+        assert_eq!(s.settle(t1 + HOOK_GRACE - Duration::from_millis(1)), None);
+        assert_eq!(s.activity, Activity::Idle);
+        assert_eq!(s.settle(t1 + HOOK_GRACE), None);
+        assert!(s.working());
+        assert_eq!(s.last_turn, None);
+        assert!(!s.unseen);
+    }
+
+    #[test]
+    fn screen_turn_start_waits_settle_with_hooks() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = hooked(t0);
+        let t1 = t0 + SETTLE;
+        show(&mut s, BUSY, t1);
+        assert_eq!(s.settle(t1), None);
+        assert!(!s.working());
+        assert_eq!(s.settle(t1 + SETTLE), Some(Change::Started));
+    }
+
+    #[test]
+    fn one_frame_busy_after_stop_ignored() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = mid_turn(t0);
+        let t1 = t0 + SETTLE * 2;
+        show(&mut s, PROMPT, t1);
+        s.on_hook(HookKind::Stop, "", t1);
+        let t2 = t1 + SETTLE / 4;
+        show(&mut s, BUSY, t2);
+        assert_eq!(s.settle(t2), None);
+        show(&mut s, PROMPT, t2 + Duration::from_millis(50));
+        for t in [t2 + SETTLE / 2, t2 + SETTLE * 2, t2 + HOOK_GRACE * 2] {
+            assert_eq!(s.settle(t), None);
+            assert_eq!(s.activity, Activity::Idle);
+        }
+        assert_eq!(s.last_turn, Some(Outcome::Done));
+    }
+
+    #[test]
+    fn hooks_ignored_unless_running() {
+        let t0 = Instant::now();
+        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from("/"));
+        s.hangup();
+        assert_eq!(s.state, State::Stopping);
+        assert_eq!(s.on_hook(HookKind::Prompt, "", t0), None);
+        assert_eq!(s.activity, Activity::Idle);
+        assert!(!s.hooks_live());
+
+        let (mut s, _rx) = PaneSession::fake(1, PathBuf::from("/"));
+        s.state = State::Exited(ExitInfo {
+            code: 0,
+            signal: None,
+            success: true,
+        });
+        assert_eq!(s.on_hook(HookKind::Prompt, "", t0), None);
+        assert_eq!(s.activity, Activity::Idle);
     }
 
     #[test]
