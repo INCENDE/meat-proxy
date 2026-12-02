@@ -933,7 +933,10 @@ impl App {
                 s.activity = Activity::Idle;
                 if s.close_on_exit {
                     self.sessions.remove(&path);
-                    self.info(format!("Stopped Claude in {name}"));
+                    // A removed worktree's message already says so.
+                    if self.find_worktree(&path).is_some() {
+                        self.info(format!("Stopped Claude in {name}"));
+                    }
                 } else if info.signal.is_some() {
                     self.info(format!("Claude in {name} {}", info.describe()));
                 } else if info.success {
@@ -1860,8 +1863,18 @@ impl App {
                 self.info(format!("Removed {name} · branch kept{stopped}"));
                 // Drop the row now; git is re-read in the background.
                 if let Some((r, w)) = self.find_worktree(path) {
+                    let selected = self.selected_path().as_deref() == Some(path);
                     self.repos[r].worktrees.remove(w);
                     self.rebuild_rows();
+                    // Stay in the same repository: the next worktree, or
+                    // the one before it if this was the last.
+                    if selected && let Some(i) = self.list.selected() {
+                        let next =
+                            matches!(self.rows.get(i), Some(Row::Worktree(nr, _)) if *nr == r);
+                        if !next {
+                            self.list.select(Some(i - 1));
+                        }
+                    }
                 }
                 self.details.remove(path);
                 self.loaded_at = Some(Instant::now());
@@ -2571,6 +2584,40 @@ mod tests {
         assert_eq!(s.state, State::Stopping);
         assert!(s.close_on_exit);
         assert!(app.status.text.contains("Claude stopped"));
+    }
+
+    #[test]
+    fn removal_message_outlasts_its_session_stopping() {
+        let mut app = pane_app();
+        let (id, _rx) = add_fake(&mut app, &wt_a());
+        app.after_remove(&wt_a(), Ok(()));
+        app.on_pty(PtyEvent::Exited(id, exit(1, Some("Hangup"))));
+        assert!(app.sessions.is_empty());
+        assert_eq!(app.status.text, "Removed a · branch kept · Claude stopped");
+    }
+
+    #[test]
+    fn removing_a_repos_last_worktree_selects_its_neighbour() {
+        let mut app = pane_app();
+        app.repos.push(Repo {
+            root: PathBuf::from("/nonexistent/other"),
+            worktrees: vec![worktree("/nonexistent/other", true)],
+            error: None,
+        });
+        app.rebuild_rows();
+        // Rows: 0 repo, 1 main, 2 a, 3 b, 4 other, 5 its main.
+        let b = PathBuf::from("/nonexistent/repo.worktrees/b");
+        app.list.select(Some(3));
+        app.after_remove(&b, Ok(()));
+        assert_eq!(app.selected_path(), Some(wt_a()), "not the next repository");
+
+        app.list.select(Some(1));
+        app.after_remove(&wt_a(), Ok(()));
+        assert_eq!(
+            app.list.selected(),
+            Some(1),
+            "an unselected row's removal moves nothing"
+        );
     }
 
     fn finish_creation(app: &mut App, path: &str) {

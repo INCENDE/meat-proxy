@@ -96,7 +96,8 @@ confirming keys are ignored, so a `y` typed on to Claude right after an
 accidental `⌥X` or `⌥D` doesn't answer it; the popup then says the key came
 too soon, so press it again if you meant it. Git removes a worktree in the
 background: the popup shows a spinner until it's done, and shows git's
-reason if it refuses.
+reason if it refuses. Once it's removed, the selection moves to a
+neighbouring worktree of the same repository.
 
 In the prompt and path inputs: `Ctrl-U` clear, `Ctrl-W` / `Alt-Backspace`
 delete word, `Esc` cancel. In the prompt, `Shift-Enter` adds a newline (in
@@ -138,7 +139,7 @@ read](#how-statuses-are-read)):
 | Sidebar badge | Pane header   | Meaning                                                        |
 | ------------- | ------------- | -------------------------------------------------------------- |
 | spinner       | `⠹ working`   | Claude is working on a turn (it shows "esc to interrupt")      |
-| `!`           | `! needs you` | Claude asks a question, such as a permission prompt (the badge also shows when it rang the bell) |
+| `!`           | `! needs you` | Claude asks a question, such as a permission prompt or whether to trust a new repository's folder (the badge also shows when it rang the bell) |
 | `✓` (green)   | `✓ done`      | Claude finished a turn while you were looking elsewhere        |
 | `✗` (red)     | `✗ error`     | the turn ended on an API error                                 |
 | `◉` (green)   | `◉ ready`, or a seen `✓ done` / `✗ error` | Claude waits at its prompt                     |

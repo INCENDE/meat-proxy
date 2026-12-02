@@ -149,8 +149,13 @@ pub fn scan(parser: &mut Parser) -> Scan {
         || rows
             .iter()
             .any(|r| r.to_lowercase().contains("esc to interrupt"));
-    let asking = rows.iter().any(|r| r.contains("Do you want"))
+    let question = rows.iter().any(|r| r.contains("Do you want"))
         && rows.iter().any(|r| r.trim_start().starts_with("❯ 1."));
+    // The dialog a session in a repository not yet trusted opens with.
+    let trust = rows
+        .iter()
+        .any(|r| r.contains("I trust this folder") || r.contains("Do you trust the files"));
+    let asking = question || trust;
     let activity = if busy {
         Activity::Busy
     } else if asking {
@@ -1026,6 +1031,10 @@ mod tests {
         let mut p = parser();
         p.process("Do you want to proceed?\r\n❯ 1. Yes\r\n  2. No".as_bytes());
         assert_eq!(scan(&mut p).activity, Activity::Waiting);
+
+        let mut p = parser();
+        p.process("Quick safety check: Is this a project you created or one you trust?\r\n\r\n❯ No, exit\r\n  Yes, I trust this folder and its repository".as_bytes());
+        assert_eq!(scan(&mut p).activity, Activity::Waiting, "trust dialog");
 
         let mut p = parser();
         p.process("\x1b]0;⠐ Fix the bug\x07".as_bytes());
