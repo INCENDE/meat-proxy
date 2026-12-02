@@ -7,4 +7,6 @@ description = "A TUI worktree manager for Claude Code"
 
 [dependencies]
 anyhow = "1.0.105"
+portable-pty = "0.9"
 ratatui = { version = "0.30.2", features = ["unstable-rendered-line-info"] }
+tui-term = "0.3.4"

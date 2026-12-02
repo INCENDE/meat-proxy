@@ -1,13 +1,15 @@
 //! Application state and key handling.
 
-use crate::claude::Session;
-use crate::config::{expand_tilde, tilde};
-use crate::{config, git, naming};
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use crate::claude::{self, Session};
+use crate::config::{FocusKey, expand_tilde, tilde};
+use crate::event::AppEvent;
+use crate::pane::{PaneSession, PtyEvent, SessionId, State};
+use crate::{config, git, keys, naming};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::widgets::ListState;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 pub struct Repo {
@@ -46,6 +48,22 @@ impl Repo {
     }
 }
 
+/// Repos as read from git, by a background thread.
+pub struct Loaded {
+    /// When the read started: anything shown that is newer wins.
+    at: Instant,
+    repos: Vec<Repo>,
+}
+
+/// Read every repo in `roots` from git (slow: one `git status` per worktree).
+fn load_all(roots: Vec<PathBuf>) -> Loaded {
+    let at = Instant::now();
+    Loaded {
+        at,
+        repos: roots.into_iter().map(Repo::load).collect(),
+    }
+}
+
 /// A line in the sidebar.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Row {
@@ -66,16 +84,35 @@ pub enum Mode {
         input: String,
         error: Option<String>,
     },
-    /// `error` holds the reason a previous removal attempt failed.
+    /// Remove the worktree at `path`? Held by path, not index, as git is
+    /// re-read while it's open. `error` holds the reason a previous
+    /// removal attempt failed.
     ConfirmRemove {
-        repo: usize,
-        wt: usize,
+        path: PathBuf,
         error: Option<String>,
     },
+    /// Stop tracking the repo at `root`?
     ConfirmUntrack {
-        repo: usize,
+        root: PathBuf,
+    },
+    /// Quitting would stop `running` Claude sessions (or a creation).
+    ConfirmQuit {
+        running: usize,
+        creating: bool,
+    },
+    /// Stop the Claude session in `path`?
+    ConfirmStop {
+        path: PathBuf,
     },
     Help,
+}
+
+/// Where the keyboard goes. Invariant: `Pane` only in `Mode::Normal` and
+/// only while the selection has a session.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Focus {
+    Sidebar,
+    Pane,
 }
 
 /// The message on the status line.
@@ -93,15 +130,37 @@ pub struct Details {
 pub enum Action {
     None,
     Quit,
-    /// Suspend the TUI and run Claude in this terminal.
-    RunInline(PathBuf, Session),
+    /// Start Claude in the pane; `focus` moves the keyboard to it.
+    StartPane {
+        path: PathBuf,
+        session: Session,
+        focus: bool,
+    },
     /// Open Claude in a new Ghostty window.
     OpenWindow(PathBuf, Session),
+}
+
+/// Starts a session's process: Claude in a PTY, or a fake in tests.
+type Spawner = Box<
+    dyn Fn(SessionId, &Path, &Session, (u16, u16), Sender<AppEvent>) -> anyhow::Result<PaneSession>,
+>;
+
+fn spawn_claude(
+    id: SessionId,
+    path: &Path,
+    session: &Session,
+    size: (u16, u16),
+    tx: Sender<AppEvent>,
+) -> anyhow::Result<PaneSession> {
+    let cmd = claude::pane_command(path, session)?;
+    PaneSession::spawn(id, path.to_path_buf(), cmd, size, tx)
 }
 
 struct CreateResult {
     prompt: String,
     result: anyhow::Result<PathBuf>,
+    /// The repos as read after a successful creation.
+    loaded: Option<Loaded>,
 }
 
 pub struct App {
@@ -111,18 +170,41 @@ pub struct App {
     pub mode: Mode,
     pub status: Status,
     pub busy: Option<String>,
-    pub tick: usize,
+    /// Enter opens a Ghostty window instead of the pane.
     pub open_in_window: bool,
+    pub focus: Focus,
+    pub focus_key: FocusKey,
+    /// Claude sessions by worktree path. They keep running while another
+    /// worktree is selected.
+    pub sessions: HashMap<PathBuf, PaneSession>,
+    /// The spinner's clock.
+    pub started: Instant,
+    /// OSC 52 clipboard writes from the shown session, for main to emit.
+    pub clipboard_out: Vec<Vec<u8>>,
+    /// The pane's inner size (rows, cols) when it has room; set by main
+    /// before each draw.
+    pub pane_size: Option<(u16, u16)>,
     details: HashMap<PathBuf, Details>,
     pending: Option<Receiver<CreateResult>>,
-    /// A freshly created worktree (path, prompt, when), launched once its
-    /// "Created …" status has been on screen for a moment.
-    created: Option<(PathBuf, String, Instant)>,
-    /// `q` was pressed while a worktree was being created.
-    quit_armed: bool,
+    /// What was selected when the pending creation was submitted.
+    create_origin: Option<PathBuf>,
+    next_session_id: SessionId,
     /// An unsent prompt (cancelled, or whose creation failed), restored on
     /// the next `n`.
     draft: String,
+    /// `request_reload` re-reads the repos from git. Off in tests, whose
+    /// repos exist only in memory.
+    reload: bool,
+    /// A background reload is running; `reload_again` asks for another
+    /// once it's in, as something may have changed after it started.
+    reloading: bool,
+    reload_again: bool,
+    /// When the repos shown were read (or last changed here). Reloads that
+    /// started earlier are stale and dropped.
+    loaded_at: Option<Instant>,
+    /// Where background threads (reloads, sessions) send their events.
+    pub events: Sender<AppEvent>,
+    spawner: Spawner,
 }
 
 impl App {
@@ -139,13 +221,23 @@ impl App {
         }
         let _ = config::save_repos(&roots);
         let mut app = Self::with_repos(roots.into_iter().map(Repo::load).collect());
+        app.reload = true;
+        match config::focus_key_from_env() {
+            Ok((key, warning)) => {
+                app.focus_key = key;
+                if let Some(w) = warning {
+                    app.info(w);
+                }
+            }
+            Err(e) => app.error(e),
+        }
         if let Some(e) = error {
             app.error(e);
         }
         app
     }
 
-    fn with_repos(repos: Vec<Repo>) -> Self {
+    pub(crate) fn with_repos(repos: Vec<Repo>) -> Self {
         let mut app = App {
             repos,
             rows: vec![],
@@ -156,13 +248,24 @@ impl App {
                 is_error: false,
             },
             busy: None,
-            tick: 0,
             open_in_window: std::env::var("MEAT_PROXY_LAUNCH").is_ok_and(|v| v == "ghostty"),
+            focus: Focus::Sidebar,
+            focus_key: FocusKey::DEFAULT,
+            sessions: HashMap::new(),
+            started: Instant::now(),
+            clipboard_out: vec![],
+            pane_size: None,
             details: HashMap::new(),
             pending: None,
-            created: None,
-            quit_armed: false,
+            create_origin: None,
+            next_session_id: 1,
             draft: String::new(),
+            reload: false,
+            reloading: false,
+            reload_again: false,
+            loaded_at: Some(Instant::now()),
+            events: mpsc::channel().0,
+            spawner: Box::new(spawn_claude),
         };
         app.rebuild_rows();
         app.list.select((!app.rows.is_empty()).then_some(0));
@@ -198,16 +301,166 @@ impl App {
         }
     }
 
-    pub fn refresh(&mut self) {
+    /// Re-read the repos from git on a background thread; the result
+    /// arrives as `AppEvent::Reload`. At most one runs at a time.
+    pub fn request_reload(&mut self) {
+        if !self.reload {
+            return;
+        }
+        if self.reloading {
+            self.reload_again = true;
+            return;
+        }
+        self.reloading = true;
+        let roots = self.repos.iter().map(|r| r.root.clone()).collect();
+        let tx = self.events.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(AppEvent::Reload(load_all(roots)));
+        });
+    }
+
+    /// A background reload finished.
+    pub fn on_reload(&mut self, loaded: Loaded) {
+        self.reloading = false;
+        self.apply_loaded(loaded);
+        if self.status.text == "Refreshing…" {
+            self.info("Refreshed");
+        }
+        if std::mem::take(&mut self.reload_again) {
+            self.request_reload();
+        }
+    }
+
+    /// Show freshly read repos, keeping the selection on the same path.
+    /// Repos untracked meanwhile stay untracked; ones added meanwhile are
+    /// kept as they are.
+    fn apply_loaded(&mut self, loaded: Loaded) {
+        if self.loaded_at.is_some_and(|t| loaded.at < t) {
+            return;
+        }
+        self.loaded_at = Some(loaded.at);
         let selected = self.selected_path();
-        for repo in &mut self.repos {
-            *repo = Repo::load(repo.root.clone());
+        let repo_row = matches!(self.selected_row(), Some(Row::Repo(_)));
+        for new in loaded.repos {
+            if let Some(repo) = self.repos.iter_mut().find(|r| r.root == new.root) {
+                *repo = new;
+            }
         }
         self.details.clear();
         self.rebuild_rows();
         if let Some(p) = selected {
-            self.select_path(&p);
+            self.select_path_as(&p, repo_row);
         }
+        // The worktree being confirmed may have gone meanwhile.
+        if let Mode::ConfirmRemove { path, .. } = &self.mode
+            && self.find_worktree(path).is_none()
+        {
+            let name = path_name(path);
+            self.mode = Mode::Normal;
+            self.info(format!("{name} was removed meanwhile"));
+        }
+        self.ensure_focus_valid();
+    }
+
+    /// The (repo, worktree) indices of the worktree at `path`.
+    pub fn find_worktree(&self, path: &Path) -> Option<(usize, usize)> {
+        self.repos.iter().enumerate().find_map(|(r, repo)| {
+            let w = repo.worktrees.iter().position(|w| w.path == path)?;
+            Some((r, w))
+        })
+    }
+
+    fn find_repo(&self, root: &Path) -> Option<usize> {
+        self.repos.iter().position(|r| r.root == root)
+    }
+
+    /// The path whose session the right side shows: the selected worktree,
+    /// or for a repository row its main worktree (so both rows share one
+    /// session).
+    pub fn selected_target(&self) -> Result<Option<PathBuf>, String> {
+        Ok(match self.selected_row() {
+            None => None,
+            Some(Row::Worktree(r, w)) => {
+                let wt = &self.repos[r].worktrees[w];
+                if wt.prunable {
+                    return Err("Folder is missing — press d to clean up".into());
+                }
+                Some(wt.path.clone())
+            }
+            Some(Row::Repo(r)) => Some(self.repo_target(r)),
+        })
+    }
+
+    fn repo_target(&self, r: usize) -> PathBuf {
+        let repo = &self.repos[r];
+        repo.worktrees
+            .iter()
+            .find(|w| w.is_main)
+            .map_or_else(|| repo.root.clone(), |w| w.path.clone())
+    }
+
+    pub fn shown_session(&self) -> Option<&PaneSession> {
+        self.sessions.get(&self.selected_target().ok().flatten()?)
+    }
+
+    pub fn shown_session_mut(&mut self) -> Option<&mut PaneSession> {
+        let path = self.selected_target().ok().flatten()?;
+        self.sessions.get_mut(&path)
+    }
+
+    /// Every focus change goes through here: it tells Claude (if it asked
+    /// for focus reports), clears the attention badge on entry, and
+    /// refreshes git counts (in the background) on the way out.
+    pub fn set_focus(&mut self, focus: Focus) {
+        if self.focus == focus {
+            return;
+        }
+        self.focus = focus;
+        if let Some(s) = self.shown_session_mut() {
+            if s.lock().callbacks().focus_reporting {
+                let report = if focus == Focus::Pane {
+                    "\x1b[I"
+                } else {
+                    "\x1b[O"
+                };
+                s.send(report.as_bytes().to_vec());
+            }
+            if focus == Focus::Pane {
+                s.attention = false;
+            }
+        }
+        if focus == Focus::Sidebar {
+            self.request_reload();
+        }
+    }
+
+    /// Return focus to the sidebar if the pane can't have it (no session
+    /// shown, or a popup is open).
+    pub fn ensure_focus_valid(&mut self) {
+        if self.focus == Focus::Pane
+            && (self.shown_session().is_none() || !matches!(self.mode, Mode::Normal))
+        {
+            self.set_focus(Focus::Sidebar);
+        }
+    }
+
+    /// The spinner frame, from the clock so it turns at a steady speed
+    /// however many events arrive.
+    pub fn spinner_frame(&self) -> usize {
+        (self.started.elapsed().as_millis() / 100) as usize
+    }
+
+    /// Something on screen moves: a creation or a session printing.
+    pub fn animating(&self) -> bool {
+        self.busy.is_some() || self.sessions.values().any(PaneSession::working)
+    }
+
+    /// The shown session is mid-frame (synchronized output) and began it
+    /// less than `cap` ago, so drawing now would show a half-drawn frame.
+    pub fn sync_gated(&self, cap: Duration) -> bool {
+        self.shown_session()
+            .and_then(|s| s.lock().callbacks().sync_since)
+            .is_some_and(|t| t.elapsed() < cap)
     }
 
     pub fn selected_row(&self) -> Option<Row> {
@@ -227,11 +480,20 @@ impl App {
         }
     }
 
+    /// Select the worktree row for `path`, else a repository row.
     fn select_path(&mut self, path: &Path) {
-        let idx = self.rows.iter().position(|row| match *row {
-            Row::Worktree(r, w) => self.repos[r].worktrees[w].path == path,
-            Row::Repo(r) => self.repos[r].root == path,
-        });
+        self.select_path_as(path, false);
+    }
+
+    /// Select the row for `path`, preferring a repository row if
+    /// `repo_row` (a repo's root and its main worktree share a path).
+    fn select_path_as(&mut self, path: &Path, repo_row: bool) {
+        let matches = |row: &Row, want_repo: bool| match *row {
+            Row::Worktree(r, w) => !want_repo && self.repos[r].worktrees[w].path == path,
+            Row::Repo(r) => want_repo && self.repos[r].root == path,
+        };
+        let idx = (self.rows.iter().position(|row| matches(row, repo_row)))
+            .or_else(|| self.rows.iter().position(|row| matches(row, !repo_row)));
         if let Some(i) = idx {
             self.list.select(Some(i));
         }
@@ -282,27 +544,188 @@ impl App {
         }
     }
 
-    fn launch(&self, path: PathBuf, session: Session) -> Action {
-        if self.open_in_window {
-            Action::OpenWindow(path, session)
-        } else {
-            Action::RunInline(path, session)
+    /// Enter on `path`: focus its running session, or start one (in the
+    /// pane, or a Ghostty window in window mode). An exited session
+    /// restarts in the pane even in window mode, as it's on screen.
+    fn launch(&mut self, path: PathBuf, session: Session) -> Action {
+        let state = self.sessions.get(&path).map(|s| &s.state);
+        match state {
+            Some(State::Running) => {
+                self.set_focus(Focus::Pane);
+                Action::None
+            }
+            Some(State::Stopping) => {
+                self.info("Still stopping Claude…");
+                Action::None
+            }
+            None if self.open_in_window => Action::OpenWindow(path, session),
+            _ => Action::StartPane {
+                path,
+                session,
+                focus: true,
+            },
         }
     }
 
-    /// Poll the background worktree-creation job. Results are only acted on
-    /// in Normal mode, so a finished job never interrupts an open popup.
-    pub fn poll(&mut self) -> Action {
-        self.tick = self.tick.wrapping_add(1);
-        if !matches!(self.mode, Mode::Normal) {
-            return Action::None;
+    /// Handle one event, then apply the action it led to, before the next
+    /// event: keys typed right after an Enter that starts Claude go to
+    /// Claude. True to quit.
+    pub fn handle(&mut self, ev: AppEvent) -> anyhow::Result<bool> {
+        let action = match ev {
+            AppEvent::Term(Event::Key(key))
+                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) =>
+            {
+                self.on_key(key)
+            }
+            AppEvent::Term(Event::Paste(text)) => {
+                self.on_paste(&text);
+                Action::None
+            }
+            // Resizes need nothing: the next frame uses the new size.
+            AppEvent::Term(_) => Action::None,
+            AppEvent::Pty(ev) => {
+                self.on_pty(ev);
+                Action::None
+            }
+            AppEvent::Reload(loaded) => {
+                self.on_reload(loaded);
+                Action::None
+            }
+            AppEvent::InputError(e) => anyhow::bail!("terminal input failed: {e}"),
+        };
+        Ok(self.apply(action))
+    }
+
+    /// Carry out an action. True to quit.
+    pub fn apply(&mut self, action: Action) -> bool {
+        match action {
+            Action::None => {}
+            Action::Quit => return true,
+            Action::StartPane {
+                path,
+                session,
+                focus,
+            } => self.start_pane(path, session, focus),
+            Action::OpenWindow(path, session) => {
+                let name = path_name(&path);
+                let also = self.sessions.get(&path).is_some_and(|s| s.is_running());
+                match claude::open_ghostty_window(&path, &session) {
+                    Ok(()) if also => self.info(format!(
+                        "Opened Ghostty window · {name} · a pane session is also running here"
+                    )),
+                    Ok(()) => self.info(format!("Opened Ghostty window · {name}")),
+                    Err(e) => self.error(format!("{e:#} · {name}")),
+                }
+            }
         }
-        if let Some((_, _, at)) = &self.created
-            && at.elapsed() >= Duration::from_millis(600)
-            && let Some((path, prompt, _)) = self.created.take()
+        false
+    }
+
+    /// Start Claude in the pane for `path` (for `Action::StartPane`).
+    /// Without `focus` it starts in the background with the attention
+    /// badge.
+    pub fn start_pane(&mut self, path: PathBuf, session: Session, focus: bool) {
+        let name = path_name(&path);
+        if self
+            .sessions
+            .get(&path)
+            .is_some_and(|s| !matches!(s.state, State::Exited(_)))
         {
-            return self.launch(path, Session::New(prompt));
+            return;
         }
+        let size = self.pane_size.unwrap_or((24, 80));
+        let id = self.next_session_id;
+        self.next_session_id += 1;
+        let spawned = (self.spawner)(id, &path, &session, size, self.events.clone());
+        match spawned {
+            Ok(mut s) => {
+                s.attention = !focus;
+                // Replaces an exited session in the same slot.
+                self.sessions.insert(path.clone(), s);
+                if focus {
+                    if self.selected_target().ok().flatten().as_ref() != Some(&path) {
+                        self.select_path(&path);
+                    }
+                    self.set_focus(Focus::Pane);
+                }
+            }
+            Err(e) => self.error(format!("{e:#} · {name}")),
+        }
+        // The new session may not be the one shown (no row has its path),
+        // or a popup may be open.
+        self.ensure_focus_valid();
+    }
+
+    /// Output or exit from a session's threads.
+    pub fn on_pty(&mut self, ev: PtyEvent) {
+        let shown = self.shown_session().map(|s| s.id);
+        let focused = self.focus == Focus::Pane;
+        match ev {
+            PtyEvent::Output(id) => {
+                let Some(s) = self.sessions.values_mut().find(|s| s.id == id) else {
+                    return;
+                };
+                // Before locking: output parsed after this sends a new event.
+                s.clear_wake();
+                s.last_output = Instant::now();
+                let (bell, clipboard) = {
+                    let mut p = s.lock();
+                    let hooks = p.callbacks_mut();
+                    (std::mem::take(&mut hooks.bell), hooks.clipboard.take())
+                };
+                let is_shown = shown == Some(id);
+                if bell && !(is_shown && focused) {
+                    s.attention = true;
+                    let name = path_name(&s.path);
+                    self.info(format!("Claude in {name} needs you"));
+                }
+                if let Some(data) = clipboard
+                    && is_shown
+                {
+                    self.clipboard_out.push(data);
+                }
+            }
+            PtyEvent::Exited(id, info) => {
+                let Some(path) = self
+                    .sessions
+                    .iter()
+                    .find(|(_, s)| s.id == id)
+                    .map(|(p, _)| p.clone())
+                else {
+                    return;
+                };
+                let name = path_name(&path);
+                let was = self.focus;
+                let s = self.sessions.get_mut(&path).expect("found above");
+                s.state = State::Exited(info.clone());
+                if s.close_on_exit {
+                    self.sessions.remove(&path);
+                    self.info(format!("Stopped Claude · {name}"));
+                } else if info.signal.is_some() {
+                    self.info(format!("Claude {} · {name}", info.describe()));
+                } else if info.success {
+                    self.info(format!("Claude exited · {name}"));
+                    if shown == Some(id) && focused {
+                        self.set_focus(Focus::Sidebar);
+                    }
+                } else {
+                    self.error(format!("Claude exited with code {} · {name}", info.code));
+                }
+                self.ensure_focus_valid();
+                // Moving focus to the sidebar has already reloaded.
+                if self.focus == was {
+                    self.request_reload();
+                }
+            }
+        }
+    }
+
+    /// Poll the background worktree-creation job. A new worktree always
+    /// gets a Claude session in the pane, even in window mode or while a
+    /// popup is open. It takes focus only if the user is still where they
+    /// were when they submitted (no popup, sidebar focused, same
+    /// selection); otherwise it starts in the background.
+    pub fn poll(&mut self) -> Action {
         let Some(rx) = &self.pending else {
             return Action::None;
         };
@@ -311,42 +734,165 @@ impl App {
         };
         self.pending = None;
         self.busy = None;
+        let origin = self.create_origin.take();
         match done.result {
             Ok(path) => {
-                self.refresh();
-                self.select_path(&path);
-                let name = path.file_name().unwrap_or_default().to_string_lossy();
-                self.info(format!("Created {name} · starting Claude…"));
+                let unmoved = matches!(self.mode, Mode::Normal)
+                    && self.focus == Focus::Sidebar
+                    && self.selected_target().ok().flatten() == origin;
+                if let Some(loaded) = done.loaded {
+                    self.apply_loaded(loaded);
+                }
                 self.draft.clear();
-                self.created = Some((path, done.prompt, Instant::now()));
+                let name = path_name(&path);
+                let session = Session::New(done.prompt);
+                if unmoved {
+                    self.select_path(&path);
+                }
+                if unmoved {
+                    self.info(format!("Created {name}"));
+                } else {
+                    self.info(format!("Claude started in {name} — select it and press ⏎"));
+                }
+                Action::StartPane {
+                    path,
+                    session,
+                    focus: unmoved,
+                }
             }
             Err(e) => {
                 self.error(format!("Couldn't create worktree: {e:#}"));
                 self.draft = done.prompt;
+                Action::None
             }
         }
-        Action::None
     }
 
     fn is_creating(&self) -> bool {
-        self.pending.is_some() || self.created.is_some()
+        self.pending.is_some()
     }
 
     fn start_create(&mut self, repo: usize, prompt: String) {
         let root = self.repos[repo].root.clone();
+        let roots: Vec<PathBuf> = self.repos.iter().map(|r| r.root.clone()).collect();
+        let reload = self.reload;
         let (tx, rx) = mpsc::channel();
         self.pending = Some(rx);
+        self.create_origin = self.selected_target().ok().flatten();
         self.busy = Some("Creating".into());
         self.info("");
         std::thread::spawn(move || {
             let result = create_worktree(&root, &prompt);
-            let _ = tx.send(CreateResult { prompt, result });
+            // Read git here too, so the new row is there when it's shown.
+            let loaded = (reload && result.is_ok()).then(|| load_all(roots));
+            let _ = tx.send(CreateResult {
+                prompt,
+                result,
+                loaded,
+            });
         });
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        let action = if self.focus == Focus::Pane && matches!(self.mode, Mode::Normal) {
+            self.on_key_pane(key)
+        } else {
+            self.on_key_sidebar(key)
+        };
+        self.ensure_focus_valid();
+        action
+    }
+
+    /// Keys while the pane has focus: all go to Claude except the focus
+    /// key (and Ctrl-Z, which would suspend it with nothing to resume it).
+    fn on_key_pane(&mut self, key: KeyEvent) -> Action {
+        if self.focus_key.matches(&key) {
+            self.set_focus(Focus::Sidebar);
+            return Action::None;
+        }
+        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        let Some(path) = self.selected_target().ok().flatten() else {
+            return Action::None;
+        };
+        let Some(s) = self.sessions.get(&path) else {
+            return Action::None;
+        };
+        match &s.state {
+            State::Running => {
+                if ctrl && matches!(key.code, KeyCode::Char('z' | 'Z')) {
+                    self.info("⌃Z is disabled inside the pane");
+                    return Action::None;
+                }
+                let app_cursor = s.lock().screen().application_cursor();
+                if let Some(bytes) = keys::encode(&key, app_cursor) {
+                    s.send(bytes);
+                }
+            }
+            State::Stopping => {}
+            State::Exited(_) => match key.code {
+                KeyCode::Enter => return self.launch(path, Session::Resume),
+                KeyCode::Char('x') => {
+                    self.sessions.remove(&path);
+                    self.info("Closed");
+                }
+                KeyCode::Esc => self.set_focus(Focus::Sidebar),
+                KeyCode::Char('c') if ctrl => self.set_focus(Focus::Sidebar),
+                _ => {}
+            },
+        }
+        Action::None
+    }
+
+    /// Quit now if nothing would be lost, else ask. An open prompt is kept
+    /// as the draft.
+    fn quit_request(&mut self) -> Action {
+        if matches!(self.mode, Mode::NewWorktree { .. })
+            && let Mode::NewWorktree { input, .. } = std::mem::replace(&mut self.mode, Mode::Normal)
+        {
+            self.draft = input;
+        }
+        let running = self
+            .sessions
+            .values()
+            .filter(|s| !matches!(s.state, State::Exited(_)))
+            .count();
+        let creating = self.is_creating();
+        if running == 0 && !creating {
             return Action::Quit;
+        }
+        self.mode = Mode::ConfirmQuit { running, creating };
+        Action::None
+    }
+
+    /// Hang up the session in `path` and drop it once it has exited (an
+    /// exited one goes at once). True if one was running.
+    fn stop_session(&mut self, path: &Path) -> bool {
+        let Some(s) = self.sessions.get_mut(path) else {
+            return false;
+        };
+        match s.state {
+            State::Running => {
+                s.hangup();
+                s.close_on_exit = true;
+                true
+            }
+            State::Stopping => {
+                s.close_on_exit = true;
+                false
+            }
+            State::Exited(_) => {
+                self.sessions.remove(path);
+                false
+            }
+        }
+    }
+
+    fn on_key_sidebar(&mut self, key: KeyEvent) -> Action {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if matches!(self.mode, Mode::ConfirmQuit { .. }) {
+                return Action::Quit;
+            }
+            return self.quit_request();
         }
         if key.code == KeyCode::Esc && self.status.is_error {
             self.info("");
@@ -358,33 +904,71 @@ impl App {
         match &mut self.mode {
             Mode::Normal => return self.on_key_normal(key),
             Mode::Help => self.mode = Mode::Normal,
-            Mode::ConfirmRemove { repo, wt, error } => {
-                let (r, w) = (*repo, *wt);
+            Mode::ConfirmQuit { .. } => {
+                if matches!(key.code, KeyCode::Char('y' | 'q')) {
+                    return Action::Quit;
+                }
+                self.mode = Mode::Normal;
+                self.info("Cancelled");
+            }
+            Mode::ConfirmStop { path } => {
+                let path = path.clone();
+                self.mode = Mode::Normal;
+                if key.code != KeyCode::Char('y') {
+                    self.info("Cancelled");
+                    return Action::None;
+                }
+                // It may have exited while we asked.
+                let msg = match self.sessions.get(&path).map(|s| &s.state) {
+                    Some(State::Running) => "Stopping Claude…",
+                    Some(State::Stopping) => "Still stopping Claude…",
+                    Some(State::Exited(_)) => "Claude had exited · closed",
+                    None => "Claude had already stopped",
+                };
+                self.stop_session(&path);
+                self.info(msg);
+            }
+            Mode::ConfirmRemove { path, error } => {
+                let path = path.clone();
+                let failed = error.is_some();
+                let Some((r, w)) = self.find_worktree(&path) else {
+                    self.mode = Mode::Normal;
+                    self.info(format!("{} was removed meanwhile", path_name(&path)));
+                    return Action::None;
+                };
                 // With uncommitted changes only `f` (discard & remove) is
                 // offered; on a clean worktree `f` is a fallback after a
                 // failed `y`.
                 let dirty = self.repos[r].worktrees[w].is_dirty();
-                let failed = error.is_some();
                 match key.code {
                     // `y` is the reflex key: explain rather than cancel.
-                    KeyCode::Char('y') if dirty => {
-                        *error = Some(
+                    KeyCode::Char('y') if dirty => self.mode = Mode::ConfirmRemove {
+                        path,
+                        error: Some(
                             "It has uncommitted changes. Press f to discard them and remove it."
                                 .into(),
-                        )
-                    }
-                    KeyCode::Char('y') => self.remove_worktree(r, w, false),
-                    KeyCode::Char('f') if dirty || failed => self.remove_worktree(r, w, true),
+                        ),
+                    },
+                    KeyCode::Char('y') => self.remove_worktree(&path, false),
+                    KeyCode::Char('f') if dirty || failed => self.remove_worktree(&path, true),
                     _ => {
                         self.mode = Mode::Normal;
                         self.info("Cancelled");
                     }
                 }
             }
-            Mode::ConfirmUntrack { repo } => {
-                let r = *repo;
+            Mode::ConfirmUntrack { root } => {
+                let root = root.clone();
+                let r = self.find_repo(&root);
                 self.mode = Mode::Normal;
-                if key.code == KeyCode::Char('y') {
+                if key.code == KeyCode::Char('y')
+                    && let Some(r) = r
+                {
+                    let mut paths = vec![self.repos[r].root.clone()];
+                    paths.extend(self.repos[r].worktrees.iter().map(|w| w.path.clone()));
+                    for p in &paths {
+                        self.stop_session(p);
+                    }
                     let repo = self.repos.remove(r);
                     self.rebuild_rows();
                     self.info(format!(
@@ -457,6 +1041,14 @@ impl App {
     /// Bracketed paste: insert into the open input (the path input is a
     /// single line), ignore everywhere else so pasted text never runs as keys.
     pub fn on_paste(&mut self, text: &str) {
+        if self.focus == Focus::Pane {
+            if let Some(s) = self.shown_session()
+                && s.is_running()
+            {
+                s.paste(text);
+            }
+            return;
+        }
         let text = normalize_newlines(text);
         match &mut self.mode {
             Mode::NewWorktree { input, error, .. } => {
@@ -471,16 +1063,40 @@ impl App {
         }
     }
 
-    /// Remove a worktree. On failure the confirm popup stays open showing
-    /// the reason, so the user can force it with `f`.
-    fn remove_worktree(&mut self, r: usize, w: usize, force: bool) {
-        let root = self.repos[r].root.clone();
+    /// Remove the worktree at `path`. On failure the confirm popup stays
+    /// open showing the reason, so the user can force it with `f`.
+    fn remove_worktree(&mut self, path: &Path, force: bool) {
+        let Some((r, _)) = self.find_worktree(path) else {
+            return;
+        };
+        let result = git::remove_worktree(&self.repos[r].root, path, force);
+        self.after_remove(path, result);
+    }
+
+    /// The part of `remove_worktree` after git: a session there is stopped
+    /// only once git has removed the worktree.
+    fn after_remove(&mut self, path: &Path, result: anyhow::Result<()>) {
+        let Some((r, w)) = self.find_worktree(path) else {
+            self.mode = Mode::Normal;
+            return;
+        };
         let wt = self.repos[r].worktrees[w].clone();
-        match git::remove_worktree(&root, &wt.path, force) {
+        match result {
             Ok(()) => {
                 self.mode = Mode::Normal;
-                self.info(format!("Removed {} · branch kept", wt.name()));
-                self.refresh();
+                let stopped = if self.stop_session(&wt.path) {
+                    " · Claude stopped"
+                } else {
+                    ""
+                };
+                self.info(format!("Removed {} · branch kept{stopped}", wt.name()));
+                // Drop the row now; git is re-read in the background.
+                self.repos[r].worktrees.remove(w);
+                self.details.remove(&wt.path);
+                self.rebuild_rows();
+                self.loaded_at = Some(Instant::now());
+                self.request_reload();
+                self.ensure_focus_valid();
             }
             Err(e) => {
                 let msg = format!("{e:#}");
@@ -490,8 +1106,7 @@ impl App {
                     msg.replace(&*wt.path.to_string_lossy(), &wt.name())
                 };
                 self.mode = Mode::ConfirmRemove {
-                    repo: r,
-                    wt: w,
+                    path: wt.path,
                     error: Some(error),
                 }
             }
@@ -536,7 +1151,7 @@ impl App {
             self.rebuild_rows();
             self.save();
         }
-        self.select_path(&root);
+        self.select_path_as(&root, true);
         Ok(())
     }
 
@@ -548,17 +1163,20 @@ impl App {
     }
 
     fn on_key_normal(&mut self, key: KeyEvent) -> Action {
-        let quit_armed = std::mem::take(&mut self.quit_armed);
-        // Any key dismisses a stale error or the armed-quit warning.
-        if self.status.is_error || quit_armed {
+        // Any key dismisses a stale error.
+        if self.status.is_error {
             self.info("");
         }
-        match key.code {
-            KeyCode::Char('q') if quit_armed || !self.is_creating() => return Action::Quit,
-            KeyCode::Char('q') => {
-                self.quit_armed = true;
-                self.info("Press q again to quit");
+        if self.focus_key.matches(&key) {
+            if self.shown_session().is_some() {
+                self.set_focus(Focus::Pane);
+            } else {
+                self.info("No Claude session here — ⏎ to start one");
             }
+            return Action::None;
+        }
+        match key.code {
+            KeyCode::Char('q') => return self.quit_request(),
             KeyCode::Char('j') | KeyCode::Down => self.move_selection(1),
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
             KeyCode::Char('J') | KeyCode::Tab => self.jump_repo(true),
@@ -569,8 +1187,10 @@ impl App {
             KeyCode::Char('G') | KeyCode::End => self.list.select(self.rows.len().checked_sub(1)),
             KeyCode::Char('?') => self.mode = Mode::Help,
             KeyCode::Char('r') => {
-                self.refresh();
-                self.info("Refreshed");
+                if self.reload {
+                    self.info("Refreshing…");
+                    self.request_reload();
+                }
             }
             KeyCode::Char('a') => {
                 self.mode = Mode::AddRepo {
@@ -581,9 +1201,9 @@ impl App {
             KeyCode::Char('w') => {
                 self.open_in_window = !self.open_in_window;
                 self.info(if self.open_in_window {
-                    "Claude will open in a new Ghostty window"
+                    "Enter opens Claude in a new Ghostty window"
                 } else {
-                    "Claude will run inside this terminal"
+                    "Enter opens Claude in this pane"
                 });
             }
             KeyCode::Char('n') => {
@@ -599,20 +1219,34 @@ impl App {
                     self.info("Add a repository first (a)");
                 }
             }
-            KeyCode::Enter | KeyCode::Char('o') | KeyCode::Char('l') => {
-                let path = match self.selected_row() {
-                    Some(Row::Worktree(r, w)) if self.repos[r].worktrees[w].prunable => {
-                        self.error("Folder is missing — press d to clean up");
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('o') | KeyCode::Char('l') => {
+                let path = match self.selected_target() {
+                    Ok(Some(path)) => path,
+                    Ok(None) => return Action::None,
+                    Err(e) => {
+                        self.error(e);
                         return Action::None;
                     }
-                    Some(Row::Worktree(r, w)) => self.repos[r].worktrees[w].path.clone(),
-                    Some(Row::Repo(r)) => self.repos[r].root.clone(),
-                    None => return Action::None,
                 };
                 if key.code == KeyCode::Char('o') {
                     return Action::OpenWindow(path, Session::Resume);
                 }
                 return self.launch(path, Session::Resume);
+            }
+            KeyCode::Char('x') => {
+                let Ok(Some(path)) = self.selected_target() else {
+                    self.info("No Claude session here");
+                    return Action::None;
+                };
+                match self.sessions.get(&path).map(|s| &s.state) {
+                    Some(State::Running) => self.mode = Mode::ConfirmStop { path },
+                    Some(State::Stopping) => self.info("Still stopping Claude…"),
+                    Some(State::Exited(_)) => {
+                        self.sessions.remove(&path);
+                        self.info("Closed");
+                    }
+                    None => self.info("No Claude session here"),
+                }
             }
             KeyCode::Char('d') => match self.selected_row() {
                 Some(Row::Worktree(r, w)) if self.repos[r].worktrees[w].is_main => {
@@ -620,18 +1254,29 @@ impl App {
                 }
                 Some(Row::Worktree(r, w)) => {
                     self.mode = Mode::ConfirmRemove {
-                        repo: r,
-                        wt: w,
+                        path: self.repos[r].worktrees[w].path.clone(),
                         error: None,
                     }
                 }
-                Some(Row::Repo(r)) => self.mode = Mode::ConfirmUntrack { repo: r },
+                Some(Row::Repo(r)) => {
+                    self.mode = Mode::ConfirmUntrack {
+                        root: self.repos[r].root.clone(),
+                    }
+                }
                 None => {}
             },
             _ => {}
         }
         Action::None
     }
+}
+
+/// The last component of `path`, for status messages.
+pub fn path_name(path: &Path) -> String {
+    path.file_name()
+        .unwrap_or(path.as_os_str())
+        .to_string_lossy()
+        .into_owned()
 }
 
 /// Turn `\r\n` and lone `\r` (as sent by terminals) into `\n`.
@@ -657,19 +1302,34 @@ fn repo_root(path: &Path) -> Result<PathBuf, String> {
 /// Runs on a background thread: name the task, then `git worktree add`.
 fn create_worktree(root: &Path, prompt: &str) -> anyhow::Result<PathBuf> {
     let base = naming::generate(prompt, root);
-    let mut name = base.clone();
+    create_named(root, prompt, &base, |name| {
+        config::worktree_path(root, name)
+    })
+}
+
+/// Add a worktree named `base` (or `base-2`, … if taken) at `path_for(name)`.
+/// Returns its canonical path, as git lists it: sessions are keyed by the
+/// path rows show, and `MEAT_PROXY_WORKTREE_DIR` may be relative or go
+/// through a symlink.
+fn create_named(
+    root: &Path,
+    prompt: &str,
+    base: &str,
+    path_for: impl Fn(&str) -> PathBuf,
+) -> anyhow::Result<PathBuf> {
+    let mut name = base.to_string();
     let mut n = 2;
-    while git::branch_exists(root, &name) || config::worktree_path(root, &name).exists() {
+    while git::branch_exists(root, &name) || path_for(&name).exists() {
         name = format!("{base}-{n}");
         n += 1;
     }
-    let path = config::worktree_path(root, &name);
+    let path = path_for(&name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     git::add_worktree(root, &name, &path)?;
     git::set_branch_description(root, &name, prompt)?;
-    Ok(path)
+    Ok(std::fs::canonicalize(&path)?)
 }
 
 #[cfg(test)]
@@ -786,8 +1446,7 @@ mod tests {
             changed: Some(2),
         });
         app.mode = Mode::ConfirmRemove {
-            repo: 0,
-            wt: 0,
+            path: PathBuf::from("/nonexistent/repo.worktrees/x"),
             error: None,
         };
         app.on_key(key(KeyCode::Char('y')));
@@ -797,5 +1456,720 @@ mod tests {
         ));
         app.on_key(key(KeyCode::Esc));
         assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    // --- Claude pane ---
+
+    use crate::pane::ExitInfo;
+
+    const ROOT: &str = "/nonexistent/repo";
+
+    fn ctrl(c: char) -> KeyEvent {
+        KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
+    }
+
+    fn worktree(path: &str, is_main: bool) -> git::Worktree {
+        git::Worktree {
+            path: PathBuf::from(path),
+            branch: Some(path.rsplit('/').next().unwrap().into()),
+            head: String::new(),
+            is_main,
+            locked: false,
+            prunable: false,
+            changed: Some(0),
+        }
+    }
+
+    /// Rows: 0 repo, 1 main (path == root), 2 `a`, 3 `b`.
+    fn pane_app() -> App {
+        let mut app = App::with_repos(vec![Repo {
+            root: PathBuf::from(ROOT),
+            worktrees: vec![
+                worktree(ROOT, true),
+                worktree("/nonexistent/repo.worktrees/a", false),
+                worktree("/nonexistent/repo.worktrees/b", false),
+            ],
+            error: None,
+        }]);
+        app.open_in_window = false;
+        app
+    }
+
+    fn wt_a() -> PathBuf {
+        PathBuf::from("/nonexistent/repo.worktrees/a")
+    }
+
+    fn add_fake(app: &mut App, path: &Path) -> (SessionId, Receiver<Vec<u8>>) {
+        let id = app.next_session_id;
+        app.next_session_id += 1;
+        let (s, rx) = PaneSession::fake(id, path.to_path_buf());
+        app.sessions.insert(path.to_path_buf(), s);
+        (id, rx)
+    }
+
+    /// App with a running fake session in `a`, selected and focused.
+    fn focused_app() -> (App, SessionId, Receiver<Vec<u8>>) {
+        let mut app = pane_app();
+        let (id, rx) = add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        app.set_focus(Focus::Pane);
+        assert_eq!(app.focus, Focus::Pane);
+        (app, id, rx)
+    }
+
+    fn sent(rx: &Receiver<Vec<u8>>) -> Vec<u8> {
+        rx.try_iter().flatten().collect()
+    }
+
+    fn exit(code: u32, signal: Option<&str>) -> ExitInfo {
+        ExitInfo {
+            code,
+            signal: signal.map(String::from),
+            success: code == 0 && signal.is_none(),
+        }
+    }
+
+    #[test]
+    fn pane_ctrl_c_forwarded_not_quit() {
+        let (mut app, _, rx) = focused_app();
+        assert!(matches!(app.on_key(ctrl('c')), Action::None));
+        assert_eq!(sent(&rx), [0x03]);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.focus, Focus::Pane);
+    }
+
+    #[test]
+    fn pane_letters_forwarded_not_navigation() {
+        let (mut app, _, rx) = focused_app();
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Char('q')));
+        assert_eq!(sent(&rx), b"jq");
+        assert_eq!(app.list.selected(), Some(2));
+    }
+
+    #[test]
+    fn focus_key_toggles_both_encodings() {
+        let (mut app, _, _rx) = focused_app();
+        for k in [ctrl('\\'), ctrl('4')] {
+            app.on_key(k);
+            assert_eq!(app.focus, Focus::Sidebar);
+            app.on_key(k);
+            assert_eq!(app.focus, Focus::Pane);
+        }
+        app.on_key(ctrl('\\'));
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(app.list.selected(), Some(3), "sidebar navigates");
+        assert!(app.shown_session().is_none());
+        assert!(app.sessions.contains_key(&wt_a()), "session kept");
+        app.on_key(key(KeyCode::Char('k')));
+        assert!(app.shown_session().is_some());
+    }
+
+    #[test]
+    fn focus_key_without_session_is_noop_with_hint() {
+        let mut app = pane_app();
+        app.list.select(Some(2));
+        app.on_key(ctrl('\\'));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(app.status.text.contains("No Claude session here"));
+    }
+
+    #[test]
+    fn focus_reports_sent_when_enabled() {
+        let (mut app, _, rx) = focused_app();
+        app.on_key(ctrl('\\'));
+        app.on_key(ctrl('\\'));
+        assert!(sent(&rx).is_empty(), "no reports unless asked");
+        app.shown_session().unwrap().lock().process(b"\x1b[?1004h");
+        app.on_key(ctrl('\\'));
+        assert_eq!(sent(&rx), b"\x1b[O");
+        app.on_key(ctrl('\\'));
+        assert_eq!(sent(&rx), b"\x1b[I");
+    }
+
+    #[test]
+    fn ctrl_z_swallowed() {
+        let (mut app, _, rx) = focused_app();
+        app.on_key(ctrl('z'));
+        assert!(sent(&rx).is_empty());
+        assert!(app.status.text.contains("⌃Z"));
+    }
+
+    #[test]
+    fn enter_on_running_session_focuses_no_spawn() {
+        let mut app = pane_app();
+        add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        assert!(matches!(app.on_key(key(KeyCode::Enter)), Action::None));
+        assert_eq!(app.focus, Focus::Pane);
+    }
+
+    #[test]
+    fn enter_on_exited_session_restarts() {
+        let (mut app, id, _rx) = focused_app();
+        app.on_pty(PtyEvent::Exited(id, exit(1, None)));
+        assert_eq!(
+            app.focus,
+            Focus::Pane,
+            "failed exit keeps the banner focused"
+        );
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter)),
+            Action::StartPane {
+                session: Session::Resume,
+                focus: true,
+                ..
+            }
+        ));
+        // Also from the sidebar, even in window mode.
+        app.on_key(ctrl('\\'));
+        app.open_in_window = true;
+        assert!(matches!(
+            app.on_key(key(KeyCode::Enter)),
+            Action::StartPane { .. }
+        ));
+    }
+
+    #[test]
+    fn repo_row_and_main_worktree_share_session() {
+        let mut app = pane_app();
+        add_fake(&mut app, Path::new(ROOT));
+        app.list.select(Some(0));
+        let on_repo = app.shown_session().map(|s| s.id);
+        app.list.select(Some(1));
+        assert_eq!(app.shown_session().map(|s| s.id), on_repo);
+        assert!(on_repo.is_some());
+    }
+
+    #[test]
+    fn quit_without_sessions_is_immediate() {
+        let mut app = pane_app();
+        assert!(matches!(app.on_key(ctrl('c')), Action::Quit));
+        assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::Quit));
+    }
+
+    #[test]
+    fn quit_with_running_asks() {
+        for confirm in [key(KeyCode::Char('y')), key(KeyCode::Char('q')), ctrl('c')] {
+            let mut app = pane_app();
+            add_fake(&mut app, &wt_a());
+            assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::None));
+            assert!(matches!(
+                app.mode,
+                Mode::ConfirmQuit {
+                    running: 1,
+                    creating: false
+                }
+            ));
+            assert!(matches!(app.on_key(confirm), Action::Quit));
+        }
+        let mut app = pane_app();
+        add_fake(&mut app, &wt_a());
+        app.on_key(ctrl('c'));
+        assert!(matches!(app.on_key(key(KeyCode::Char('n'))), Action::None));
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn ctrl_c_in_prompt_saves_draft() {
+        let mut app = pane_app();
+        add_fake(&mut app, &wt_a());
+        app.on_key(key(KeyCode::Char('n')));
+        app.on_key(key(KeyCode::Char('h')));
+        app.on_key(key(KeyCode::Char('i')));
+        app.on_key(ctrl('c'));
+        assert!(matches!(app.mode, Mode::ConfirmQuit { .. }));
+        assert_eq!(app.draft, "hi");
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!(input(&app), "hi");
+    }
+
+    #[test]
+    fn paste_to_pane_bracketed_and_safe() {
+        let (mut app, _, rx) = focused_app();
+        app.shown_session().unwrap().lock().process(b"\x1b[?2004h");
+        app.on_paste("a\x1b[201~");
+        assert_eq!(sent(&rx), b"\x1b[200~a[201~\x1b[201~");
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn exit_clean_returns_focus() {
+        let (mut app, id, _rx) = focused_app();
+        app.on_pty(PtyEvent::Exited(id, exit(0, None)));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(!app.status.is_error);
+        assert!(app.status.text.contains("Claude exited"));
+
+        let (mut app, id, _rx) = focused_app();
+        app.on_pty(PtyEvent::Exited(id, exit(1, None)));
+        assert_eq!(app.focus, Focus::Pane);
+        assert!(app.status.is_error);
+
+        let (mut app, id, _rx) = focused_app();
+        app.on_pty(PtyEvent::Exited(id, exit(1, Some("Hangup"))));
+        assert!(app.status.text.contains("stopped (Hangup)"));
+    }
+
+    #[test]
+    fn exited_pane_keys() {
+        let (mut app, id, rx) = focused_app();
+        app.on_pty(PtyEvent::Exited(id, exit(1, None)));
+        app.on_key(key(KeyCode::Char('j')));
+        assert!(sent(&rx).is_empty(), "nothing sent to an exited session");
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.focus, Focus::Sidebar);
+        app.on_key(ctrl('\\'));
+        assert_eq!(app.focus, Focus::Pane, "an exited session can be focused");
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(app.sessions.is_empty());
+        assert_eq!(app.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn stop_confirm_then_remove_on_exit() {
+        let mut app = pane_app();
+        let (id, _rx) = add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('x')));
+        assert!(matches!(app.mode, Mode::ConfirmStop { .. }));
+        app.on_key(key(KeyCode::Char('y')));
+        let s = &app.sessions[&wt_a()];
+        assert_eq!(s.state, State::Stopping);
+        assert!(s.close_on_exit);
+        app.on_pty(PtyEvent::Exited(id, exit(1, Some("Hangup"))));
+        assert!(app.sessions.is_empty());
+        assert!(app.shown_session().is_none());
+    }
+
+    #[test]
+    fn remove_failure_keeps_session() {
+        let mut app = pane_app();
+        add_fake(&mut app, &wt_a());
+        app.after_remove(&wt_a(), Err(anyhow::anyhow!("locked")));
+        assert_eq!(app.sessions[&wt_a()].state, State::Running);
+        assert!(matches!(
+            app.mode,
+            Mode::ConfirmRemove { error: Some(_), .. }
+        ));
+        app.after_remove(&wt_a(), Ok(()));
+        let s = &app.sessions[&wt_a()];
+        assert_eq!(s.state, State::Stopping);
+        assert!(s.close_on_exit);
+        assert!(app.status.text.contains("Claude stopped"));
+    }
+
+    fn finish_creation(app: &mut App, path: &str) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(CreateResult {
+            prompt: "do it".into(),
+            result: Ok(PathBuf::from(path)),
+            loaded: None,
+        })
+        .unwrap();
+        app.pending = Some(rx);
+        // What git did meanwhile.
+        app.repos[0].worktrees.push(worktree(path, false));
+        app.rebuild_rows();
+    }
+
+    #[test]
+    fn creation_does_not_steal_focus() {
+        const NEW: &str = "/nonexistent/repo.worktrees/new";
+        // Unmoved: focus the new session.
+        let mut app = pane_app();
+        app.list.select(Some(0));
+        app.create_origin = app.selected_target().unwrap();
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: true, .. }));
+        assert_eq!(app.selected_target().unwrap().unwrap(), PathBuf::from(NEW));
+
+        // Moved the selection: start in the background.
+        let mut app = pane_app();
+        app.list.select(Some(0));
+        app.create_origin = app.selected_target().unwrap();
+        app.list.select(Some(3));
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
+        assert_eq!(app.list.selected(), Some(3));
+
+        // Typing in another pane: same.
+        let (mut app, _, _rx) = focused_app();
+        app.create_origin = app.selected_target().unwrap();
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
+        assert_eq!(app.focus, Focus::Pane);
+        assert_eq!(app.list.selected(), Some(2));
+    }
+
+    #[test]
+    fn creation_always_starts_a_pane_session() {
+        const NEW: &str = "/nonexistent/repo.worktrees/new";
+        // Window mode: still the pane, not a Ghostty window.
+        let mut app = pane_app();
+        app.open_in_window = true;
+        app.list.select(Some(0));
+        app.create_origin = app.selected_target().unwrap();
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: true, .. }));
+
+        // A popup is open: start now, in the background, popup untouched.
+        let mut app = pane_app();
+        app.list.select(Some(0));
+        app.create_origin = app.selected_target().unwrap();
+        app.mode = Mode::Help;
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
+        assert!(matches!(app.mode, Mode::Help));
+        assert_eq!(app.focus, Focus::Sidebar);
+    }
+
+    #[test]
+    fn untrack_leaves_no_pane_to_focus() {
+        let (mut app, _, _rx) = focused_app();
+        app.on_key(ctrl('\\'));
+        app.list.select(Some(0));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.mode, Mode::ConfirmUntrack { .. }));
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(app.repos.is_empty());
+        assert_eq!(app.sessions[&wt_a()].state, State::Stopping);
+        assert!(app.shown_session().is_none());
+        // The focus key finds nothing to focus.
+        app.on_key(ctrl('\\'));
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert!(app.status.text.contains("No Claude session here"));
+    }
+
+    #[test]
+    fn bell_in_background_sets_attention() {
+        let (mut app, id, _rx) = focused_app();
+        let (other, _rx2) = add_fake(&mut app, Path::new(ROOT));
+        app.sessions[&PathBuf::from(ROOT)].lock().process(b"\x07");
+        app.on_pty(PtyEvent::Output(other));
+        assert!(app.sessions[&PathBuf::from(ROOT)].attention);
+        app.shown_session()
+            .unwrap()
+            .lock()
+            .process(b"\x07\x1b]52;c;aGk=\x07");
+        app.on_pty(PtyEvent::Output(id));
+        assert!(!app.shown_session().unwrap().attention, "focused: no badge");
+        assert_eq!(app.clipboard_out, vec![b"aGk=".to_vec()]);
+    }
+
+    #[test]
+    fn spinner_frame_is_time_based() {
+        let (mut app, id, _rx) = focused_app();
+        app.started = Instant::now() - Duration::from_millis(1050);
+        for _ in 0..50 {
+            app.on_pty(PtyEvent::Output(id));
+        }
+        assert_eq!(app.spinner_frame(), 10, "10 frames a second, events or not");
+    }
+
+    /// A repo's root and its main worktree share a path; a reload keeps
+    /// the kind of row that was selected.
+    #[test]
+    fn reload_keeps_row_kind() {
+        let tmp = TempDir::new("rowkind");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let (mut app, _rx) = git_app(&root);
+        for row in [0, 1, 2] {
+            app.list.select(Some(row));
+            app.apply_loaded(load_all(vec![root.clone()]));
+            assert_eq!(app.list.selected(), Some(row));
+        }
+        // Row 2 (`a`) gone: the selection stays in range.
+        let a = tmp.path().join("wts/a");
+        run_git(&root, &["worktree", "remove", a.to_str().unwrap()]);
+        app.apply_loaded(load_all(vec![root.clone()]));
+        assert_eq!(app.list.selected(), Some(1));
+    }
+
+    // --- Background reloads ---
+
+    use crate::testutil::{TempDir, git as run_git, repo_with_worktrees};
+
+    /// An app over a real repository, reloading through `rx`.
+    fn git_app(root: &Path) -> (App, Receiver<AppEvent>) {
+        let mut app = App::with_repos(vec![Repo::load(root.to_path_buf())]);
+        app.open_in_window = false;
+        app.reload = true;
+        let (tx, rx) = mpsc::channel();
+        app.events = tx;
+        (app, rx)
+    }
+
+    fn next_reload(rx: &Receiver<AppEvent>) -> Loaded {
+        loop {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(AppEvent::Reload(l)) => return l,
+                Ok(_) => {}
+                Err(_) => panic!("no reload arrived"),
+            }
+        }
+    }
+
+    fn names(app: &App) -> Vec<String> {
+        app.repos[0].worktrees.iter().map(|w| w.name()).collect()
+    }
+
+    #[test]
+    fn reload_runs_in_background_and_coalesces() {
+        let tmp = TempDir::new("reload");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let (mut app, rx) = git_app(&root);
+        app.request_reload();
+        app.request_reload();
+        assert!(app.reloading && app.reload_again, "one at a time");
+        // Changed after the first reload started: the second one sees it.
+        let late = tmp.path().join("wts/late");
+        run_git(
+            &root,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "late",
+                late.to_str().unwrap(),
+            ],
+        );
+        app.on_reload(next_reload(&rx));
+        assert!(app.reloading, "the queued reload started");
+        app.on_reload(next_reload(&rx));
+        assert!(!app.reloading && !app.reload_again);
+        assert_eq!(names(&app), ["repo", "a", "late"]);
+        assert_eq!(app.rows.len(), 4);
+    }
+
+    #[test]
+    fn stale_reload_is_dropped() {
+        let tmp = TempDir::new("stale");
+        let root = repo_with_worktrees(tmp.path(), &["a", "b"]);
+        let (mut app, _rx) = git_app(&root);
+        let stale = load_all(vec![root.clone()]);
+        // Removed here after that read started.
+        app.list.select(Some(3));
+        app.on_key(key(KeyCode::Char('d')));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(names(&app), ["repo", "a"]);
+        app.apply_loaded(stale);
+        assert_eq!(names(&app), ["repo", "a"], "stale read ignored");
+    }
+
+    #[test]
+    fn focus_out_does_not_run_git_inline() {
+        let tmp = TempDir::new("focusout");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let (mut app, rx) = git_app(&root);
+        let (_, _in) = add_fake(&mut app, &root);
+        app.list.select(Some(1));
+        app.set_focus(Focus::Pane);
+        let wt = tmp.path().join("wts/new");
+        run_git(
+            &root,
+            &["worktree", "add", "-q", "-b", "new", wt.to_str().unwrap()],
+        );
+        app.set_focus(Focus::Sidebar);
+        assert_eq!(names(&app), ["repo"], "not reloaded inline");
+        app.on_reload(next_reload(&rx));
+        assert_eq!(names(&app), ["repo", "new"]);
+    }
+
+    // --- The remove popup across reloads ---
+
+    fn screen(app: &mut App) -> String {
+        use ratatui::{Terminal, backend::TestBackend};
+        let mut t = Terminal::new(TestBackend::new(100, 24)).unwrap();
+        t.draw(|f| crate::ui::draw(f, app)).unwrap();
+        let buf = t.backend().buffer();
+        (0..24)
+            .map(|y| (0..100).map(|x| buf[(x, y)].symbol()).collect::<String>() + "\n")
+            .collect()
+    }
+
+    /// Rows: 0 repo, 1 main, 2 a, 3 b, 4 c. Opens the remove popup on
+    /// `row`, then removes `a` behind the app's back and reloads.
+    fn popup_then_external_remove(row: usize) -> (TempDir, App) {
+        let tmp = TempDir::new("popup");
+        let root = repo_with_worktrees(tmp.path(), &["a", "b", "c"]);
+        let (mut app, _rx) = git_app(&root);
+        app.list.select(Some(row));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(matches!(app.mode, Mode::ConfirmRemove { .. }));
+        let a = tmp.path().join("wts/a");
+        run_git(&root, &["worktree", "remove", a.to_str().unwrap()]);
+        app.apply_loaded(load_all(vec![root]));
+        assert_eq!(names(&app), ["repo", "b", "c"]);
+        (tmp, app)
+    }
+
+    #[test]
+    fn remove_popup_keeps_its_target_across_reload() {
+        let (tmp, mut app) = popup_then_external_remove(3);
+        assert!(screen(&mut app).contains("Remove worktree b?"));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.status.text, "Removed b · branch kept");
+        assert!(!tmp.path().join("wts/b").exists());
+        assert!(tmp.path().join("wts/c").exists(), "c untouched");
+        assert_eq!(names(&app), ["repo", "c"]);
+    }
+
+    #[test]
+    fn remove_popup_on_last_row_survives_reload() {
+        let (tmp, mut app) = popup_then_external_remove(4);
+        assert!(screen(&mut app).contains("Remove worktree c?"), "no panic");
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.status.text, "Removed c · branch kept");
+        assert!(tmp.path().join("wts/b").exists(), "b untouched");
+    }
+
+    #[test]
+    fn remove_popup_closes_when_target_goes() {
+        let (_tmp, mut app) = popup_then_external_remove(2);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.status.text, "a was removed meanwhile");
+        screen(&mut app);
+
+        // Gone without a reload in between: the key cancels, nothing else.
+        let mut app = pane_app();
+        app.list.select(Some(3));
+        app.on_key(key(KeyCode::Char('d')));
+        app.repos[0].worktrees.remove(2);
+        app.rebuild_rows();
+        screen(&mut app);
+        app.on_key(key(KeyCode::Char('y')));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.status.text, "b was removed meanwhile");
+    }
+
+    // --- Actions applied per key ---
+
+    type Spawned = std::sync::Arc<std::sync::Mutex<Vec<(PathBuf, Receiver<Vec<u8>>)>>>;
+
+    /// Make `start_pane` start fakes; what each is sent arrives on the
+    /// receiver recorded with its path.
+    fn fake_spawns(app: &mut App) -> Spawned {
+        let spawned = Spawned::default();
+        let record = spawned.clone();
+        app.spawner = Box::new(move |id, path, _, _, _| {
+            let (s, rx) = PaneSession::fake(id, path.to_path_buf());
+            record.lock().unwrap().push((path.to_path_buf(), rx));
+            Ok(s)
+        });
+        spawned
+    }
+
+    /// Feed `text` as one burst of key events, as main does.
+    fn burst(app: &mut App, text: &str) -> bool {
+        text.chars().any(|c| {
+            let code = if c == '\r' {
+                KeyCode::Enter
+            } else {
+                KeyCode::Char(c)
+            };
+            app.handle(AppEvent::Term(Event::Key(key(code)))).unwrap()
+        })
+    }
+
+    #[test]
+    fn keys_after_starting_enter_go_to_claude() {
+        let mut app = pane_app();
+        let spawned = fake_spawns(&mut app);
+        app.list.select(Some(2));
+        assert!(!burst(&mut app, "\rhello"));
+        assert_eq!(app.focus, Focus::Pane);
+        assert_eq!(app.list.selected(), Some(2), "no sidebar navigation");
+        let spawned = spawned.lock().unwrap();
+        assert_eq!(spawned.len(), 1, "one Claude, no Ghostty window");
+        assert_eq!(spawned[0].0, wt_a());
+        assert_eq!(sent(&spawned[0].1), b"hello");
+    }
+
+    #[test]
+    fn q_after_starting_enter_does_not_quit() {
+        let mut app = pane_app();
+        let spawned = fake_spawns(&mut app);
+        app.list.select(Some(3));
+        assert!(!burst(&mut app, "\rqd"), "q went to Claude");
+        assert!(matches!(app.mode, Mode::Normal), "d opened no popup");
+        assert_eq!(sent(&spawned.lock().unwrap()[0].1), b"qd");
+    }
+
+    #[test]
+    fn start_pane_keeps_focus_valid() {
+        // A popup is open.
+        let mut app = pane_app();
+        fake_spawns(&mut app);
+        app.list.select(Some(2));
+        app.mode = Mode::Help;
+        app.start_pane(wt_a(), Session::Resume, true);
+        assert_eq!(app.focus, Focus::Sidebar);
+
+        // No row has the session's path (a path spelled differently from
+        // git's): it runs, but the keyboard stays on the sidebar.
+        let mut app = pane_app();
+        fake_spawns(&mut app);
+        app.list.select(Some(0));
+        app.start_pane(PathBuf::from("/elsewhere/x"), Session::Resume, true);
+        assert!(app.sessions.contains_key(Path::new("/elsewhere/x")));
+        assert_eq!(app.focus, Focus::Sidebar);
+        burst(&mut app, "G");
+        assert_eq!(app.list.selected(), Some(3), "next key not swallowed");
+    }
+
+    // --- Creation ---
+
+    #[cfg(unix)]
+    #[test]
+    fn created_path_matches_git_through_symlink() {
+        let tmp = TempDir::new("symlink");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        std::fs::create_dir(tmp.path().join("real")).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("real"), tmp.path().join("link")).unwrap();
+        let link = tmp.path().join("link");
+        let path = create_named(&root, "zap it", "zap", |n| link.join(n)).unwrap();
+        assert_eq!(path, tmp.path().join("real/zap"));
+        let listed = git::list_worktrees(&root).unwrap();
+        assert!(listed.iter().any(|w| w.path == path), "{listed:?}");
+
+        // So the new row is found and its session shown and focused.
+        let (mut app, _rx) = git_app(&root);
+        fake_spawns(&mut app);
+        app.create_origin = app.selected_target().unwrap();
+        app.pending = Some({
+            let (tx, rx) = mpsc::channel();
+            tx.send(CreateResult {
+                prompt: "zap it".into(),
+                result: Ok(path.clone()),
+                loaded: Some(load_all(vec![root.clone()])),
+            })
+            .unwrap();
+            rx
+        });
+        let action = app.poll();
+        app.apply(action);
+        assert_eq!(app.selected_target().unwrap(), Some(path));
+        assert!(app.shown_session().is_some());
+        assert_eq!(app.focus, Focus::Pane);
+
+        // A taken name gets a suffix.
+        let again = create_named(&root, "zap", "zap", |n| link.join(n)).unwrap();
+        assert_eq!(again, tmp.path().join("real/zap-2"));
+    }
+
+    #[test]
+    fn stop_confirm_after_exit_says_closed() {
+        let mut app = pane_app();
+        let (id, _rx) = add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('x')));
+        app.on_pty(PtyEvent::Exited(id, exit(0, None)));
+        assert!(matches!(app.mode, Mode::ConfirmStop { .. }));
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.status.text, "Claude had exited · closed");
+        assert!(app.sessions.is_empty());
     }
 }

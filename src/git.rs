@@ -138,9 +138,15 @@ pub fn remove_worktree(repo: &Path, path: &Path, force: bool) -> Result<()> {
     Ok(())
 }
 
-/// Number of changed/untracked files in a worktree.
+/// Number of changed/untracked files in a worktree. Without optional
+/// locks, so it never takes `index.lock` (to write back refreshed stat
+/// info) under a Claude session running `git add` or `git commit` there.
 pub fn changed_files(path: &Path) -> Result<usize> {
-    Ok(git(path, &["status", "--porcelain"])?.lines().count())
+    Ok(
+        git(path, &["--no-optional-locks", "status", "--porcelain"])?
+            .lines()
+            .count(),
+    )
 }
 
 /// The prompt a worktree was created with is stored as the git branch
@@ -164,4 +170,41 @@ pub fn last_commit(path: &Path) -> Option<String> {
     git(path, &["log", "-1", "--format=%s (%cr)"])
         .ok()
         .map(|s| s.trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{TempDir, repo_with_worktrees};
+    use std::time::{Duration, SystemTime};
+
+    /// A file whose stat info no longer matches the index makes a plain
+    /// `git status` refresh and rewrite the index (taking `index.lock`).
+    #[test]
+    fn status_does_not_write_the_index() {
+        let tmp = TempDir::new("nolocks");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let f = std::fs::File::options()
+            .write(true)
+            .open(root.join("f"))
+            .unwrap();
+        f.set_modified(SystemTime::now() - Duration::from_secs(3600))
+            .unwrap();
+        drop(f);
+        let index = root.join(".git/index");
+        let before = std::fs::read(&index).unwrap();
+        assert_eq!(changed_files(&root).unwrap(), 0);
+        assert_eq!(std::fs::read(&index).unwrap(), before, "index rewritten");
+    }
+
+    #[test]
+    fn lists_worktrees() {
+        let tmp = TempDir::new("list");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let wts = list_worktrees(&root).unwrap();
+        assert_eq!(wts.len(), 2);
+        assert!(wts[0].is_main);
+        assert_eq!(wts[1].path, tmp.path().join("wts/a"));
+        assert_eq!(wts[1].branch.as_deref(), Some("a"));
+    }
 }
