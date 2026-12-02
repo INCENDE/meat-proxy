@@ -911,10 +911,8 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             let changes = match wt.changed {
                 _ if wt.prunable => Span::styled("folder missing", Style::new().dim()),
                 Some(0) => Span::styled("clean", Style::new().green()),
-                Some(_) => Span::styled(
-                    format!("{} changed", wt.changes_text()),
-                    Style::new().yellow(),
-                ),
+                Some(_) => value(&wt.changes_text().replace(" file", " changed file"))
+                    .style(Style::new().yellow()),
                 None => Span::styled("unknown", Style::new().red()),
             };
             lines.push(Line::from(vec![label("status"), changes]));
