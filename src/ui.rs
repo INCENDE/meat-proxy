@@ -321,7 +321,11 @@ fn push_too_soon(lines: &mut Vec<Line>, app: &App) {
         lines.push(Line::from(vec![
             "⏸ ".into(),
             Span::styled(c.to_string(), Style::new().bold()),
-            " came just as this opened; press it again.".into(),
+            if app.popup_changed {
+                " came just as this changed; press it again.".into()
+            } else {
+                " came just as this opened; press it again.".into()
+            },
         ]));
     }
 }

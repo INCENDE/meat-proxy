@@ -372,6 +372,10 @@ pub struct App {
     confirm_opened: Instant,
     /// The open popup's worktree changed since it opened.
     pub popup_changed: bool,
+    /// When the open popup opened, and whether a git read begun since
+    /// has landed.
+    popup_opened: Instant,
+    popup_read: bool,
     confirm_guard: Duration,
     /// The open confirmation popup just ignored this key as too soon; it
     /// says so, so the key press isn't silently lost.
@@ -470,6 +474,8 @@ impl App {
             reload_after_turn: false,
             confirm_opened: Instant::now(),
             popup_changed: false,
+            popup_opened: Instant::now(),
+            popup_read: false,
             confirm_guard: Duration::ZERO,
             too_soon: None,
             reload: false,
@@ -587,8 +593,11 @@ impl App {
                 removing: false,
                 ..
             } => app.find_worktree(path).map(|(r, w)| {
+                // What it shows, not its file list: a file renamed
+                // reads the same, so it's no news.
                 let wt = &app.repos[r].worktrees[w];
-                (wt.losing(), wt.needs_force(), wt.changed)
+                let head = wt.unkept.then(|| wt.head.clone());
+                (wt.changes_text(), wt.needs_force(), head, wt.unreadable())
             }),
             _ => None,
         };
@@ -605,11 +614,19 @@ impl App {
         // The popup changed under the user (Claude's turn ended, say): a
         // key meant for what it showed before mustn't confirm what it
         // shows now, so the guard starts over, and the popup says why.
-        if let (Some(before), Some(now)) = (&offered, offer(self))
-            && *before != now
-        {
-            self.confirm_opened = Instant::now();
-            self.popup_changed = true;
+        // The read the popup asked for as it opened (or one begun before
+        // it) only catches up on a stale cache: that's where the popup
+        // starts, so the guard starts over but it's no change to report.
+        if let (Some(before), Some(now)) = (&offered, offer(self)) {
+            let catching_up = loaded.at < self.popup_opened || !self.popup_read;
+            if loaded.at >= self.popup_opened {
+                self.popup_read = true;
+            }
+            if *before != now {
+                self.confirm_opened = Instant::now();
+                self.popup_changed |= !catching_up;
+                self.too_soon = None;
+            }
         }
         // The Claude being shown went with its worktree: as after removing
         // it here, the keyboard doesn't go on to whichever is shown next.
@@ -1791,6 +1808,10 @@ impl App {
         self.confirm_opened = Instant::now();
         self.too_soon = None;
         self.popup_changed = false;
+        self.popup_opened = self.confirm_opened;
+        self.popup_read = false;
+        // A note from before ("Didn't remove X") is stale under it.
+        self.info("");
     }
 
     /// What `key` does in the open confirmation popup, whose own keys are
@@ -1999,7 +2020,10 @@ impl App {
                         std::mem::replace(&mut self.mode, Mode::Normal)
                     {
                         self.draft = input.into_text();
-                        if !self.draft.trim().is_empty() {
+                        // Blanks aren't worth keeping.
+                        if self.draft.trim().is_empty() {
+                            self.draft.clear();
+                        } else {
                             self.info("Prompt kept as a draft for the next n");
                         }
                     }
@@ -4757,6 +4781,28 @@ mod tests {
         app.on_key(key(KeyCode::Char('f')));
         assert!(a.exists(), "f meant for 1 file mustn't take 2");
         assert_eq!(app.too_soon, Some('f'));
+    }
+
+    #[test]
+    fn the_popups_own_first_read_is_no_change() {
+        let tmp = TempDir::new("popfirst");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        std::fs::write(a.join("one.txt"), "x").unwrap();
+        let (mut app, rx) = git_app(&root);
+        app.confirm_guard = Duration::from_millis(300);
+        // Edited in an editor since the last read.
+        std::fs::write(a.join("two.txt"), "x").unwrap();
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = app.handle(AppEvent::Reload(next_reload(&rx)));
+        let s = screen(&mut app);
+        assert!(s.contains("(2 files)"), "{s}");
+        assert!(!s.contains("changed since"), "it only caught up: {s}");
+        // Still, a key meant for the stale count waits.
+        app.on_key(key(KeyCode::Char('f')));
+        assert!(a.exists());
     }
 
     #[test]
