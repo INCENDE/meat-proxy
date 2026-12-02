@@ -181,6 +181,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             if let Some(branch) = &w.branch {
                 lines.push(Line::from(format!("Branch {branch} is kept.")));
             }
+            if w.changed.is_none() && !w.prunable {
+                lines.push(Line::styled(
+                    "⚠ Its changes couldn't be read; git refuses to lose any.",
+                    Style::new().yellow(),
+                ));
+            }
             if w.is_dirty() {
                 lines.push(Line::styled(
                     format!(
@@ -911,7 +917,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             let changes = match wt.changed {
                 _ if wt.prunable => Span::styled("folder missing", Style::new().dim()),
                 Some(0) => Span::styled("clean", Style::new().green()),
-                Some(_) => value(&wt.changes_text().replace(" file", " changed file"))
+                Some(_) => value(&format!("uncommitted: {}", wt.changes_text()))
                     .style(Style::new().yellow()),
                 None => Span::styled("unknown", Style::new().red()),
             };
@@ -927,10 +933,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 flags.push("commits on no branch");
             }
             if !flags.is_empty() {
-                lines.push(Line::from(vec![
-                    label("flags"),
-                    Span::raw(flags.join(", ")),
-                ]));
+                lines.push(Line::from(vec![label("flags"), value(&flags.join(", "))]));
             }
             if let Some(prompt) = &d.prompt {
                 lines.push(Line::default());
