@@ -1554,12 +1554,13 @@ impl App {
             self.set_focus(Focus::Sidebar);
             return Action::None;
         }
-        if let Some(command) = alt_command(&key) {
+        if alt_command(&key).is_some() {
             // Run it as the sidebar would, then come back (unless it was
-            // ⌥H, or what's selected then has no Claude).
+            // ⌥H, or what's selected then has no Claude). The ⌥ is kept:
+            // ⌥J/⌥K don't do quite what J/K do.
             self.set_focus(Focus::Sidebar);
             self.return_to_pane = true;
-            return self.on_key_normal(command);
+            return self.on_key_normal(key);
         }
         if self.scroll_key(&key, false) {
             return Action::None;
@@ -1704,10 +1705,8 @@ impl App {
                 self.mode = Mode::Normal;
                 // An ⌥ command closes help and still runs, as it would
                 // have without it (⌥? just closes it).
-                if let Some(command) = alt_command(&key)
-                    && command.code != KeyCode::Char('?')
-                {
-                    return self.on_key_normal(command);
+                if alt_command(&key).is_some_and(|c| c.code != KeyCode::Char('?')) {
+                    return self.on_key_normal(key);
                 }
             }
             Mode::ConfirmQuit { .. } => match self.answer(&key, "yq") {
@@ -1828,11 +1827,16 @@ impl App {
                 KeyCode::Tab if !multiline => {
                     // What's before the cursor, as a shell does.
                     let (mut completed, found) = config::complete_dir(input.split().0);
-                    // Before a `/` already there, don't add another.
-                    if input.split().1.starts_with('/') && completed.ends_with('/') {
+                    // Before a `/` already there, step over it rather
+                    // than add another.
+                    let over = input.split().1.starts_with('/') && completed.ends_with('/');
+                    if over {
                         completed.pop();
                     }
                     input.replace_before(&completed);
+                    if over {
+                        input.right();
+                    }
                     if let Mode::AddRepo { matches, .. } = &mut self.mode {
                         *matches = found;
                     }
@@ -2356,6 +2360,12 @@ mod tests {
         }
         app.on_key(key(KeyCode::Tab));
         assert_eq!(input(&app), at("web/tail"));
+        app.on_key(key(KeyCode::Char('x')));
+        assert_eq!(
+            input(&app),
+            at("web/xtail"),
+            "the cursor stepped over the /"
+        );
 
         // Pasted tabs and control characters don't hide in the box.
         app.on_key(ctrl('u'));
@@ -2989,6 +2999,14 @@ mod tests {
         assert_eq!(app.list.selected(), Some(3));
         app.on_key(alt('j'));
         assert_eq!(app.list.selected(), Some(1));
+
+        // Also from main's Claude in the pane.
+        let (_, _rx_main) = add_fake(&mut app, Path::new(ROOT));
+        app.list.select(Some(1));
+        app.set_focus(Focus::Pane);
+        app.on_key(alt('k'));
+        assert_eq!(app.list.selected(), Some(3), "round to b, not the repository");
+        assert_eq!(app.focus, Focus::Pane);
     }
 
     #[test]

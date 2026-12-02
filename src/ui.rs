@@ -16,7 +16,7 @@ use std::path::Path;
 use std::time::Instant;
 use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_segmentation::UnicodeSegmentation;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
+use unicode_width::UnicodeWidthStr;
 
 const SPINNER: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const ACCENT: Color = Color::Cyan;
@@ -973,7 +973,7 @@ fn ellipsize_end(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    let mut out = take_width(s.chars(), max - 1);
+    let mut out = take_width(s.graphemes(true), max - 1);
     out.push('…');
     out
 }
@@ -987,16 +987,20 @@ fn ellipsize_start(s: &str, max: usize) -> String {
     if max == 0 {
         return String::new();
     }
-    let end: String = take_width(s.chars().rev(), max - 1).chars().rev().collect();
+    let end: String = take_width(s.graphemes(true).rev(), max - 1)
+        .graphemes(true)
+        .rev()
+        .collect();
     format!("…{end}")
 }
 
-/// The leading `chars` that fit in `max` columns.
-fn take_width(chars: impl Iterator<Item = char>, max: usize) -> String {
+/// The leading `graphemes` that fit in `max` columns, measured as the
+/// terminal draws them (⚠️ takes two).
+fn take_width<'a>(graphemes: impl Iterator<Item = &'a str>, max: usize) -> String {
     let mut width = 0;
-    chars
-        .take_while(|c| {
-            width += c.width().unwrap_or(0);
+    graphemes
+        .take_while(|g| {
+            width += g.width();
             width <= max
         })
         .collect()
@@ -1219,6 +1223,11 @@ mod tests {
 
     #[test]
     fn ellipsizes() {
+        // ⚠️ (with its variation selector) takes two columns, and is
+        // never split.
+        assert_eq!(ellipsize_end("a⚠️⚠️b", 4), "a⚠️…");
+        assert_eq!(ellipsize_start("a⚠️⚠️b", 4), "…⚠️b");
+        assert_eq!(ellipsize_end("a⚠️⚠️b", 3), "a…");
         assert_eq!(ellipsize_end("hello", 5), "hello");
         assert_eq!(ellipsize_end("hello world", 6), "hello…");
         assert_eq!(ellipsize_end("hello", 0), "");
