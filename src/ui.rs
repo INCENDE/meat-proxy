@@ -65,7 +65,9 @@ pub fn draw(f: &mut Frame, app: &mut App) {
     draw_status(f, app, areas.status);
 
     match &app.mode {
-        Mode::NewWorktree { repo, input, error } => {
+        Mode::NewWorktree {
+            repo, input, error, ..
+        } => {
             let title = format!(" New worktree in {} ", app.repos[*repo].name());
             let hint = "⏎ create · ⇧⏎ newline · ⌃U clear · esc cancel";
             draw_input(
@@ -188,7 +190,7 @@ const KEYS: &[(&str, &str)] = &[
     ("x", "stop / close Claude here"),
     ("d", "remove worktree · untrack repo"),
     ("a  r", "add a repository · refresh"),
-    ("q", "quit"),
+    ("?  q", "help · quit"),
 ];
 
 const PROMPT_KEYS: &[(&str, &str)] = &[
@@ -198,7 +200,8 @@ const PROMPT_KEYS: &[(&str, &str)] = &[
 ];
 
 const PANE_KEYS: &[(&str, &str)] = &[
-    ("{key}", "back to the sidebar"),
+    ("⌥ + key", "j k J K g G l n x d a r ? q, as above"),
+    ("⌥H  {key}", "back to the sidebar"),
     ("⇧⏎ ⌥⏎ \\⏎", "newline (⌃⏎ arrives as ⏎)"),
     ("⏎  x", "once exited: restart · close"),
     ("esc  ⌃C", "once exited: back to the sidebar"),
@@ -421,7 +424,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         title_room = width.saturating_sub(3);
     }
     let hint = match (&s.state, focused) {
-        (_, true) => format!(" {key} sidebar "),
+        (_, true) => " ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? keys ".to_string(),
         (State::Running, false) => format!(" ⏎/{key} focus · x stop "),
         (State::Stopping, false) => format!(" {key} focus "),
         (State::Exited(_), false) => format!(" ⏎ restart · {key} focus · x close "),
@@ -607,7 +610,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 
     // The hint makes way for messages that need the room.
     let hint = if app.focus == Focus::Pane {
-        format!(" {} sidebar ", app.focus_key.label())
+        format!(" {} sidebar · ⌥? keys ", app.focus_key.label())
     } else {
         format!(" claude: {mode} · ? help ")
     };
