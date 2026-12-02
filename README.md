@@ -91,7 +91,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
 | `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
-| `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created) |
+| `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created); in a popup or prompt `Ctrl-C` backs out, as `Esc` does |
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
 quit) name their keys on the popup's bottom border: `y` (or `f`, to discard

@@ -1436,7 +1436,7 @@ impl App {
         };
         let (start, end) = sel.ordered();
         let text = s.text_between(start, end);
-        if text.is_empty() {
+        if text.trim().is_empty() {
             return;
         }
         let chars = text.graphemes(true).count();
@@ -1779,12 +1779,14 @@ impl App {
         }
     }
 
-    fn on_key_sidebar(&mut self, key: KeyEvent) -> Action {
+    fn on_key_sidebar(&mut self, mut key: KeyEvent) -> Action {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
-            if matches!(self.mode, Mode::ConfirmQuit) {
-                return Action::Quit;
+            if matches!(self.mode, Mode::Normal) {
+                return self.quit_request();
             }
-            return self.quit_request();
+            // In a popup or input it backs out, as esc does: never a quit
+            // (nor a way past the quit popup) by reflex.
+            key = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
         }
         if key.code == KeyCode::Esc && self.status.is_error {
             self.info("");
@@ -2830,7 +2832,7 @@ mod tests {
 
     #[test]
     fn quit_with_running_asks() {
-        for confirm in [key(KeyCode::Char('y')), key(KeyCode::Char('q')), ctrl('c')] {
+        for confirm in [key(KeyCode::Char('y')), key(KeyCode::Char('q'))] {
             let mut app = pane_app();
             add_fake(&mut app, &wt_a());
             assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::None));
@@ -2843,19 +2845,26 @@ mod tests {
         app.on_key(ctrl('c'));
         assert!(matches!(app.on_key(key(KeyCode::Char('n'))), Action::None));
         assert!(matches!(app.mode, Mode::Normal));
+        // ⌃C, the reflex key to interrupt Claude, cancels it.
+        app.on_key(ctrl('c'));
+        assert!(matches!(app.mode, Mode::ConfirmQuit));
+        assert!(matches!(app.on_key(ctrl('c')), Action::None));
+        assert!(matches!(app.mode, Mode::Normal));
     }
 
     #[test]
-    fn ctrl_c_in_prompt_saves_draft() {
+    fn ctrl_c_backs_out_of_the_prompt_keeping_a_draft() {
         let mut app = pane_app();
         add_fake(&mut app, &wt_a());
         app.on_key(key(KeyCode::Char('n')));
         app.on_key(key(KeyCode::Char('h')));
         app.on_key(key(KeyCode::Char('i')));
-        app.on_key(ctrl('c'));
-        assert!(matches!(app.mode, Mode::ConfirmQuit));
+        // ⌃C backs out of the prompt, as esc does, even with nothing
+        // running (where a quit wouldn't ask).
+        app.sessions.clear();
+        assert!(matches!(app.on_key(ctrl('c')), Action::None));
+        assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.draft, "hi");
-        app.on_key(key(KeyCode::Esc));
         app.on_key(key(KeyCode::Char('n')));
         assert_eq!(input(&app), "hi");
     }

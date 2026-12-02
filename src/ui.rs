@@ -317,8 +317,9 @@ const LEGEND: &[(&str, &str)] = &[
     ("⊘  ✗", "folder missing · error"),
     ("⠹  !  ◌", "working · needs you · stopping"),
     ("✓  ◉  ■", "turn done · ready · exited"),
-    ("y  f", "confirm · discard changes & remove"),
-    ("", "other keys cancel · y f work after 0.4 s"),
+    ("y  f", "confirm · discard changes & remove (q: quit)"),
+    ("", "other keys, or with ⌥ ⌃ held, cancel"),
+    ("", "y f q work after 0.4 s"),
 ];
 
 /// The width of the help's key column.
@@ -809,6 +810,8 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
     // Paths stay on one line next to their label, losing their start first.
     let path_width = usize::from(block.inner(area).width).saturating_sub(LABEL);
     let path = |p: &Path| Span::raw(ellipsize_start(&tilde(p), path_width));
+    // A value kept to its row, losing its end.
+    let value = |s: &str| Span::raw(ellipsize_end(s, path_width));
     let mut lines: Vec<Line> = vec![];
     // What can be done here, kept in view under `lines`.
     let mut hints: Vec<Line> = vec![];
@@ -852,12 +855,12 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             lines.push(Line::default());
             lines.push(Line::from(vec![
                 label("branch"),
-                Span::raw(wt.branch.clone().unwrap_or_else(|| "(detached)".into())),
+                value(wt.branch.as_deref().unwrap_or("(detached)")),
             ]));
             lines.push(Line::from(vec![label("path"), path(&wt.path)]));
             lines.push(Line::from(vec![label("HEAD"), Span::raw(wt.head.clone())]));
             if let Some(c) = &d.last_commit {
-                lines.push(Line::from(vec![label("commit"), Span::raw(c.clone())]));
+                lines.push(Line::from(vec![label("commit"), value(c)]));
             }
             let changes = match wt.changed {
                 Some(0) => Span::styled("clean", Style::new().green()),
@@ -1877,7 +1880,10 @@ mod tests {
         {
             assert!(full.contains(icon), "{icon} in the legend");
         }
-        assert!(full.contains("other keys cancel"), "{full}");
+        assert!(
+            full.contains("other keys, or with ⌥ ⌃ held, cancel"),
+            "{full}"
+        );
         assert!(full.contains("In the Claude pane"), "{full}");
         assert!(full.lines().any(|l| l.starts_with("⌃\\")), "{full}");
     }
