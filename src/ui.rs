@@ -70,7 +70,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             repo, input, error, ..
         } => {
             let title = format!(" New worktree in {} ", app.repos[*repo].name());
-            let hint = "⏎ create · ⇧⏎ newline · ⌃U clear · esc cancel";
+            let hint = &[
+                ("⏎", "create"),
+                ("⇧⏎", "newline"),
+                ("⌃U", "clear"),
+                ("esc", "cancel"),
+            ];
             draw_input(
                 f,
                 &title,
@@ -82,7 +87,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             );
         }
         Mode::AddRepo { input, error } => {
-            let hint = "⏎ add · esc cancel";
+            let hint = &[("⏎", "add"), ("esc", "cancel")];
             let label = "Path to a git repository:";
             draw_input(
                 f,
@@ -106,7 +111,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 crate::app::path_name(path).bold(),
                 "…".into(),
             ])];
-            draw_popup(f, " Remove worktree ", lines, "please wait: git is at work");
+            draw_popup(
+                f,
+                " Remove worktree ",
+                lines,
+                &[("", "please wait, git is at work")],
+            );
         }
         // `App::apply_loaded` closes the popup if the worktree has gone.
         Mode::ConfirmRemove { path, error, .. } => {
@@ -119,8 +129,13 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 Line::from(vec!["Remove worktree ".into(), w.name().bold(), "?".into()]),
                 Line::from(tilde(&w.path).dim()),
                 Line::default(),
-                Line::from(format!("Branch {branch} is kept.")),
             ];
+            if w.prunable {
+                lines.push(Line::from(
+                    "Its folder is already gone; git forgets it too.",
+                ));
+            }
+            lines.push(Line::from(format!("Branch {branch} is kept.")));
             if let Some(n) = w.changed.filter(|&n| n > 0) {
                 let warn = Style::new().yellow();
                 lines.push(Line::styled(
@@ -139,13 +154,14 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                 lines.push(Line::default());
                 lines.push(format!("✗ {e}").red().into());
             }
+            push_too_soon(&mut lines, app);
             // Must match the keys accepted in `App::on_key`.
-            let hint = if w.is_dirty() {
-                "f discard changes & remove · other keys cancel"
+            let hint: &[(&str, &str)] = if w.is_dirty() {
+                &[("f", "discard changes & remove"), CANCEL]
             } else if error.is_some() {
-                "y remove · f discard & remove · other keys cancel"
+                &[("y", "remove"), ("f", "discard & remove"), CANCEL]
             } else {
-                "y remove · other keys cancel"
+                &[("y", "remove"), CANCEL]
             };
             draw_popup(f, " Remove worktree ", lines, hint);
         }
@@ -162,11 +178,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             {
                 lines.push(Line::from("Its Claude sessions will be stopped."));
             }
+            push_too_soon(&mut lines, app);
             draw_popup(
                 f,
                 " Untrack repository ",
                 lines,
-                "y untrack · other keys cancel",
+                &[("y", "untrack"), CANCEL],
             );
         }
         Mode::ConfirmQuit { running, creating } => {
@@ -179,35 +196,65 @@ pub fn draw(f: &mut Frame, app: &mut App) {
                     "Quit and stop them?",
                 ),
             };
-            let lines = vec![Line::from(text), Line::from(question)];
-            draw_popup(f, " Quit ", lines, "y quit · other keys cancel");
+            let mut lines = vec![Line::from(text), Line::from(question)];
+            push_too_soon(&mut lines, app);
+            draw_popup(f, " Quit ", lines, &[("y", "quit"), CANCEL]);
         }
         Mode::ConfirmStop { path } => {
             let name = path.file_name().unwrap_or_default().to_string_lossy();
-            let lines = vec![Line::from(vec![
+            let mut lines = vec![Line::from(vec![
                 "Stop Claude in ".into(),
                 name.into_owned().bold(),
                 "?".into(),
             ])];
-            draw_popup(f, " Stop Claude ", lines, "y stop · other keys cancel");
+            push_too_soon(&mut lines, app);
+            draw_popup(f, " Stop Claude ", lines, &[("y", "stop"), CANCEL]);
         }
         Mode::Help => {
-            let lines = help_lines(f.area().height, app.focus_key.label(), app.open_in_window);
-            draw_popup(f, " Help ", lines, "any key to close");
+            let area = f.area();
+            let lines = help_lines(
+                area.width,
+                area.height,
+                app.focus_key.label(),
+                app.open_in_window,
+            );
+            draw_popup(
+                f,
+                " Help ",
+                lines,
+                &[("", "any key closes"), ("⌥ + key", "also runs it")],
+            );
         }
         Mode::Normal => {}
     }
 }
 
+/// The hint for "any other key cancels" on every confirmation popup.
+const CANCEL: (&str, &str) = ("", "other keys cancel");
+
+/// A confirmation popup ignored its key as too soon after opening: say so
+/// in the popup, so the key press doesn't seem lost.
+fn push_too_soon(lines: &mut Vec<Line>, app: &App) {
+    if let Some(c) = app.too_soon {
+        lines.push(Line::default());
+        lines.push(Line::from(vec![
+            "⏸ ".into(),
+            Span::styled(c.to_string(), Style::new().bold()),
+            " came just as this opened; press it again.".into(),
+        ]));
+    }
+}
+
 /// Key, description. `{key}` is replaced by the focus key, `{opens}` by
-/// where Enter starts Claude.
+/// where Enter starts Claude. Keys that go with "·"-separated actions are
+/// two spaces apart; alternatives for one action, one.
 const KEYS: &[(&str, &str)] = &[
     ("j k  ↑ ↓", "move · g G first / last"),
     ("J K  ⇥ ⇧⇥", "next / previous repo"),
     ("⏎  l  →", "focus Claude, or start it {opens}"),
     ("{key}", "switch focus: sidebar ⇄ pane"),
     ("n", "new worktree from a prompt"),
-    ("o", "open in a new Ghostty window"),
+    ("o", "open Claude in a new Ghostty window"),
     ("w", "⏎ opens: pane ⇄ Ghostty window"),
     ("x", "stop / close Claude here"),
     ("d", "remove worktree · untrack repo"),
@@ -225,19 +272,36 @@ const PROMPT_KEYS: &[(&str, &str)] = &[
 const PANE_KEYS: &[(&str, &str)] = &[
     ("⌥ + key", "j k J K g G l n x d a r ? q, as above"),
     ("⌥H  {key}", "back to the sidebar"),
-    ("⇧⏎ ⌥⏎ \\⏎", "newline (⌃⏎ arrives as ⏎)"),
-    ("⇧PgUp/Dn", "scroll back · forward (or the wheel)"),
-    ("⇧Home/End", "oldest line · back to live"),
+    ("⇧⏎  ⌥⏎  \\⏎", "newline (⌃⏎ arrives as ⏎)"),
+    ("⇧PgUp PgDn", "scroll back · forward (or the wheel)"),
+    ("⇧Home End", "oldest line · back to live"),
     ("drag", "select and copy text"),
     ("⏎  x", "once exited: restart · close"),
     ("esc  ⌃C", "once exited: back to the sidebar"),
     ("⌃Z", "disabled"),
 ];
 
-/// The help text. On shorter screens the prompt and pane sections are
-/// squeezed to a line each, and on very short ones left out.
-fn help_lines(screen_height: u16, focus_key: &str, open_in_window: bool) -> Vec<Line<'static>> {
-    let accent = Style::new().fg(ACCENT);
+/// What the sidebar's icons and the confirmations mean. The shapes differ,
+/// so none of it rests on colour.
+const LEGEND: &[(&str, &str)] = &[
+    ("● ○  ◆ ◇", "changes · clean (◆ ◇: main worktree)"),
+    ("⊘  ✗", "folder missing · error"),
+    ("⠹  !", "Claude is working · needs you"),
+    ("✓  ◉  ■", "turn done · ready · exited"),
+    ("y  f", "confirm · discard changes & remove"),
+    ("", "other keys cancel · y f work after 0.4 s"),
+];
+
+/// The help text for a screen `width` × `height`. Sections that don't
+/// fit are left out (the pane's first, then the legend, then the
+/// prompt's), with a note naming them when there's a row for it.
+fn help_lines(
+    width: u16,
+    height: u16,
+    focus_key: &str,
+    open_in_window: bool,
+) -> Vec<Line<'static>> {
+    let accent = Style::new().fg(ACCENT).bold();
     let key_text = |key: &str| key.replace("{key}", focus_key);
     let opens = if open_in_window {
         "in a Ghostty window"
@@ -246,34 +310,58 @@ fn help_lines(screen_height: u16, focus_key: &str, open_in_window: bool) -> Vec<
     };
     let row = |&(key, desc): &(&str, &str)| {
         Line::from(vec![
-            Span::styled(format!("{:<11}", key_text(key)), accent),
+            Span::styled(format!("{:<12}", key_text(key)), accent),
             Span::raw(desc.replace("{opens}", opens)),
         ])
     };
-    let squeezed = |title: &'static str, keys: &[(&str, &str)]| {
-        let mut spans = vec![title.bold()];
-        for (i, &(key, desc)) in keys.iter().enumerate() {
-            spans.push(if i == 0 { " " } else { " · " }.into());
-            spans.push(Span::styled(key_text(key), accent));
-            spans.push(format!(" {desc}").into());
-        }
-        Line::from(spans)
+    // Rows a set of lines takes in the popup (see `draw_popup`), wrapped.
+    let inner = popup_width(width).saturating_sub(POPUP_CHROME);
+    let rows = |lines: &[Line<'static>]| {
+        Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(inner)
     };
+    let section = |title: &'static str, keys: &[(&str, &str)]| {
+        let mut lines = vec![Line::default(), Line::from(title.bold())];
+        lines.extend(keys.iter().map(row));
+        lines
+    };
+    // In display order, with their priority (lower is kept first) and the
+    // name the note uses.
+    let sections = [
+        (section("In the Claude pane", PANE_KEYS), 0, "pane keys"),
+        (section("Icons and confirmations", LEGEND), 1, "icons"),
+        (section("In a prompt", PROMPT_KEYS), 2, "prompt keys"),
+    ];
     let mut lines: Vec<Line> = KEYS.iter().map(row).collect();
-    // Blank line and heading per section, then borders and a margin row
-    // above and below.
-    let full_height = KEYS.len() + 2 + PROMPT_KEYS.len() + 2 + PANE_KEYS.len() + 4;
-    let height = usize::from(screen_height);
-    if height >= full_height {
+    // Borders and a margin row above and below.
+    let budget = usize::from(height).saturating_sub(4);
+    let mut used = rows(&lines);
+    let mut shown = [false; 3];
+    for priority in 0..3 {
+        for (i, (lines, p, _)) in sections.iter().enumerate() {
+            let n = rows(lines);
+            if *p == priority && used + n <= budget {
+                used += n;
+                shown[i] = true;
+            }
+        }
+    }
+    let mut left_out = vec![];
+    for ((section, _, name), shown) in sections.into_iter().zip(shown) {
+        if shown {
+            lines.extend(section);
+        } else {
+            left_out.push(name);
+        }
+    }
+    let note = Line::from(format!(
+        "A taller window also shows {}.",
+        left_out.join(", ")
+    ));
+    if !left_out.is_empty() && used + 1 + rows(std::slice::from_ref(&note)) <= budget {
         lines.push(Line::default());
-        lines.push(Line::from("In a prompt".bold()));
-        lines.extend(PROMPT_KEYS.iter().map(row));
-        lines.push(Line::default());
-        lines.push(Line::from("In the Claude pane".bold()));
-        lines.extend(PANE_KEYS.iter().map(row));
-    } else if height >= KEYS.len() + 2 + 4 {
-        lines.push(squeezed("Prompt:", PROMPT_KEYS));
-        lines.push(squeezed("Pane:", PANE_KEYS));
+        lines.push(note);
     }
     lines
 }
@@ -469,16 +557,20 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
         state.clear();
         title_room = width.saturating_sub(3);
     }
-    let hint = match (&s.state, focused) {
-        _ if scrolled > 0 => format!(
-            " ↑ {} back · ⇧PgDn down · ⇧End live ",
-            count(scrolled, "line")
-        ),
-        (State::Exited(_), true) => " ⏎ restart · x close · esc sidebar ".to_string(),
-        (_, true) => " ⌥H sidebar · ⌥J ⌥K switch · ⌥N new · ⌥? help ".to_string(),
-        (State::Running, false) => format!(" ⏎/{key} focus · x stop "),
-        (State::Stopping, false) => format!(" {key} focus "),
-        (State::Exited(_), false) => format!(" ⏎ restart · x close · {key} focus "),
+    let back = format!("{} back", count(scrolled, "line"));
+    let enter_or_key = format!("⏎ {key}");
+    let hint: &[(&str, &str)] = match (&s.state, focused) {
+        _ if scrolled > 0 => &[("↑", &back), ("⇧PgDn", "down"), ("⇧End", "live")],
+        (State::Exited(_), true) => &[("⏎", "restart"), ("x", "close"), ("esc", "sidebar")],
+        (_, true) => &[
+            ("⌥H", "sidebar"),
+            ("⌥J ⌥K", "switch"),
+            ("⌥N", "new"),
+            ("⌥?", "help"),
+        ],
+        (State::Running, false) => &[(&enter_or_key, "focus"), ("x", "stop")],
+        (State::Stopping, false) => &[(key, "focus")],
+        (State::Exited(_), false) => &[("⏎", "restart"), ("x", "close"), (key, "focus")],
     };
     let block = panel(focused)
         .title(Span::styled(
@@ -486,7 +578,7 @@ fn draw_session(f: &mut Frame, app: &App, area: Rect) {
             Style::new().bold(),
         ))
         .title_top(Line::from(Span::styled(state, state_style)).right_aligned())
-        .title_bottom(Line::from(ellipsize_end(&hint, width.saturating_sub(2))).dim());
+        .title_bottom(fit_line(hint_line(hint, true), width.saturating_sub(2)));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -614,14 +706,17 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 lines.push(Line::from(format!("✗ {e}").red()));
             }
             lines.push(Line::default());
-            lines.push(Line::from("n start a new task in this repository".dim()));
-            lines.push(Line::from(
-                if app.open_in_window {
-                    "⏎ open Claude in its main worktree, in a new Ghostty window"
-                } else {
-                    "⏎ open Claude in its main worktree"
-                }
-                .dim(),
+            lines.push(hint_line(&[("n", "new worktree from a prompt")], false));
+            lines.push(hint_line(
+                &[(
+                    "⏎",
+                    if app.open_in_window {
+                        "open Claude in its main worktree, in a new Ghostty window"
+                    } else {
+                        "open Claude in its main worktree"
+                    },
+                )],
+                false,
             ));
         }
         Some(Row::Worktree(r, w)) => {
@@ -652,7 +747,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 flags.push("locked");
             }
             if wt.prunable {
-                flags.push("prunable (directory missing)");
+                flags.push("prunable (folder missing)");
             }
             if !flags.is_empty() {
                 lines.push(Line::from(vec![
@@ -668,15 +763,24 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             lines.push(Line::default());
-            lines.push(Line::from(
-                if app.open_in_window {
-                    "⏎ start Claude in a new Ghostty window"
-                } else {
-                    "⏎ start Claude in this pane"
-                }
-                .dim(),
-            ));
-            lines.push(Line::from("o open in a Ghostty window".dim()));
+            if wt.prunable {
+                // Claude can't start without the folder.
+                lines.push(hint_line(
+                    &[("d", "clean up: git forgets the missing folder")],
+                    false,
+                ));
+            } else if app.open_in_window {
+                lines.push(hint_line(
+                    &[("⏎", "start Claude in a new Ghostty window")],
+                    false,
+                ));
+            } else {
+                lines.push(hint_line(&[("⏎", "start Claude in this pane")], false));
+                lines.push(hint_line(
+                    &[("o", "open Claude in a new Ghostty window")],
+                    false,
+                ));
+            }
         }
     }
 
@@ -708,13 +812,14 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     left.push_span(Span::styled(ellipsize_end(&text, room), style));
 
     // The hint makes way for messages that need the room.
-    let hint = if app.focus == Focus::Pane {
-        format!(" {} sidebar · ⌥? help ", app.focus_key.label())
+    let opens = format!("opens: {mode}");
+    let hint: &[(&str, &str)] = if app.focus == Focus::Pane {
+        &[(app.focus_key.label(), "sidebar"), ("⌥?", "help")]
     } else {
         // Same words as `w` in the help.
-        format!(" ⏎ opens: {mode} · ? help ")
+        &[("⏎", &opens), ("?", "help")]
     };
-    let right = Line::from(hint).dim();
+    let right = hint_line(hint, true);
     let fits = left.width() + right.width() <= usize::from(area.width);
     f.render_widget(left, area);
     if fits {
@@ -766,22 +871,77 @@ fn centered(area: Rect, width: u16, height: u16) -> Rect {
 
 /// A popup's frame. Its hint isn't dimmed: a popup has the keyboard, and
 /// its keys (which confirm, which cancel) are what the user needs next.
-fn popup_block<'a>(title: &'a str, hint: &'a str) -> Block<'a> {
+fn popup_block<'a>(title: &'a str, hint: &[(&str, &str)]) -> Block<'a> {
     Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
         .title(title.bold())
-        .title_bottom(Line::from(format!(" {hint} ")))
+        .title_bottom(hint_line(hint, true))
+}
+
+/// Key hints, "key action · key action": keys bold, actions in the
+/// normal text colour and only the separators dim, so they stay legible on light themes too
+/// (where dim text fades). A hint with no key is just its words. `pad`
+/// adds a space at each end, for a border.
+fn hint_line(hints: &[(&str, &str)], pad: bool) -> Line<'static> {
+    // On a border, a title takes the border's style (dim, or the accent
+    // colour) unless its spans say otherwise.
+    let text = Style::new().fg(Color::Reset).not_dim();
+    let mut spans = vec![];
+    if pad {
+        spans.push(Span::raw(" "));
+    }
+    for (i, &(key, action)) in hints.iter().enumerate() {
+        if i > 0 {
+            spans.push(Span::styled(" · ", Style::new().dim()));
+        }
+        if !key.is_empty() {
+            spans.push(Span::styled(key.to_string(), text.bold()));
+            spans.push(Span::raw(" "));
+        }
+        spans.push(Span::styled(action.to_string(), text));
+    }
+    if pad {
+        spans.push(Span::raw(" "));
+    }
+    Line::from(spans)
+}
+
+/// `line` cut to `max` columns, ending with "…" if shortened.
+fn fit_line(line: Line<'static>, max: usize) -> Line<'static> {
+    if line.width() <= max {
+        return line;
+    }
+    let mut out = Line::default();
+    let mut room = max;
+    for span in line.spans {
+        let w = span.content.chars().count();
+        if w < room {
+            room -= w;
+            out.push_span(span);
+        } else {
+            out.push_span(Span::styled(ellipsize_end(&span.content, room), span.style));
+            break;
+        }
+    }
+    out
+}
+
+/// A popup's borders plus one column of padding on each side.
+const POPUP_CHROME: u16 = 4;
+
+/// The widest a popup gets on a screen `screen_width` wide.
+fn popup_width(screen_width: u16) -> u16 {
+    screen_width.saturating_sub(2).min(64)
 }
 
 /// A popup sized to fit its content (wrapping on narrow screens), with key
 /// hints on the bottom border.
-fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, hint: &str) {
-    // Borders plus one column of padding on each side.
-    const CHROME: u16 = 4;
+fn draw_popup(f: &mut Frame, title: &str, lines: Vec<Line>, hint: &[(&str, &str)]) {
+    const CHROME: u16 = POPUP_CHROME;
     let content = lines.iter().map(Line::width).max().unwrap_or(0);
-    let width = content.max(Line::from(hint).width()) as u16 + CHROME;
-    let width = width.min(64).min(f.area().width.saturating_sub(2));
+    let width = content.max(hint_line(hint, false).width()) as u16 + CHROME;
+    let width = width.min(popup_width(f.area().width));
 
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     let height = text.line_count(width.saturating_sub(CHROME)) as u16 + 2;
@@ -800,7 +960,7 @@ fn draw_input(
     label: &str,
     input: &str,
     error: Option<&str>,
-    hint: &str,
+    hint: &[(&str, &str)],
     min_height: u16,
 ) {
     let mut text = Text::from(
@@ -967,9 +1127,9 @@ mod tests {
 
     #[test]
     fn help_fits_short_screen() {
-        assert!(help_lines(16, "⌃\\", false).len() + 4 <= 16);
-        assert!(help_lines(18, "⌃\\", false).len() + 4 <= 18);
-        let full: Vec<String> = help_lines(40, "⌃\\", false)
+        assert!(help_lines(100, 16, "⌃\\", false).len() + 4 <= 16);
+        assert!(help_lines(100, 18, "⌃\\", false).len() + 4 <= 18);
+        let full: Vec<String> = help_lines(100, 40, "⌃\\", false)
             .iter()
             .map(|l| l.to_string())
             .collect();
@@ -1118,7 +1278,7 @@ mod tests {
     #[test]
     fn help_says_where_enter_starts_claude() {
         let text = |window| {
-            help_lines(40, "⌃\\", window)
+            help_lines(100, 40, "⌃\\", window)
                 .iter()
                 .map(|l| l.to_string())
                 .collect::<Vec<_>>()
@@ -1129,7 +1289,7 @@ mod tests {
         // Within the popup (64 wide, less borders and padding): no wrapping.
         for window in [false, true] {
             assert!(
-                help_lines(40, "⌃\\", window)
+                help_lines(100, 40, "⌃\\", window)
                     .iter()
                     .all(|l| l.width() <= 60)
             );
@@ -1185,5 +1345,104 @@ mod tests {
             all.contains("Removing worktree a-rather-long-worktree-name…"),
             "{all}"
         );
+    }
+
+    #[test]
+    fn too_soon_key_is_acknowledged_in_the_popup() {
+        let mut app = app_with_session(b"");
+        app.mode = Mode::ConfirmStop {
+            path: PathBuf::from(WT),
+        };
+        let all = render(&mut app, 100, 20).join("\n");
+        assert!(!all.contains("press it again"), "{all}");
+        app.too_soon = Some('y');
+        let all = render(&mut app, 100, 20).join("\n");
+        assert!(
+            all.contains("y came just as this opened; press it again."),
+            "{all}"
+        );
+        assert!(all.contains("y stop · other keys cancel"), "{all}");
+    }
+
+    #[test]
+    fn hint_keys_are_bold_and_not_dim() {
+        let mut app = app_with_session(b"");
+        let mut t = Terminal::new(TestBackend::new(100, 20)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer();
+        let find = |y: u16, text: &str| {
+            let row: String = (0..100).map(|x| buf[(x, y)].symbol()).collect();
+            let col = row.find(text).unwrap_or_else(|| panic!("{text} in {row}"));
+            // Byte offset to column: count the chars before it.
+            row[..col].chars().count() as u16
+        };
+        // The pane's bottom border, and the status bar.
+        for (y, key, action) in [(18, "x", " stop"), (19, "?", " help")] {
+            let x = find(y, &format!("{key}{action}"));
+            let k = &buf[(x, y)];
+            assert!(k.modifier.contains(Modifier::BOLD), "{key} is bold");
+            assert!(!k.modifier.contains(Modifier::DIM), "{key} isn't dim");
+            let a = &buf[(x + 2, y)];
+            assert!(!a.modifier.contains(Modifier::DIM), "{action} isn't dim");
+        }
+    }
+
+    #[test]
+    fn help_has_a_legend_and_says_what_it_left_out() {
+        let text = |w, h| {
+            help_lines(w, h, "⌃\\", false)
+                .iter()
+                .map(|l| l.to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let full = text(100, 40);
+        assert!(full.contains("Icons and confirmations"), "{full}");
+        for icon in ["●", "○", "◆", "◇", "⊘", "✗", "!", "✓", "◉", "■"] {
+            assert!(full.contains(icon), "{icon} in the legend");
+        }
+        assert!(full.contains("other keys cancel"), "{full}");
+        assert!(!full.contains("taller window"), "{full}");
+        // Shorter: the pane keys stay, the rest is named.
+        let short = text(100, 30);
+        assert!(short.contains("In the Claude pane"), "{short}");
+        assert!(
+            short.contains("A taller window also shows icons, prompt keys."),
+            "{short}"
+        );
+    }
+
+    #[test]
+    fn help_fits_a_narrow_screen_with_its_hint() {
+        let mut app = app_with_session(b"");
+        app.mode = Mode::Help;
+        for (w, h) in [(50, 40), (40, 24), (100, 16)] {
+            let rows = render(&mut app, w, h);
+            assert!(
+                rows.iter().any(|r| r.contains("any key closes")),
+                "{w}x{h}: the bottom border is on screen\n{}",
+                rows.join("\n")
+            );
+        }
+    }
+
+    #[test]
+    fn prunable_details_offer_clean_up_not_start() {
+        let mut app = app_with_session(b"");
+        app.sessions.clear();
+        app.repos[0].worktrees[1].prunable = true;
+        let all = render(&mut app, 100, 20).join("\n");
+        assert!(all.contains("d clean up"), "{all}");
+        assert!(all.contains("folder missing"), "{all}");
+        assert!(!all.contains("start Claude"), "{all}");
+        // In window mode ⏎ and o do the same, so only ⏎ is offered.
+        app.repos[0].worktrees[1].prunable = false;
+        app.open_in_window = true;
+        let all = render(&mut app, 100, 20).join("\n");
+        assert!(
+            all.contains("⏎ start Claude in a new Ghostty window"),
+            "{all}"
+        );
+        assert!(!all.contains("o open"), "{all}");
     }
 }

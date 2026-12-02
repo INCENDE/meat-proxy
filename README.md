@@ -32,10 +32,15 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 - The prompt is saved as the git branch description, so it shows in the details pane.
 - Icons: `●` (yellow) has uncommitted changes, `○` is clean; the main
   worktree is `◆` with changes and `◇` when clean (filled means changes, so
-  it doesn't rest on colour). `⊘` is prunable: its directory is gone
-  ("missing"; press `d` to clean it up). `+N` after a name is its number of
-  changed files. `✗` always means an error: after a repository's name, git
-  couldn't read it (the details pane says why).
+  it doesn't rest on colour). `⊘` is prunable: its folder is gone
+  ("missing"; press `d` to clean it up, which only makes git forget it).
+  `+N` after a name is its number of changed files. `✗` always means an
+  error: after a repository's name, git couldn't read it (the details pane
+  says why). The help (`?`) has a legend of these icons and the session
+  badges below.
+- Key hints (on panel borders, popups, the status bar and the details
+  pane) show each key in bold and its action in plain text, so they stay
+  readable on light as well as dark themes.
 
 ## Install
 
@@ -71,7 +76,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `a`                    | add a repository by path                                 |
 | `r`                    | refresh (git is also re-read in the background when you leave the pane and when a session exits) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
-| `?`                    | help                                                     |
+| `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs (on short screens it names the sections it left out) |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created) |
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
@@ -79,7 +84,8 @@ quit) name their keys on the popup's bottom border: `y` (or `f`, to discard
 changes) confirms and any other key, `Enter` included, cancels; the status
 bar then says what was kept. For 0.4 seconds after a popup opens its
 confirming keys are ignored, so a `y` typed on to Claude right after an
-accidental `⌥X` or `⌥D` doesn't answer it. Git removes a worktree in the
+accidental `⌥X` or `⌥D` doesn't answer it; the popup then says the key came
+too soon, so press it again if you meant it. Git removes a worktree in the
 background: the popup shows a spinner until it's done, and shows git's
 reason if it refuses.
 
@@ -185,7 +191,8 @@ anywhere, so you can drive meat-proxy without leaving Claude:
 | `⌥Q`                 | quit (asks first while Claude sessions run)                  |
 
 A popup opened from the pane (the prompt, help, a confirmation) gives the
-keyboard back to Claude when it closes. A new worktree's Claude takes over
+keyboard back to Claude when it closes. An `⌥` command typed while the help
+is open closes it and runs, so `⌥?` then `⌥J` still switches worktree. A new worktree's Claude takes over
 once it's ready, unless you've typed to the old one meanwhile.
 
 **What this takes from Claude.** Claude Code (2.1.333) uses these `⌥` keys:

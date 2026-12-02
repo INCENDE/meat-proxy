@@ -189,7 +189,7 @@ enum Answer {
     /// One of the popup's own keys, once the guard is over.
     Confirm(char),
     /// One of its own keys, typed too soon after it opened.
-    TooSoon,
+    TooSoon(char),
     /// Anything else closes the popup.
     Cancel,
 }
@@ -294,6 +294,9 @@ pub struct App {
     /// its confirming keys (`CONFIRM_GUARD`; zero in tests).
     confirm_opened: Instant,
     confirm_guard: Duration,
+    /// The open confirmation popup just ignored this key as too soon; it
+    /// says so, so the key press isn't silently lost.
+    pub too_soon: Option<char>,
     /// `request_reload` re-reads the repos from git. Off in tests, whose
     /// repos exist only in memory.
     reload: bool,
@@ -369,6 +372,7 @@ impl App {
             draft: String::new(),
             confirm_opened: Instant::now(),
             confirm_guard: Duration::ZERO,
+            too_soon: None,
             reload: false,
             reloading: false,
             reload_again: false,
@@ -497,7 +501,7 @@ impl App {
             Some(Row::Worktree(r, w)) => {
                 let wt = &self.repos[r].worktrees[w];
                 if wt.prunable {
-                    return Err("Folder is missing — press d to clean up".into());
+                    return Err("Its folder is missing · press d to clean it up".into());
                 }
                 Some(wt.path.clone())
             }
@@ -839,16 +843,16 @@ impl App {
                 s.activity = Activity::Idle;
                 if s.close_on_exit {
                     self.sessions.remove(&path);
-                    self.info(format!("Stopped Claude · {name}"));
+                    self.info(format!("Stopped Claude in {name}"));
                 } else if info.signal.is_some() {
-                    self.info(format!("Claude {} · {name}", info.describe()));
+                    self.info(format!("Claude in {name} {}", info.describe()));
                 } else if info.success {
-                    self.info(format!("Claude exited · {name}"));
+                    self.info(format!("Claude in {name} exited"));
                     if shown == Some(id) && focused {
                         self.set_focus(Focus::Sidebar);
                     }
                 } else {
-                    self.error(format!("Claude exited with code {} · {name}", info.code));
+                    self.error(format!("Claude in {name} {}", info.describe()));
                 }
                 self.ensure_focus_valid();
                 // Moving focus to the sidebar has already reloaded.
@@ -1102,7 +1106,7 @@ impl App {
                     self.select_path(&path);
                     self.info(format!("Created {name}"));
                 } else {
-                    self.info(format!("Claude started in {name} — select it and press ⏎"));
+                    self.info(format!("Claude started in {name} · select it and press ⏎"));
                 }
                 Action::StartPane {
                     path,
@@ -1162,7 +1166,7 @@ impl App {
                 error: None,
             };
         } else {
-            self.info("Add a repository first (a)");
+            self.info("Add a repository first: press a");
         }
     }
 
@@ -1258,6 +1262,7 @@ impl App {
     fn confirm(&mut self, mode: Mode) {
         self.mode = mode;
         self.confirm_opened = Instant::now();
+        self.too_soon = None;
     }
 
     /// What `key` does in the open confirmation popup, whose own keys are
@@ -1269,7 +1274,7 @@ impl App {
                 if confirm.contains(c) && !key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 if self.confirm_opened.elapsed() < self.confirm_guard {
-                    Answer::TooSoon
+                    Answer::TooSoon(c)
                 } else {
                     Answer::Confirm(c)
                 }
@@ -1315,12 +1320,23 @@ impl App {
             *error = None;
         }
         let multiline = matches!(self.mode, Mode::NewWorktree { .. });
+        // Only the latest key's cue shows (see `Answer::TooSoon`).
+        self.too_soon = None;
         match &mut self.mode {
             Mode::Normal => return self.on_key_normal(key),
-            Mode::Help => self.mode = Mode::Normal,
+            Mode::Help => {
+                self.mode = Mode::Normal;
+                // An ⌥ command closes help and still runs, as it would
+                // have without it (⌥? just closes it).
+                if let Some(command) = alt_command(&key)
+                    && command.code != KeyCode::Char('?')
+                {
+                    return self.on_key_normal(command);
+                }
+            }
             Mode::ConfirmQuit { .. } => match self.answer(&key, "yq") {
                 Answer::Confirm(_) => return Action::Quit,
-                Answer::TooSoon => {}
+                Answer::TooSoon(c) => self.too_soon = Some(c),
                 Answer::Cancel => {
                     self.mode = Mode::Normal;
                     self.info("Didn't quit");
@@ -1330,7 +1346,10 @@ impl App {
                 let path = path.clone();
                 let name = path_name(&path);
                 match self.answer(&key, "y") {
-                    Answer::TooSoon => return Action::None,
+                    Answer::TooSoon(c) => {
+                        self.too_soon = Some(c);
+                        return Action::None;
+                    }
                     Answer::Cancel => {
                         self.mode = Mode::Normal;
                         self.info(format!("Didn't stop Claude in {name}"));
@@ -1364,7 +1383,7 @@ impl App {
                 let dirty = self.repos[r].worktrees[w].is_dirty();
                 let keys = if dirty || failed { "yf" } else { "y" };
                 match self.answer(&key, keys) {
-                    Answer::TooSoon => {}
+                    Answer::TooSoon(c) => self.too_soon = Some(c),
                     // `y` is the reflex key: explain rather than cancel.
                     Answer::Confirm('y') if dirty => self.mode = Mode::ConfirmRemove {
                         path,
@@ -1384,7 +1403,7 @@ impl App {
             Mode::ConfirmUntrack { root } => {
                 let root = root.clone();
                 match self.answer(&key, "y") {
-                    Answer::TooSoon => {}
+                    Answer::TooSoon(c) => self.too_soon = Some(c),
                     Answer::Cancel => {
                         self.mode = Mode::Normal;
                         self.info(format!("Still tracking {}", path_name(&root)));
@@ -1607,7 +1626,7 @@ impl App {
     fn save(&mut self) {
         let roots: Vec<PathBuf> = self.repos.iter().map(|r| r.root.clone()).collect();
         if let Err(e) = config::save_repos(&roots) {
-            self.error(format!("Could not save repo list: {e}"));
+            self.error(format!("Couldn't save the repository list: {e}"));
         }
     }
 
@@ -1620,7 +1639,7 @@ impl App {
             if self.shown_session().is_some() {
                 self.set_focus(Focus::Pane);
             } else {
-                self.info("No Claude session here — ⏎ to start one");
+                self.info("No Claude session here · ⏎ starts one");
             }
             return Action::None;
         }
@@ -1654,9 +1673,9 @@ impl App {
             KeyCode::Char('w') => {
                 self.open_in_window = !self.open_in_window;
                 self.info(if self.open_in_window {
-                    "Enter opens Claude in a new Ghostty window"
+                    "⏎ now opens Claude in a new Ghostty window"
                 } else {
-                    "Enter opens Claude in this pane"
+                    "⏎ now opens Claude in the pane"
                 });
             }
             KeyCode::Char('n') => self.open_new_worktree(),
@@ -2171,7 +2190,7 @@ mod tests {
         app.on_pty(PtyEvent::Exited(id, exit(0, None)));
         assert_eq!(app.focus, Focus::Sidebar);
         assert!(!app.status.is_error);
-        assert!(app.status.text.contains("Claude exited"));
+        assert!(app.status.text.contains("exited"));
 
         let (mut app, id, _rx) = focused_app();
         app.on_pty(PtyEvent::Exited(id, exit(1, None)));
@@ -2351,6 +2370,41 @@ mod tests {
             KeyModifiers::ALT | KeyModifiers::SHIFT,
         ));
         assert!(matches!(app.mode, Mode::Help));
+    }
+
+    #[test]
+    fn alt_command_in_help_closes_it_and_runs() {
+        let (mut app, _, rx_a) = focused_app();
+        let (_, rx_b) = add_fake(&mut app, Path::new("/nonexistent/repo.worktrees/b"));
+        let help = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::ALT | KeyModifiers::SHIFT);
+        app.on_key(help);
+        assert!(matches!(app.mode, Mode::Help));
+        // ⌥J isn't swallowed: help closes and b's Claude gets the keyboard.
+        app.on_key(alt('j'));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.list.selected(), Some(3));
+        assert_eq!(app.focus, Focus::Pane);
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(sent(&rx_b), b"1");
+
+        // ⌥? (or ?) toggles it closed rather than opening it again.
+        app.on_key(help);
+        app.on_key(help);
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.focus, Focus::Pane);
+
+        // ⌥N goes straight on to the prompt.
+        app.on_key(help);
+        app.on_key(alt('n'));
+        assert!(matches!(app.mode, Mode::NewWorktree { .. }));
+        app.on_key(key(KeyCode::Esc));
+
+        // A plain key only closes it: q doesn't quit, nothing reaches
+        // Claude.
+        app.on_key(help);
+        assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::None));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(rx_a.try_recv().is_err() && rx_b.try_recv().is_err());
     }
 
     #[test]
@@ -3065,18 +3119,25 @@ mod tests {
         app.confirm_guard = Duration::from_secs(3600);
         // An accidental ⌥X, then "y" typed on for Claude: nothing stops.
         app.on_key(alt('x'));
+        assert_eq!(app.too_soon, None);
         app.on_key(key(KeyCode::Char('y')));
         assert!(matches!(app.mode, Mode::ConfirmStop { .. }), "still asking");
         assert_eq!(app.sessions[&wt_a()].state, State::Running);
+        // ...and the popup says why, so the key isn't silently lost.
+        assert_eq!(app.too_soon, Some('y'));
         // Any other key cancels at once, and says what was kept.
         app.on_key(key(KeyCode::Char('e')));
+        assert_eq!(app.too_soon, None);
         assert!(matches!(app.mode, Mode::Normal));
         assert_eq!(app.status.text, "Didn't stop Claude in a");
         assert_eq!(app.focus, Focus::Pane, "back to Claude");
         assert!(rx.try_recv().is_err(), "nothing reached Claude");
 
-        // Once the guard is over, y answers.
+        // Once the guard is over, y answers. A new popup starts without
+        // the cue.
+        app.too_soon = Some('y');
         app.on_key(alt('x'));
+        assert_eq!(app.too_soon, None);
         app.confirm_guard = Duration::ZERO;
         app.on_key(key(KeyCode::Char('y')));
         assert_eq!(app.sessions[&wt_a()].state, State::Stopping);
