@@ -2,6 +2,7 @@ mod app;
 mod claude;
 mod config;
 mod event;
+mod forge;
 mod git;
 mod hook;
 mod input;
@@ -99,7 +100,8 @@ fn main() -> Result<()> {
              Repos are remembered in ~/.config/meat-proxy/repos.\n\n\
              Claude runs in the right pane, one session per worktree. Ctrl-\\ moves\n\
              the keyboard between the sidebar and Claude; ? lists the keys and icons.\n\
-             The rail left of the sidebar picks its panel: 1 Worktrees, 2 PRs/MRs.\n\n\
+             The rail left of the sidebar picks its panel: 1 Worktrees, 2 PRs/MRs;\n\
+             Enter on a PR/MR opens it in the browser.\n\n\
              Env:\n  \
              MEAT_PROXY_LAUNCH=ghostty     Enter opens a Ghostty window instead of the pane\n  \
              MEAT_PROXY_FOCUS_KEY=KEY      sidebar/pane switch: ctrl-\\ (default), ctrl-], ctrl-^,\n                                \
@@ -108,6 +110,8 @@ fn main() -> Result<()> {
              MEAT_PROXY_WORKTREE_DIR=DIR   put worktrees in DIR/<repo>/<name>\n                                \
              (default: <repo>/../<repo>.worktrees/<name>)\n  \
              MEAT_PROXY_CLAUDE=PATH        claude binary (default: claude)\n  \
+             MEAT_PROXY_GH=PATH            gh binary, reads GitHub PRs (default: gh)\n  \
+             MEAT_PROXY_GLAB=PATH          glab binary, reads GitLab MRs (default: glab)\n  \
              MEAT_PROXY_NOTIFY=HOW         desktop notifications: auto (default), off, osc777,\n                                \
              osc9, bell\n  \
              MEAT_PROXY_HOOKS=off          read Claude's state from its screen only, without\n                                \

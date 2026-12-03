@@ -307,6 +307,13 @@ fn held_by_a_ref(repo: &Path, commit: &str) -> bool {
     .map_or(true, |out| !out.trim().is_empty())
 }
 
+/// The URL of `origin`, or `None` when the repository has no such remote.
+pub fn remote_url(repo: &Path) -> Option<String> {
+    let url = git(repo, &["remote", "get-url", "origin"]).ok()?;
+    let url = url.trim();
+    (!url.is_empty()).then(|| url.to_string())
+}
+
 pub fn branch_exists(repo: &Path, branch: &str) -> bool {
     git(
         repo,
@@ -538,6 +545,25 @@ mod tests {
         let before = std::fs::read(&index).unwrap();
         assert!(changes(&root).unwrap().is_empty());
         assert_eq!(std::fs::read(&index).unwrap(), before, "index rewritten");
+    }
+
+    #[test]
+    fn remote_url_is_the_origin_or_none() {
+        let tmp = TempDir::new("remote-url");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        assert_eq!(remote_url(&root), None, "no origin yet");
+        // Another remote is not `origin`.
+        crate::testutil::git(
+            &root,
+            &["remote", "add", "fork", "https://example.com/f.git"],
+        );
+        assert_eq!(remote_url(&root), None);
+        crate::testutil::git(
+            &root,
+            &["remote", "add", "origin", "git@github.com:o/r.git"],
+        );
+        assert_eq!(remote_url(&root).as_deref(), Some("git@github.com:o/r.git"));
+        assert_eq!(remote_url(&tmp.path().join("missing")), None);
     }
 
     #[test]

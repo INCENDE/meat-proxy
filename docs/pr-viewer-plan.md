@@ -26,7 +26,7 @@ cited by name.
 | `src/event.rs` | One new `AppEvent` variant carrying a read's result |
 | `src/app.rs` | Panel state, keys, clicks, read/queue/stale rule, browser open |
 | `src/ui.rs` | `layout` with the rail, drawing the rail, the PRs/MRs panel and the details |
-| `src/main.rs` | Sets the rail rect each frame, resolves the env vars, `--help` |
+| `src/main.rs` | Sets the rail rect each frame, the `--help` text |
 
 `forge.rs` follows the flat layout of the other outside-tool modules
 (`git.rs`, `claude.rs`, `naming.rs`): it starts with a `//!` doc comment and
@@ -50,6 +50,7 @@ pub struct PullRequest {
     pub updated: String,      // as the forge says it (an ISO timestamp)
     pub url: String,
     pub description: String,
+    pub forge: Forge,         // which forge it came from: the row's `#` or `!`
 }
 
 /// What reading one repository gave.
@@ -64,8 +65,12 @@ pub enum RepoPrs {
 
 - `Forge::of_host(host)` picks `GitHub` when the host contains `github` and
   `GitLab` when it contains `gitlab`, else nothing. The host comes from the
-  repo's `origin` remote URL (https and scp-like ssh forms). A repo without
+  repo's `origin` remote URL (https, `ssh://` and scp-like ssh forms). A repo without
   `origin`, or with a host naming neither, is `NoForge`.
+- `read_repo(repo_root, gh, glab, deadline) -> RepoPrs` reads `origin` with
+  `git::remote_url`, picks the forge with `Forge::of_host` on its host, and
+  calls `read` with that forge's binary; with neither forge it returns
+  `NoForge` without running anything.
 - `read(repo_root, forge, binary, deadline) -> RepoPrs` runs the CLI in the repo root, so
   the CLI resolves the project from the directory's git remotes and no URL
   parsing beyond the host is needed. The binary and the deadline are
@@ -78,14 +83,18 @@ pub enum RepoPrs {
     (or `glab`), as one line.
 - Every call has the deadline: the child is polled and killed past it,
   as the naming call is (`src/naming.rs`). Past it the line is "gh timed out"
-  (or `glab`). The child's stdout is read on its own thread so a full pipe
-  cannot stall it before the deadline.
+  (or `glab`). The deadline covers reading the output too: stdout and stderr
+  are each read on their own thread so a full pipe cannot stall the call, and
+  output still open at the deadline (a process the call left holding a pipe)
+  is "gh timed out" as well.
 - Failure lines, each one line, none a multi-line dump:
   - binary missing: "gh not found (is it installed?)" (or `glab`), as git's
     "failed to run git (is it installed?)";
   - not logged in, network error, or any non-zero exit: the CLI's stderr
     cleaned to one line; when stderr is empty, "gh exited with code N and said
     nothing more";
+  - the binary could not be started or polled otherwise: "could not run gh: <error>";
+  - a non-zero exit with no code (a signal) and no stderr: "gh was stopped by a signal";
   - past the deadline, and unreadable output, as above.
 - A repo with no open PRs/MRs is `Prs(vec![])` (this repository itself is such
   a case).
@@ -94,7 +103,7 @@ pub enum RepoPrs {
 
 `MEAT_PROXY_GH` and `MEAT_PROXY_GLAB` override the `gh` and `glab` binaries,
 as `MEAT_PROXY_CLAUDE` overrides `claude`. They are looked up only where the
-app starts a read, which passes the path to `forge::read`.
+app starts a read, which passes both paths to `forge::read_repo`.
 
 ## Shared git helpers (`src/git.rs`)
 
@@ -129,6 +138,8 @@ a real repository in a temp dir.
   the panel is shown requests a read too, so its header does not stay loading.
 - Adding a repository (`a`) while the panel is shown selects its header there,
   as it selects its row in the Worktrees list.
+- The selection stays on the same repo header or PR/MR when a read changes
+  the rows, found again by repo path and number.
 - A repo added or removed while a read runs: results are matched by repo path
   and a path no longer tracked is ignored.
 
@@ -177,7 +188,7 @@ worktree or on the hidden Claude session does nothing.
 | `J` `K`, `Tab`, `BackTab` | next / previous repo | next / previous repo header |
 | `r` | reload git | reread PRs/MRs and reload git (the worktree mark needs both) |
 | `?`, `q`, `a` | as today | as today |
-| Enter, `→` | as today | open the PR/MR in the browser (once that step lands; nothing before) |
+| Enter, `→` | as today | open the PR/MR in the browser (on a repo header, nothing) |
 | Click on a PR/MR or repo row | as today | selects it |
 | `w` `n` `d` `x` `o` `h` `l`, the focus key | as today | nothing |
 | Session-scrolling keys: plain `PgUp`/`PgDn`, `⇧PgUp`/`⇧PgDn`, `⇧Home`/`⇧End` | scroll the Claude pane, as today | nothing |
@@ -209,17 +220,25 @@ Claude Code, and the PRs/MRs panel has no pane.
   loading, on the no-remote note and on a failure the header carries no count,
   so those states never look like an empty repo. Under it, one of:
   the rows; "loading…" (no result yet); "no open PRs"; the "no GitHub/GitLab
-  remote" note; or the failure line.
-- A row: a draft mark when it is a draft, `#number` (GitHub) or `!iid`
-  (GitLab), the title, and a mark when a local worktree of that repo is on the
-  PR/MR's source branch. Author, review state and the rest are in the details.
+  remote" note; or the failure line. The note is the header item's second
+  line, not a row of its own, so selection never stops on it; a click maps its
+  line to the header it belongs to.
+- A row: a draft mark (`✎`) when it is a draft, `#number` (GitHub) or `!iid`
+  (GitLab), the title (cut to fit), and a mark (`⎇`) when a local worktree of
+  that repo is on the PR/MR's source branch. Author, review state and the rest are in the details.
   With no tracked repositories the panel says "No repositories / a add one" as
   the Worktrees panel does.
-- The right side shows, for a selected PR/MR: title, number, state and draft,
-  author, source and target branch, review state, updated time, URL and
-  description, with the key hints at the bottom. On a repo header it shows the
-  repo's state: its count, or the full failure line, or the no-remote note.
-  Long lines wrap; an empty description says so.
+- The right side shows, for a selected PR/MR: the title, then `number`
+  (`#n` or `!iid`), `state` (with ", draft" for a draft), `author`, `branch`
+  (`source → target`), `review` (only when the forge gave one), `updated` and
+  `url` as label/value rows, then the description under a "Description"
+  heading, "(no description)" when it is empty. The key hints sit at the
+  bottom: `⏎` (open in the browser) and `r` on a PR/MR, `r` alone on a repo
+  header. On a repo header it shows the repo's name and `path`, then its
+  `open` count, or "loading…", or the no-remote note, or the full failure
+  line. Long lines wrap; a description too long for the room is cut with a
+  "… n more lines" note, as the Worktrees details cut a prompt, by the
+  same `render_details` helper.
 
 ## Opening in the browser
 
@@ -249,13 +268,16 @@ vars with the reader step, Enter with the browser step.
 - `git.rs`: `remote_url` against a real repository in a temp dir, and the
   cleaner: `plain` as tested today, `one_line` dropping progress, a prefix
   and escapes, and `git::git` on a failing command losing `fatal: `.
-- App: tests build an `App` with background reads off (as git reloads are off)
-  and feed it key events and the new `AppEvent`, covering the switch, the
+- App: tests build an `App` with background reads off (as git reloads are off;
+  the one exception is a test built like `git_app`, with reads on, that
+  showing the panel, `r` on it and adding a repository each start a read) and
+  feed it key events and the new `AppEvent`, covering the switch, the
   principle's keys (including that plain `PgUp` and the focus key reach no
   session), `1` bringing back the Worktrees panel with its selection
   unchanged, a stale result dropped, a queued second read, an unknown path
-  ignored, focus leaving the pane on a rail click, and Enter calling the fake
-  opener.
+  ignored, focus leaving the pane on a rail click, Enter and `→` calling the
+  fake opener, Enter on a repo header running nothing, and a missing opener
+  giving one status line.
 - UI: `TestBackend` tests of the rail (shown at 23 columns and up, hidden
   below, active marker present in a monochrome render), the panel's header
   states and rows, and the details. `layout_widths` gains the rail columns.

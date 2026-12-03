@@ -22,10 +22,20 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   `▌` and drawn reversed, so it doesn't rest on colour. `1` and `2` in the
   sidebar, or a click on an icon, switch the panel; the Worktrees panel
   behaves as ever while it's shown, and its selection is kept while the other
-  is. The PRs/MRs panel lists a header per tracked repository and has no
-  Claude pane: the right side shows the selected repository's path, and the
-  keys that act on a worktree or its Claude do nothing there. The rail takes 4
-  columns from the right side and is left out when that would leave it under 3
+  is. The PRs/MRs panel lists the open GitHub PRs (read with `gh`) and GitLab
+  MRs (read with `glab`) of every tracked repository, up to 50 each, under a
+  header with their count; a row shows `✎` for a draft, `#number` (GitHub) or
+  `!iid` (GitLab), the title, and `⎇` when a worktree is on its branch. The
+  forge is picked by the host of the repo's `origin` (a host naming `github` or
+  `gitlab`). They are read in the background when the panel is shown and on
+  `r` there, never on a timer; the old list stays until the new one arrives.
+  A repo that can't be read (the CLI missing or not logged in, a network
+  error, no call answered in 30 s, no GitHub/GitLab remote) says so in one
+  line under its header. The panel has no Claude pane: the right side shows
+  the selected PR/MR (title, number, state, author, branches, review, updated
+  time, URL and description) or, on a repository header, its count, its
+  failure line or its note; the keys that act on a worktree or its Claude do
+  nothing there. The rail takes 4
   columns (a terminal under 23 columns wide).
 - **New worktree from a prompt** (`n`, or `⌥N` from anywhere, even while
   typing to Claude): type what you want Claude to do. A short kebab-case name is generated from the prompt (via `claude -p --model haiku`,
@@ -74,7 +84,9 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 cargo install --path .
 ```
 
-Requires `git` and the `claude` CLI on your `PATH`.
+Requires `git` and the `claude` CLI on your `PATH`. The PRs/MRs panel also
+needs `gh` (GitHub) or `glab` (GitLab), logged in; without them it says so per
+repository and the rest works.
 
 ## Use
 
@@ -93,7 +105,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `j`/`k`, ↑/↓           | move; the right side follows (Claude session, or details) |
 | `J`/`K`, `Tab`/`S-Tab` | next / previous repository                               |
 | `g`/`G`, Home/End      | first / last row                                         |
-| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`) |
+| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter` and → open the selected PR/MR in the browser (macOS `open`) |
 | `Ctrl-\`               | focus the Claude pane (if the selection has a session)   |
 | `n`                    | new worktree from a prompt (in the selected repo); its Claude always starts in the pane (also in window mode), and takes focus unless you've moved on meanwhile or have a popup open when it's ready |
 | `o`                    | open Claude in a new Ghostty window                      |
@@ -101,15 +113,15 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
 | `d`                    | remove worktree (asks first; branch is kept; `y` remove, or only `f` (discard & remove) if it has changes, is detached on commits no branch holds, or is locked; after `y` is refused `f` forces it; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
 | `a`                    | add a repository by path (`Tab` completes folder names)  |
-| `r`                    | refresh (git is also re-read in the background when you leave the pane, when a Claude turn finishes, when a session exits, and when a remove popup opens or git refuses its removal; a remove popup whose worktree changes meanwhile says so and waits 0.4 s again before taking `y`/`f`. A worktree removed outside meat-proxy leaves the sidebar on the next read and its Claude is stopped; so is one moved with `git worktree move`, as Claude keeps its folder's old path: ⏎ starts a new one in the moved worktree) |
+| `r`                    | refresh (on the PRs/MRs panel it re-reads PRs/MRs too; git is also re-read in the background when you leave the pane, when a Claude turn finishes, when a session exits, and when a remove popup opens or git refuses its removal; a remove popup whose worktree changes meanwhile says so and waits 0.4 s again before taking `y`/`f`. A worktree removed outside meat-proxy leaves the sidebar on the next read and its Claude is stopped; so is one moved with `git worktree move`, as Claude keeps its folder's old path: ⏎ starts a new one in the moved worktree) |
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
 | `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created); in a popup or prompt `Ctrl-C` backs out, as `Esc` does |
 
 On the PRs/MRs panel only the keys that mean something for its list act:
 `j`/`k`, `J`/`K`, `g`/`G`, the arrows, `Tab`/`S-Tab`, `Home`/`End`, `1`/`2`,
-`r` (git is re-read), `a`, `?` and `q`, and a `⌥` chord pressed there acts as
-its plain key. `w`, `n`, `d`, `x`, `o`, `h`, `l`, `Enter`, `→`, the focus key
+`r` (PRs/MRs and git are re-read), `a`, `?`, `q` and `Enter`/`→` (open the
+PR/MR in the browser), and a `⌥` chord pressed there acts as its plain key. `w`, `n`, `d`, `x`, `o`, `h`, `l`, the focus key
 and the scrolling keys do nothing, as they would act on a worktree or on the
 Claude session the panel hides.
 
@@ -334,5 +346,7 @@ has it), `Esc` quickly followed by a letter reads as `⌥` + that letter.
 | `MEAT_PROXY_NAMER=slug`   | skip the `claude -p` call; name worktrees with a local heuristic       |
 | `MEAT_PROXY_WORKTREE_DIR` | put worktrees in `$DIR/<repo>/<name>` (default `<repo>/../<repo>.worktrees/<name>`) |
 | `MEAT_PROXY_CLAUDE`       | path to the `claude` binary (also used for naming)                     |
+| `MEAT_PROXY_GH`           | path to the `gh` binary that reads GitHub PRs (default `gh`)           |
+| `MEAT_PROXY_GLAB`         | path to the `glab` binary that reads GitLab MRs (default `glab`)       |
 | `MEAT_PROXY_NOTIFY`       | desktop notifications: `auto` (default: OSC 9 in iTerm2, OSC 777 elsewhere), `off`, `osc777`, `osc9` or `bell` (a plain bell) |
 | `MEAT_PROXY_HOOKS=off`    | don't add hooks to Claude sessions; read their state from the screen only (`off`, `0` or `none`; default `on`) |
