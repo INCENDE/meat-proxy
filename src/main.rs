@@ -85,6 +85,33 @@ fn leave() {
     );
 }
 
+/// What `--help` prints.
+const USAGE: &str = "meat-proxy - worktree manager for Claude Code\n\n\
+     Usage: meat-proxy [REPO_PATH...]\n\n\
+     Tracks the git repository you launch it from plus any paths given.\n\
+     Repos are remembered in ~/.config/meat-proxy/repos.\n\n\
+     Claude runs in the right pane, one session per worktree. Ctrl-\\ moves\n\
+     the keyboard between the sidebar and Claude; ? lists the keys and icons.\n\
+     The rail left of the sidebar picks its panel: 1 Worktrees, 2 PRs/MRs.\n\
+     On PRs/MRs, Enter opens the selected PR/MR in the browser, the wheel\n\
+     over the list moves through it, PgUp/PgDn and the wheel over the details\n\
+     scroll them, and a mark beside the Worktrees icon tells of a hidden\n\
+     Claude: ! needs you, ✗ error, ✓ done.\n\n\
+     Env:\n  \
+     MEAT_PROXY_LAUNCH=ghostty     Enter opens a Ghostty window instead of the pane\n  \
+     MEAT_PROXY_FOCUS_KEY=KEY      sidebar/pane switch: ctrl-\\ (default), ctrl-], ctrl-^,\n                                \
+     f1-f12\n  \
+     MEAT_PROXY_NAMER=slug         name worktrees locally instead of via `claude -p`\n  \
+     MEAT_PROXY_WORKTREE_DIR=DIR   put worktrees in DIR/<repo>/<name>\n                                \
+     (default: <repo>/../<repo>.worktrees/<name>)\n  \
+     MEAT_PROXY_CLAUDE=PATH        claude binary (default: claude)\n  \
+     MEAT_PROXY_GH=PATH            gh binary, reads GitHub PRs (default: gh)\n  \
+     MEAT_PROXY_GLAB=PATH          glab binary, reads GitLab MRs (default: glab)\n  \
+     MEAT_PROXY_NOTIFY=HOW         desktop notifications: auto (default), off, osc777,\n                                \
+     osc9, bell\n  \
+     MEAT_PROXY_HOOKS=off          read Claude's state from its screen only, without\n                                \
+     Claude Code hooks";
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Run by a Claude Code hook (see `hook`): before anything that writes
@@ -93,33 +120,7 @@ fn main() -> Result<()> {
         hook::run_client(&args[1..]);
     }
     if args.iter().any(|a| a == "-h" || a == "--help") {
-        println!(
-            "meat-proxy - worktree manager for Claude Code\n\n\
-             Usage: meat-proxy [REPO_PATH...]\n\n\
-             Tracks the git repository you launch it from plus any paths given.\n\
-             Repos are remembered in ~/.config/meat-proxy/repos.\n\n\
-             Claude runs in the right pane, one session per worktree. Ctrl-\\ moves\n\
-             the keyboard between the sidebar and Claude; ? lists the keys and icons.\n\
-             The rail left of the sidebar picks its panel: 1 Worktrees, 2 PRs/MRs\n\
-             (on PRs/MRs, a mark beside the Worktrees icon says a hidden Claude\n\
-             needs you: !, or finished a turn: ✓ ✗);\n\
-             Enter on a PR/MR opens it in the browser, the wheel over the list moves\n\
-             through it, and PgUp/PgDn and the wheel over its details scroll them.\n\n\
-             Env:\n  \
-             MEAT_PROXY_LAUNCH=ghostty     Enter opens a Ghostty window instead of the pane\n  \
-             MEAT_PROXY_FOCUS_KEY=KEY      sidebar/pane switch: ctrl-\\ (default), ctrl-], ctrl-^,\n                                \
-             f1-f12\n  \
-             MEAT_PROXY_NAMER=slug         name worktrees locally instead of via `claude -p`\n  \
-             MEAT_PROXY_WORKTREE_DIR=DIR   put worktrees in DIR/<repo>/<name>\n                                \
-             (default: <repo>/../<repo>.worktrees/<name>)\n  \
-             MEAT_PROXY_CLAUDE=PATH        claude binary (default: claude)\n  \
-             MEAT_PROXY_GH=PATH            gh binary, reads GitHub PRs (default: gh)\n  \
-             MEAT_PROXY_GLAB=PATH          glab binary, reads GitLab MRs (default: glab)\n  \
-             MEAT_PROXY_NOTIFY=HOW         desktop notifications: auto (default), off, osc777,\n                                \
-             osc9, bell\n  \
-             MEAT_PROXY_HOOKS=off          read Claude's state from its screen only, without\n                                \
-             Claude Code hooks"
-        );
+        println!("{USAGE}");
         return Ok(());
     }
 
@@ -295,4 +296,20 @@ fn shutdown(terminal: &mut Term, app: &mut App, rx: &mpsc::Receiver<AppEvent>) -
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usage_names_the_rail_news_as_the_rail_ranks_it() {
+        let news = ["! needs you", "✗ error", "✓ done"];
+        for (said, mark) in news.iter().zip(ui::RAIL_NEWS) {
+            assert!(said.starts_with(mark), "{said}");
+        }
+        assert!(USAGE.contains(&format!("{}.", news.join(", "))), "{USAGE}");
+        // Each sentence ends its own line, none runs on after a `;`.
+        assert!(!USAGE.lines().any(|l| l.ends_with(';')), "{USAGE}");
+    }
 }

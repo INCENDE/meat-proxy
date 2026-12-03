@@ -1,6 +1,6 @@
 //! Rendering.
 
-use crate::app::{App, Focus, Mode, Panel, PrRow, Row, count, repo_note};
+use crate::app::{App, Focus, Mode, PRESS_1, Panel, PrRow, Row, count, repo_note};
 use crate::config::tilde;
 use crate::forge::{self, Forge, PullRequest, RepoPrs};
 use crate::input::TextInput;
@@ -407,7 +407,7 @@ const KEYS: &[(&str, &str)] = &[
     ("J K  ⇥ ⇧⇥", "next / previous repository"),
     ("⏎  l  →", "focus Claude, or start it {opens}"),
     ("⏎  →", "on PRs/MRs: open in the browser"),
-    ("wheel", "on PRs/MRs: move in the list"),
+    ("wheel", "on PRs/MRs: move in the list · scroll details"),
     ("{key}", "switch focus: sidebar ⇄ pane"),
     ("n", "new worktree from a prompt"),
     ("o", "open Claude in a new Ghostty window"),
@@ -419,10 +419,7 @@ const KEYS: &[(&str, &str)] = &[
         "PgUp PgDn",
         "scroll the Claude pane · on PRs/MRs, the details",
     ),
-    (
-        "⇧Home End",
-        "to their top · end (the wheel scrolls them too)",
-    ),
+    ("⇧Home End", "scroll the same to its top · end"),
     ("?  q  ⌃C", "help · quit"),
 ];
 
@@ -789,16 +786,17 @@ fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Paragraph::new(lines), inner);
 }
 
-/// The sessions' news, as the Worktrees panel's badges give it: `!` when
-/// one needs you, else `✗` or `✓` when one's turn ended (with an error or
-/// done) and hasn't been looked at; `None` when there is none.
+/// The Worktrees panel's badges that are news for the rail, the most
+/// pressing first: needs you, error, done.
+pub const RAIL_NEWS: [&str; 3] = ["!", "✗", "✓"];
+
+/// The sessions' news: the most pressing of their badges in `RAIL_NEWS`;
+/// `None` when there is none.
 fn rail_news(app: &App) -> Option<Span<'static>> {
-    const NEWS: [&str; 3] = ["!", "✗", "✓"];
     app.sessions
         .values()
-        .filter(|s| s.is_running())
         .map(|s| badge(app, s))
-        .filter_map(|b| Some((NEWS.iter().position(|&g| b.content == g)?, b)))
+        .filter_map(|b| Some((RAIL_NEWS.iter().position(|&g| b.content == g)?, b)))
         .min_by_key(|(rank, _)| *rank)
         .map(|(_, b)| b)
 }
@@ -1479,7 +1477,7 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
                 None if app.pr_read_pending(r) => {
                     lines.push(Line::from(vec![
                         Span::styled(spinner(app), Style::new().fg(ACCENT)),
-                        Span::raw(" loading…").dim(),
+                        Span::raw(" reading…").dim(),
                     ]));
                 }
                 // The words the list has under the header.
@@ -1706,7 +1704,7 @@ fn break_word(word: &str, room: usize) -> Vec<String> {
 }
 
 /// When a PR/MR was updated, as of `now`: how long ago, then the local
-/// date and time, e.g. `3 h ago (2026-12-03 00:08)`. A timestamp that
+/// date and time, e.g. `3 hours ago (2026-12-03 00:08)`. A timestamp that
 /// doesn't parse is shown as the forge gave it.
 fn updated_text(stamp: &str, now: SystemTime) -> String {
     let Some(then) = forge::epoch_seconds(stamp) else {
@@ -1722,7 +1720,7 @@ fn updated_text(stamp: &str, now: SystemTime) -> String {
     }
 }
 
-/// `seconds` as a rough age: `just now`, `5 min ago`, `3 h ago`,
+/// `seconds` as a rough age: `just now`, `5 minutes ago`, `3 hours ago`,
 /// `2 days ago`, `4 months ago`, `2 years ago`. A time ahead (a clock
 /// off) is `just now`.
 fn age(seconds: i64) -> String {
@@ -1733,9 +1731,9 @@ fn age(seconds: i64) -> String {
     if seconds < MIN {
         "just now".into()
     } else if seconds < HOUR {
-        format!("{} min ago", n(MIN))
+        format!("{} ago", count(n(MIN), "minute"))
     } else if seconds < DAY {
-        format!("{} h ago", n(HOUR))
+        format!("{} ago", count(n(HOUR), "hour"))
     } else if seconds < 30 * DAY {
         format!("{} ago", count(n(DAY), "day"))
     } else if seconds < 365 * DAY {
@@ -1792,13 +1790,14 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
 
     // Only offered where it opens help: popups and inputs take `?`
     // themselves. The PRs/MRs panel names its way back too, as nothing
-    // else there names the rail's keys. They make way for messages that
-    // need the room, the way back first. With no message the hints' own
-    // leading space is the margin.
+    // else there names the rail's keys, unless the message already says
+    // to press it. They make way for messages that need the room, the way
+    // back first. With no message the hints' own leading space is the
+    // margin.
     let used = if left.width() > 1 { left.width() } else { 0 };
     let hint: &[(&str, &str)] = if app.focus == Focus::Pane {
         &[("⌥?", "help")]
-    } else if app.panel == Panel::Prs {
+    } else if app.panel == Panel::Prs && !text.ends_with(PRESS_1) {
         &[("1", "Worktrees"), ("?", "help")]
     } else {
         &[("?", "help")]
@@ -2219,7 +2218,7 @@ mod tests {
 
     use crate::app::Repo;
     use crate::git::Worktree;
-    use crate::pane::PaneSession;
+    use crate::pane::{ExitInfo, PaneSession};
     use crate::testutil::{TempDir, fake_script};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -2344,6 +2343,31 @@ mod tests {
         set(&mut app, &|s| s.activity = Activity::Busy);
         app.sessions.remove(Path::new("/nonexistent/repo"));
         assert_eq!(rail(&mut app), ["╭──╮", "│ ≡│", "│▌⇄│"]);
+        // Exited with an error or stopped from outside: `✗` until closed,
+        // as its badge says; a clean exit or a stop under way: none.
+        let exited = |code, signal: Option<&str>| {
+            State::Exited(ExitInfo {
+                code,
+                signal: signal.map(String::from),
+                success: code == 0 && signal.is_none(),
+            })
+        };
+        set(&mut app, &|s| {
+            s.activity = Activity::Idle;
+            s.attention = true;
+            s.state = exited(3, None);
+        });
+        assert_eq!(rail(&mut app), ["╭──╮", "│✗≡│", "│▌⇄│"]);
+        set(&mut app, &|s| s.state = exited(1, Some("SIGKILL")));
+        assert_eq!(rail(&mut app), ["╭──╮", "│✗≡│", "│▌⇄│"]);
+        set(&mut app, &|s| s.state = exited(0, None));
+        assert_eq!(rail(&mut app), ["╭──╮", "│ ≡│", "│▌⇄│"]);
+        set(&mut app, &|s| {
+            s.state = State::Stopping;
+            s.attention = false;
+        });
+        assert_eq!(rail(&mut app), ["╭──╮", "│ ≡│", "│▌⇄│"]);
+        set(&mut app, &|s| s.state = State::Running);
         // The Worktrees panel's rail is as ever: the badges are on its rows.
         set(&mut app, &|s| s.activity = Activity::Waiting);
         app.panel = Panel::Worktrees;
@@ -2370,7 +2394,7 @@ mod tests {
         });
         app.rebuild_rows();
         app.panel = Panel::Prs;
-        // Under each header, its "loading…" note.
+        // Under each header, its "reading…" note.
         app.pr_list.select(Some(2));
         let rows = render(&mut app, 100, 12);
         let side = layout(rect(100, 12), Panel::Prs).sidebar;
@@ -2451,9 +2475,9 @@ mod tests {
             rows[1..6],
             [
                 "▌ repo",
-                "    loading…",
+                "    reading…",
                 "  other",
-                "    loading…",
+                "    reading…",
                 "  third"
             ],
             "{rows:?}"
@@ -2467,7 +2491,7 @@ mod tests {
         // Selecting the last header scrolls its note into view.
         app.pr_list.select(Some(4));
         let rows = pr_panel_rows(&mut app, 8);
-        assert_eq!(rows[4..6], ["▌ third", "    loading…"], "{rows:?}");
+        assert_eq!(rows[4..6], ["▌ third", "    reading…"], "{rows:?}");
     }
 
     /// The PRs/MRs sidebar's rows at 100 columns and `h` lines, inside its
@@ -2758,8 +2782,10 @@ mod tests {
         for (after, ago) in [
             (0, "just now"),
             (59, "just now"),
-            (60, "1 min ago"),
-            (3 * 3600 + 5, "3 h ago"),
+            (60, "1 minute ago"),
+            (5 * 60 + 59, "5 minutes ago"),
+            (3600, "1 hour ago"),
+            (3 * 3600 + 5, "3 hours ago"),
             (86_400, "1 day ago"),
             (2 * 86_400, "2 days ago"),
             (45 * 86_400, "1 month ago"),
@@ -3099,9 +3125,9 @@ mod tests {
         app.rebuild_rows();
         app.pr_list.select(Some(0));
         // Unread and not being read: the plain note.
-        assert_eq!(pr_panel(&mut app)[1], "    loading…");
+        assert_eq!(pr_panel(&mut app)[1], "    reading…");
         let lines = pr_details(&mut app);
-        assert!(lines.iter().any(|l| l == "loading…"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "reading…"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "r read PRs/MRs"), "{lines:?}");
         app.mark_pr_read_pending(Path::new("/nonexistent/repo"));
         // Its spinner where a PR's draft mark is, in the accent colour.
@@ -3109,7 +3135,7 @@ mod tests {
         let spin: String = row.chars().skip(4).take(1).collect();
         assert!(SPINNER.contains(&spin.as_str()), "{row}");
         assert!(
-            row.starts_with("    ") && row.ends_with(" loading…"),
+            row.starts_with("    ") && row.ends_with(" reading…"),
             "{row}"
         );
         let mut t = Terminal::new(TestBackend::new(150, 24)).unwrap();
@@ -3121,8 +3147,8 @@ mod tests {
             .unwrap();
         assert_eq!(cell.fg, ACCENT);
         let lines = pr_details(&mut app);
-        let loading = lines.iter().find(|l| l.ends_with(" loading…")).unwrap();
-        assert!(SPINNER.iter().any(|s| loading.starts_with(s)), "{lines:?}");
+        let reading = lines.iter().find(|l| l.ends_with(" reading…")).unwrap();
+        assert!(SPINNER.iter().any(|s| reading.starts_with(s)), "{lines:?}");
         assert!(lines.iter().any(|l| l == "r read PRs/MRs"), "{lines:?}");
         // Once read, "again".
         app.prs
@@ -3369,9 +3395,9 @@ mod tests {
         );
         app.rebuild_rows();
         let lines = pr_panel(&mut app);
-        // `repo` has no result yet: loading, no count.
+        // `repo` has no result yet: reading, no count.
         assert_eq!(lines[0], "▌ repo", "{lines:?}");
-        assert_eq!(lines[1], "    loading…", "{lines:?}");
+        assert_eq!(lines[1], "    reading…", "{lines:?}");
         // An empty list's note says it: no `(0)` as well.
         assert_eq!(lines[2], "  empty", "{lines:?}");
         assert_eq!(lines[3], "    no open PRs", "{lines:?}");
@@ -4015,11 +4041,11 @@ mod tests {
         assert!(full.lines().any(|l| l.starts_with("⌃\\")), "{full}");
         // How else the pane and the PRs/MRs details scroll.
         assert!(
-            full.contains("⇧Home End   to their top · end (the wheel scrolls them too)"),
+            full.contains("⇧Home End   scroll the same to its top · end"),
             "{full}"
         );
         assert!(
-            full.contains("wheel       on PRs/MRs: move in the list"),
+            full.contains("wheel       on PRs/MRs: move in the list · scroll details"),
             "{full}"
         );
     }
@@ -4295,9 +4321,17 @@ mod tests {
         // in 22 columns, 21 leaves help alone.
         assert_eq!(status(&mut app, 22), " 1 Worktrees · ? help");
         assert_eq!(status(&mut app, 21), format!("{}? help", " ".repeat(14)));
-        // The hint to go back for a Worktrees key is whole at 30.
+        // The hint to go back for a Worktrees key is whole at 30, and
+        // says `1` alone: the way back makes way for it at any width.
         app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
         assert_eq!(status(&mut app, 30), " n is a Worktrees key: press 1");
+        let line = status(&mut app, 100);
+        assert!(
+            line.starts_with(" n is a Worktrees key: press 1 ")
+                && line.ends_with("  ? help")
+                && !line.contains("Worktrees ·"),
+            "{line}"
+        );
         app.info("");
         app.panel = Panel::Worktrees;
         assert!(status(&mut app, 100).ends_with("  ? help"));

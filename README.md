@@ -17,77 +17,18 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 ```
 
 - **Sidebar grouped by git repository**, listing every worktree of each repo.
-- **A rail of panels** left of the sidebar: one icon per panel, `≡` for
-  Worktrees (the panel above) and `⇄` for PRs/MRs, the shown one marked with
-  `▌` and drawn reversed, so it doesn't rest on colour. While the PRs/MRs
-  panel is shown, the `≡` icon has the hidden sessions' news beside it, as
-  their badges give it: `!` when one needs you, else `✗` or `✓` when one's
-  turn ended (with an error or done) and you haven't looked at it yet. `1` and `2` in the
-  sidebar, or a click on an icon, switch the panel; the Worktrees panel
-  behaves as ever while it's shown, and its selection is kept while the other
-  is. The PRs/MRs panel lists the open GitHub PRs (read with `gh`) and GitLab
-  MRs (read with `glab`) of every tracked repository, up to 50 each (a
-  repository with more shows `(50+)`), under a header with their count; a row
-  shows `✎` for a draft, `#number` (GitHub) or `!iid` (GitLab), the title
-  (without the forge's `Draft:`-style prefix, which `✎` already says), and `⎇`
-  when a worktree is on its branch (never for a PR from a fork, whose branch
-  only shares a name). Text from the forge is shown as plain text: escape
-  sequences, bidi controls and the emoji selector U+FE0F (so `♻️` shows as the
-  one-cell `♻`, which keeps every terminal's columns in step) are dropped, and
-  in a one-line field (a title, an author, a branch, the URL) each run of
-  tabs, line breaks and spaces becomes one space, with none at either end. The panel has no Claude pane, so its sidebar is wider:
-  two fifths of the terminal, up to 60 columns. The
-  forge is picked by the host of the repo's `origin` (a host naming `github` or
-  `gitlab`; GitHub Enterprise or GitLab hosts without those words show the
-  no-remote note). They are read in the background when the panel is shown
-  and on `r` there, never on a timer, each repository on its own so a slow
-  one holds back no other; a first read shows a spinner and `loading…` under
-  the header, a later one keeps the old list until the new one arrives, with
-  a spinner after its header's count meanwhile, and after `r` the status bar
-  says `Reading PRs/MRs…` until all are in (a second `r` meanwhile included,
-  and back once a message shown meanwhile fades), then `PRs/MRs read`, with
-  `· 1 failed` when some couldn't be read. A
-  selected PR/MR that is no longer open gives the selection to the one now in
-  its place in the same repository, or to its header.
-  A repo that can't be read (the CLI missing or not logged in, a network
-  error, `gh` or `glab` not answering within 30 s, no GitHub/GitLab remote)
-  says so in one line under its header, marked `✗`, without the CLI's own
-  `ERROR` or `X` mark (with several remotes, `gh` and `glab` pick the project themselves; if
-  `gh` asks for `gh repo set-default`, its words are the line). The right
-  side shows the selected PR/MR (title, number, state (`open` or `draft`),
-  author, branches (a fork's as `owner:branch` on GitHub, `branch (fork)` on
-  GitLab), GitHub's review decision or GitLab's merge status in plain words
-  (`approved`, `CI must pass`, `unresolved threads`...), when it was updated
-  (`3 h ago`, then the local time), URL (cut in the middle when long, so its
-  end shows) and description) or, on a repository header, its name (wrapped
-  when long, as a title is), its count, its failure line or the note the list
-  has under it. A field's value too long for its line beside its label goes
-  under the label where it fits whole there; one too long for both is cut
-  beside the label, or under it where beside would give it under 16 columns;
-  `updated` leaves out the local time rather than go under or be cut. `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
-  wheel scroll it, and dim lines at its top and bottom say how many lines are
-  above and below; a page down starts with the line the bottom one covered.
-  Another PR/MR's details start at their top, as do the scrolled one's when
-  you come back to it. The wheel over the list moves the selection 3 rows at
-  a time, stopping at either end. A jump to a repository's header (`2`,
-  `J`/`K`, `g`/`G`, adding the repository, a read), or a resize while it is
-  selected, scrolls the list so that as many of its PRs/MRs as fit show under
-  it. The status bar names `1
-  Worktrees`, the way back, beside `? help` (a long message takes its room
-  first).
-  On a short screen the key hints under it make way for the details (they are
-  in `?`). `Enter` (or `→`) opens the selected PR/MR in the browser (on a
-  header it says to select a PR/MR); the keys that act on a worktree or its
-  Claude don't act there (see [In the sidebar](#in-the-sidebar)). The rail takes 4 columns
-  from the right side, and is left out when that would leave the right side
-  under 3 columns (a terminal under 23 columns wide). On the PRs/MRs panel,
-  details under 16 columns are left out and the sidebar takes their columns;
-  the Worktrees panel keeps its right side, where Claude's pane says when it
-  is too small.
+- **A PRs/MRs panel** beside the Worktrees one, picked on the rail left of
+  the sidebar (`≡` Worktrees, `⇄` PRs/MRs; `1` and `2` switch): the open
+  GitHub PRs and GitLab MRs of every tracked repository, read with `gh` and
+  `glab`. `Enter` opens one in the browser and `r` reads them again; while
+  it's shown, a mark beside `≡` says a hidden Claude needs you, hit an error
+  or is done. See [The PRs/MRs panel](#the-prsmrs-panel).
 - **New worktree from a prompt** (`n`, or `⌥N` from anywhere but the PRs/MRs
-  panel, even while typing to Claude): type what you want Claude to do. A short kebab-case name is generated from the prompt (via `claude -p --model haiku`,
-  with a local fallback), a branch + worktree of that name is created off the
-  repo's current `HEAD`, and Claude Code starts in it with your prompt.
+  panel, even while typing to Claude): type what you want Claude to do. A
+  short kebab-case name is generated from the prompt (via
+  `claude -p --model haiku`, with a local fallback), a branch + worktree of
+  that name is created off the repo's current `HEAD`, and Claude Code starts
+  in it with your prompt.
 - **Claude runs in the right pane**, next to the sidebar, which stays visible
   and navigable. Each worktree keeps its own Claude session running while you
   look at others. `Ctrl-\` moves the keyboard between the sidebar and Claude,
@@ -95,19 +36,20 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   `⌥J`/`⌥K` switch to the next / previous worktree's Claude, `⌥N` starts a
   new one, `⌥?` lists the keys. The side that has the keyboard is drawn with a
   thick, coloured border.
-- **Enter** on a worktree focuses its Claude, or starts one there (`claude
-  --continue` if it has a previous conversation); on a repository it opens
-  Claude in its main worktree (the same session as the main worktree's row).
-- The prompt is saved as the git branch description, so it shows in the details pane.
-- Icons: `●` (yellow) has uncommitted changes, `○` is clean; the main
-  worktree is `◆` with changes and `◇` when clean (filled means changes, so
-  it doesn't rest on colour). `⊘` is prunable: its folder is gone
-  ("missing"; press `d` to clean it up, which makes git forget it, and a
-  detached one's commits that no branch holds).
-  `+N` after a name is its number of changes (changed files, and
-  untracked folders counted once, as `git status` lists them). `✗` always means an
-  error: after a repository's name, git couldn't read it (the details pane
-  says why). A worktree with a Claude session shows that session's badge
+- **Enter** on a worktree focuses its Claude, or starts one there
+  (`claude --continue` if it has a previous conversation); on a repository it
+  opens Claude in its main worktree (the same session as the main worktree's
+  row).
+- The prompt is saved as the git branch description, so it shows in the
+  details pane.
+- Icons: `●` (yellow) has uncommitted changes, `○` is clean; the main worktree
+  is `◆` with changes and `◇` when clean (filled means changes, so it doesn't
+  rest on colour). `⊘` is prunable: its folder is gone ("missing"; press `d`
+  to clean it up, which makes git forget it, and a detached one's commits that
+  no branch holds). `+N` after a name is its number of changes (changed files,
+  and untracked folders counted once, as `git status` lists them). `✗` always
+  means an error: after a repository's name, git couldn't read it (the details
+  pane says why). A worktree with a Claude session shows that session's badge
   (below) in place of these icons, so each row has one icon. The help (`?`)
   has a legend of the icons and badges.
 - The Claude pane is kept minimal: no key hints on its border, just the
@@ -152,7 +94,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `j`/`k`, ↑/↓           | move; the right side follows (Claude session, or details) |
 | `J`/`K`, `Tab`/`S-Tab` | next / previous repository                               |
 | `g`/`G`, Home/End      | first / last row                                         |
-| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter` and → open the selected PR/MR in the browser (macOS `open`; if it fails, the status bar says why) |
+| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter` and → open the selected PR/MR in the browser (macOS `open`; the status bar says so, or why it failed; on a header they say to select a PR/MR) |
 | `Ctrl-\`               | focus the Claude pane (if the selection has a session)   |
 | `n`                    | new worktree from a prompt (in the selected repo); its Claude always starts in the pane (also in window mode), and takes focus unless you've moved on meanwhile (the PRs/MRs panel shown included: the status bar then says to press `1`) or have a popup open when it's ready |
 | `o`                    | open Claude in a new Ghostty window                      |
@@ -161,41 +103,111 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `d`                    | remove worktree (asks first; branch is kept; `y` remove, or only `f` (discard & remove) if it has changes, is detached on commits no branch holds, or is locked; after `y` is refused `f` forces it; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
 | `a`                    | add a repository by path (`Tab` completes folder names)  |
 | `r`                    | refresh (on the PRs/MRs panel it re-reads PRs/MRs too; git is also re-read in the background when you leave the pane, when a Claude turn finishes, when a session exits, and when a remove popup opens or git refuses its removal; a remove popup whose worktree changes meanwhile says so and waits 0.4 s again before taking `y`/`f`. A worktree removed outside meat-proxy leaves the sidebar on the next read and its Claude is stopped; so is one moved with `git worktree move`, as Claude keeps its folder's old path: ⏎ starts a new one in the moved worktree) |
-| `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)); on the PRs/MRs panel, the details |
+| `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` | scroll the shown Claude session back / forward a page, or to the oldest line / back to the live screen (see [Scrolling](#scrolling)); on the PRs/MRs panel, the details, to their top / end |
 | `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created); in a popup or prompt `Ctrl-C` backs out, as `Esc` does |
 
-On the PRs/MRs panel only the keys that mean something for its list act:
-`j`/`k`, `J`/`K`, `g`/`G`, the arrows, `Tab`/`S-Tab`, `Home`/`End`, `1`/`2`,
-`r` (PRs/MRs and git are re-read), `a`, `?`, `q`, `Enter`/`→` (open the
-PR/MR in the browser; the status bar says so) and the scrolling keys (they
-scroll the details), and a `⌥` chord pressed there acts as its plain key.
-`w`, `n`, `d`, `x`, `o`, `h`, `l` and the focus key do nothing, as they would
-act on a worktree or on the Claude session the panel hides (all but `h` and
-`l` say in the status bar that they are Worktrees keys: press `1`, which
-goes once the Worktrees panel shows).
-
-**Confirmations** (stop Claude, remove a worktree, untrack a repository,
-quit) name their keys on the popup's bottom border: `y` (or `f`, to discard
-changes or commits on no branch; `q` again, to quit) confirms and any other key, `Enter` or one
-held with `⌥` or `Ctrl` included, cancels; the status
-bar then says what was kept. For 0.4 seconds after a popup opens its
-confirming keys are ignored, so a `y` typed on to Claude right after an
-accidental `⌥X` or `⌥D` doesn't answer it; the popup then says the key came
-too soon, so press it again if you meant it. Git removes a worktree in the
-background: the popup shows a spinner until it's done, and shows git's
-reason if it refuses. Once it's removed, the selection moves to a
-neighbouring worktree of the same repository.
+**Confirmations** (stop Claude, remove a worktree, untrack a repository, quit)
+name their keys on the popup's bottom border: `y` (or `f`, to discard changes
+or commits on no branch; `q` again, to quit) confirms and any other key,
+`Enter` or one held with `⌥` or `Ctrl` included, cancels; the status bar then
+says what was kept. For 0.4 seconds after a popup opens its confirming keys
+are ignored, so a `y` typed on to Claude right after an accidental `⌥X` or
+`⌥D` doesn't answer it; the popup then says the key came too soon, so press it
+again if you meant it. Git removes a worktree in the background: the popup
+shows a spinner until it's done, and shows git's reason if it refuses. Once
+it's removed, the selection moves to a neighbouring worktree of the same
+repository.
 
 In the prompt and path inputs: the arrows, `Home` / `End` (or `Ctrl-A` /
 `Ctrl-E`) move the cursor and edits happen there, `Ctrl-U` clear, `Ctrl-W` /
-`Alt-Backspace` delete the word before the cursor, `Esc` cancel. In the repository path, `Tab` completes a folder
-name as a shell does; when several folders match, they're listed under it. In the prompt, `Shift-Enter` adds a newline (in
-terminals with the kitty keyboard protocol, like Ghostty), as does `Alt-Enter`
-(with Ghostty's `macos-option-as-alt`) or ending the line with `\` before
-pressing Enter. Pasting is safe (pasted newlines stay in the prompt), and a
-cancelled (`Esc` or `Ctrl-C`) or failed prompt is kept as a draft for the next `n`. Drafts live in memory only, so quitting
-loses them.
+`Alt-Backspace` delete the word before the cursor, `Esc` cancel. In the
+repository path, `Tab` completes a folder name as a shell does; when several
+folders match, they're listed under it. In the prompt, `Shift-Enter` adds a
+newline (in terminals with the kitty keyboard protocol, like Ghostty), as does
+`Alt-Enter` (with Ghostty's `macos-option-as-alt`) or ending the line with `\`
+before pressing Enter. Pasting is safe (pasted newlines stay in the prompt),
+and a cancelled (`Esc` or `Ctrl-C`) or failed prompt is kept as a draft for
+the next `n`. Drafts live in memory only, so quitting loses them.
+
+### The PRs/MRs panel
+
+The rail left of the sidebar has one icon per panel, `≡` for Worktrees and
+`⇄` for PRs/MRs; the shown one is marked `▌` and drawn reversed, so it doesn't
+rest on colour. The Worktrees panel behaves as ever while it's shown, and
+keeps its selection while the other is. The rail takes 4 columns from the
+right side, and is left out when that would leave the right side under 3
+columns (a terminal under 23 columns wide).
+
+- **News from the hidden sessions.** While the PRs/MRs panel is shown, the
+  most pressing of the sessions' `!`, `✗` and `✓` badges, in that order,
+  shows beside `≡` for as long as that badge would show on the Worktrees
+  panel (see the badges under [In the Claude pane](#in-the-claude-pane)).
+- **The list** has the open GitHub PRs (read with `gh`) and GitLab MRs (read
+  with `glab`) of every tracked repository, up to 50 each (`(50+)` for more),
+  under a header with their count. The forge is picked by the host of the
+  repo's `origin`, one naming `github` or `gitlab`; GitHub Enterprise or
+  GitLab hosts without those words get the no-remote note. A row shows `✎`
+  for a draft, `#number` (GitHub) or `!iid` (GitLab), the title without the
+  forge's `Draft:`-style prefix, and `⎇` when a worktree is on its branch
+  (never for a PR from a fork, whose branch only shares a name). The panel
+  has no Claude pane, so its sidebar is wider: two fifths of the terminal, up
+  to 60 columns.
+- **Reading.** PRs/MRs are read in the background when the panel is shown
+  and on `r` there, never on a timer, each repository on its own so a slow
+  one holds back no other. A first read shows a spinner and `reading…` under
+  the header; a later one keeps the old list, with a spinner after its count,
+  until the new one arrives. After `r` the status bar says `Reading PRs/MRs…`
+  until all are in (a second `r` meanwhile included, and back once a message
+  shown meanwhile fades), then `PRs/MRs read`, with `· 1 repository failed`
+  when some couldn't be read. A selected PR/MR that is no longer open gives
+  the selection to the one now in its place in the same repository, or to
+  its header.
+- **Failures.** A repository that can't be read (the CLI missing or not
+  logged in, a network error, `gh` or `glab` not answering within 30 s, no
+  GitHub/GitLab remote) says so in one line under its header, marked `✗`,
+  without the CLI's own `ERROR` or `X` mark. With several remotes, `gh` and
+  `glab` pick the project themselves; if `gh` asks for `gh repo set-default`,
+  its words are the line.
+- **Details.** The right side shows the selected PR/MR: title, number, state
+  (`open` or `draft`), author, branches (a fork's as `owner:branch` on
+  GitHub, `branch (fork)` on GitLab), GitHub's review decision or GitLab's
+  merge status in plain words (`approved`, `CI must pass`,
+  `unresolved threads`...), when it was updated (`3 hours ago`, then the
+  local time), the URL (cut in the middle when long, so its end shows) and
+  the description. On a repository header they show its name (wrapped when
+  long, as a title is), its count, and its failure line or the note the list
+  has under it. A value too long for its line beside its label goes under
+  the label where it fits whole there; one too long for both is cut beside
+  the label, or under it where beside would give it under 16 columns;
+  `updated` leaves out the local time before it goes under or is cut.
+  Another PR/MR's details, and the scrolled one's when you come back to it,
+  start at their top.
+- **Scrolling.** `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the wheel scroll
+  the details; dim lines at their top and bottom say how many lines are above
+  and below, and a page down starts with the line the bottom one covered. A
+  jump to a repository's header (`2`, `J`/`K`, `g`/`G`, adding the
+  repository, a read), or a resize while it is selected, scrolls the list so
+  that as many of its PRs/MRs as fit show under it.
+- **Keys.** Only the keys that mean something for the list act: `j`/`k`,
+  `J`/`K`, `g`/`G`, the arrows, `Tab`/`S-Tab`, `Home`/`End`, `1`/`2`, `r`,
+  `a`, `?`, `q`, `Enter`/`→` and the scrolling keys, and a `⌥` chord pressed
+  there acts as its plain key. `w`, `n`, `d`, `x`, `o`, `h`, `l` and the focus
+  key do nothing, as they would act on a worktree or on the Claude session
+  the panel hides; all but `h` and `l` say in the status bar that they are
+  Worktrees keys: press `1`, which goes once the Worktrees panel shows.
+- **The status bar** names `1 Worktrees`, the way back, beside `? help`,
+  unless its message already says to press `1`; a long message takes their
+  room, the way back first.
+- **Small screens.** On a short screen the key hints under the details make
+  way for them (they are in `?`). Details under 16 columns are left out and
+  the sidebar takes their columns; the Worktrees panel keeps its right side,
+  where Claude's pane says when it is too small.
+- **Forge text** is shown as plain text: escape sequences, bidi controls and
+  the emoji selector U+FE0F (so `♻️` shows as the one-cell `♻`, which keeps
+  every terminal's columns in step) are dropped, and in a one-line field (a
+  title, an author, a branch, the URL) each run of tabs, line breaks and
+  spaces becomes one space, with none at either end.
 
 ### In the Claude pane
 
@@ -237,17 +249,18 @@ read](#how-statuses-are-read)):
 | `✗` (red)     | `✗ exited with code N`, `✗ stopped (…)` | Claude exited with an error or was stopped from outside |
 
 The `✓` and `✗` badges for a finished turn stay until you focus that
-session. On the PRs/MRs panel, which hides the badges, the most pressing
-one (`!`, then `✗`, then `✓`) shows beside the rail's `≡`. The status bar also tells you when a session in the background is
-done, needs you or hits an error, and a desktop notification can too (see
-[Notifications](#notifications)). With hooks, "done" and "error" show the
-moment Claude ends the turn, and they are exact. Without hooks, a turn counts
-as finished once Claude's screen has stopped showing it working for 0.8
-seconds, and an error is found by looking for "API Error" in the last lines
-of the screen, so both are best effort. Turns Claude starts by itself
-(scheduled wake-ups, loops, prompts the system adds) count as turns too, so a
-session can turn working and then done, and notify you, without you typing
-anything.
+session, and an exited session's `✗` until you close or restart it. The
+PRs/MRs panel hides the badges and shows their news on its rail (see
+[The PRs/MRs panel](#the-prsmrs-panel)). The status bar also tells you when
+a session in the background is done, needs you or hits an error, and a
+desktop notification can too (see [Notifications](#notifications)). With
+hooks, "done" and "error" show the moment Claude ends the turn, and they are
+exact. Without hooks, a turn counts as finished once Claude's screen has
+stopped showing it working for 0.8 seconds, and an error is found by looking
+for "API Error" in the last lines of the screen, so both are best effort.
+Turns Claude starts by itself (scheduled wake-ups, loops, prompts the system
+adds) count as turns too, so a session can turn working and then done, and
+notify you, without you typing anything.
 Quitting stops all sessions; `Enter` later resumes with
 `--continue`. Claude's own copy (OSC 52) reaches your clipboard; the
 `Shift`-drag (or `Option`-drag, depending on the terminal) still gives the
@@ -286,11 +299,12 @@ With the hooks working:
   seconds rather than at once.
 
 Statuses come from the screen alone, as described above, in these cases:
-probably a folder Claude doesn't trust yet (not checked); `disableAllHooks`
-in your own settings, the project's (`.claude/settings.json`) or managed
-settings; managed settings that allow only managed hooks; `MEAT_PROXY_HOOKS=off`; and sessions opened in a
-Ghostty window, which meat-proxy doesn't track at all. If an older Claude
-version complains about the settings, set `MEAT_PROXY_HOOKS=off`.
+probably a folder Claude doesn't trust yet (not checked); `disableAllHooks` in
+your own settings, the project's (`.claude/settings.json`) or managed
+settings; managed settings that allow only managed hooks;
+`MEAT_PROXY_HOOKS=off`; and sessions opened in a Ghostty window, which
+meat-proxy doesn't track at all. If an older Claude version complains about
+the settings, set `MEAT_PROXY_HOOKS=off`.
 
 ### Notifications
 
@@ -318,17 +332,17 @@ through tmux. Set `MEAT_PROXY_NOTIFY=off` to turn them off.
 - **Click a rail icon** to show that panel; from the pane, a click on the
   PRs/MRs icon moves the keyboard to the sidebar, as that panel has no pane.
 - **Turn the wheel** over the pane to scroll (see [Scrolling](#scrolling)).
-  On the PRs/MRs panel the wheel over the list moves its selection, and over
-  the details scrolls them; over the Worktrees list it does nothing.
+  On the PRs/MRs panel the wheel over the list moves its selection 3 rows at
+  a time, stopping at either end, and over the details scrolls them; over the
+  Worktrees list it does nothing.
 
-Claude Code's fullscreen renderer (`/tui fullscreen`, or `"tui":
-"fullscreen"` in Claude's settings) reads the mouse itself. While it does,
-the pane passes the mouse on to Claude, as a terminal of its own would: the
-wheel scrolls Claude's transcript, a drag selects text with Claude's own
-selection (Claude copies it and says how much), and clicks reach what Claude
-makes clickable, such as "Jump to bottom". A drag that leaves the pane still
-belongs to Claude until you release the button. Clicking the pane still
-gives it the keyboard.
+Claude Code's fullscreen renderer (`/tui fullscreen`, or `"tui": "fullscreen"`
+in Claude's settings) reads the mouse itself. While it does, the pane passes
+the mouse on to Claude, as a terminal of its own would: the wheel scrolls
+Claude's transcript, a drag selects text with Claude's own selection (Claude
+copies it and says how much), and clicks reach what Claude makes clickable,
+such as "Jump to bottom". A drag that leaves the pane still belongs to Claude
+until you release the button. Clicking the pane still gives it the keyboard.
 
 ### Scrolling
 
@@ -338,7 +352,7 @@ history. To scroll the Claude pane:
 - Turn the mouse wheel over the pane.
 - In the pane, press `Shift-PgUp` / `Shift-PgDn`. `Shift-Home` goes to the
   oldest line and `Shift-End` back to the live screen.
-- In the sidebar, press `PgUp` / `PgDn`.
+- In the sidebar, press `PgUp` / `PgDn`, and `Shift-Home` / `Shift-End`.
 
 While scrolled back, a scrollbar shows on the pane's right edge and the
 header shows how many lines back you are. Typing or pasting into
@@ -353,7 +367,8 @@ reach Claude as `PgUp` / `PgDn`, and `Shift-Home` / `Shift-End` as
 ### Option keys
 
 Holding `⌥` with a sidebar key does what the key does in the sidebar, from
-anywhere (on the PRs/MRs panel, see [In the sidebar](#in-the-sidebar)), so you can drive meat-proxy without leaving Claude:
+anywhere (on the PRs/MRs panel, see [its keys](#the-prsmrs-panel)), so you
+can drive meat-proxy without leaving Claude:
 
 | Key                  | Action                                                       |
 | -------------------- | ------------------------------------------------------------ |
@@ -370,9 +385,10 @@ anywhere (on the PRs/MRs panel, see [In the sidebar](#in-the-sidebar)), so you c
 | `⌥Q`                 | quit (asks first while Claude sessions run)                  |
 
 A popup opened from the pane (the prompt, help, a confirmation) gives the
-keyboard back to Claude when it closes. An `⌥` command typed while the help
-is open closes it and runs, so `⌥?` then `⌥J` still switches worktree. A new worktree's Claude takes over
-once it's ready, unless you've typed to the old one meanwhile.
+keyboard back to Claude when it closes. An `⌥` command typed while the help is
+open closes it and runs, so `⌥?` then `⌥J` still switches worktree. A new
+worktree's Claude takes over once it's ready, unless you've typed to the old
+one meanwhile.
 
 **What this takes from Claude.** Claude Code (2.1.333) uses these `⌥` keys:
 `⌥B` `⌥F` (word left / right), `⌥D` (delete word forward), `⌥Y` (paste an

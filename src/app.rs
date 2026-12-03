@@ -180,7 +180,7 @@ impl Panel {
 /// when it has one: what stands in for rows.
 pub fn repo_note(result: Option<&RepoPrs>) -> Option<String> {
     match result {
-        None => Some("loading…".into()),
+        None => Some("reading…".into()),
         Some(RepoPrs::Prs { forge, prs, .. }) if prs.is_empty() => {
             Some(format!("no open {}", forge.noun()))
         }
@@ -344,7 +344,7 @@ const WORKTREES_KEY: &str = "is a Worktrees key: press 1";
 
 /// The end of a message that says to show the Worktrees panel (as
 /// `WORKTREES_KEY` does): such a message goes once that panel is shown.
-const PRESS_1: &str = "press 1";
+pub const PRESS_1: &str = "press 1";
 
 /// The status while `r` on the PRs/MRs panel reads them, kept up for as
 /// long as they're read, a round asked for meanwhile included, and back
@@ -911,7 +911,7 @@ impl App {
         {
             self.info(match self.pr_failed {
                 0 => "PRs/MRs read".to_string(),
-                n => format!("PRs/MRs read · {n} failed"),
+                n => format!("PRs/MRs read · {} failed", count(n, "repository")),
             });
         }
     }
@@ -3111,7 +3111,7 @@ impl App {
             self.repos.push(repo);
             self.rebuild_rows();
             self.save();
-            // So its header doesn't stay "loading…" on the panel it shows on.
+            // So its header doesn't stay "reading…" on the panel it shows on.
             if self.panel == Panel::Prs {
                 self.request_pr_read();
             }
@@ -3330,12 +3330,15 @@ fn is_visible(window_focused: bool, shown: Option<SessionId>, id: SessionId) -> 
     window_focused && shown == Some(id)
 }
 
-/// `n` and `noun`, plural when `n` isn't 1: "1 file", "3 files".
+/// `n` and `noun`, plural when `n` isn't 1: "1 file", "3 files",
+/// "2 repositories" (a `y` after a consonant), "2 days".
 pub fn count(n: usize, noun: &str) -> String {
     if n == 1 {
-        format!("1 {noun}")
-    } else {
-        format!("{n} {noun}s")
+        return format!("1 {noun}");
+    }
+    match noun.strip_suffix('y') {
+        Some(stem) if !stem.ends_with(['a', 'e', 'i', 'o', 'u']) => format!("{n} {stem}ies"),
+        _ => format!("{n} {noun}s"),
     }
 }
 
@@ -4814,6 +4817,9 @@ mod tests {
         assert_eq!(count(1, "file"), "1 file");
         assert_eq!(count(0, "file"), "0 files");
         assert_eq!(count(3, "Claude session"), "3 Claude sessions");
+        assert_eq!(count(2, "repository"), "2 repositories");
+        assert_eq!(count(1, "repository"), "1 repository");
+        assert_eq!(count(2, "day"), "2 days");
     }
 
     #[test]
@@ -5063,7 +5069,7 @@ mod tests {
         assert!(started.elapsed() < Duration::from_secs(2), "held back");
         app.on_prs(first);
         assert_eq!(app.pr_note(1).as_deref(), Some("no GitHub/GitLab remote"));
-        assert_eq!(app.pr_note(0).as_deref(), Some("loading…"));
+        assert_eq!(app.pr_note(0).as_deref(), Some("reading…"));
         assert!(app.pr_reading() && app.pr_read_pending(0) && !app.pr_read_pending(1));
         app.on_prs(next_prs(&rx));
         assert_eq!(app.pr_note(0).as_deref(), Some("no open PRs"));
@@ -5148,7 +5154,7 @@ mod tests {
     #[test]
     fn the_prs_panel_moves_its_own_selection() {
         let (mut app, _rx) = prs_app();
-        // Each header has a "loading…" note under it, which is passed over.
+        // Each header has a "reading…" note under it, which is passed over.
         let at = |app: &App| app.selected_pr_row();
         assert_eq!(at(&app), Some(PrRow::Repo(0)));
         app.on_key(key(KeyCode::Char('j')));
@@ -5292,7 +5298,7 @@ mod tests {
         let (mut app, _rx) = prs_app();
         app.sidebar_rect = Some(ratatui::layout::Rect::new(4, 0, 30, 20));
         let left = MouseButton::Left;
-        // Each header has a second row, its "loading…" note.
+        // Each header has a second row, its "reading…" note.
         app.handle(mouse(MouseEventKind::Down(left), 8, 5)).unwrap();
         assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(2)));
         assert_eq!(app.list.selected(), Some(2), "the other panel's untouched");
@@ -6244,7 +6250,7 @@ mod tests {
             app.on_prs(read(root, i == 0));
         }
         assert!(!app.pr_reading());
-        assert_eq!(app.status.text, "PRs/MRs read · 1 failed");
+        assert_eq!(app.status.text, "PRs/MRs read · 1 repository failed");
         assert_eq!(app.shown_status(late), None, "which fades as ever");
     }
 
