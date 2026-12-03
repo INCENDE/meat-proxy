@@ -27,11 +27,15 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   header with their count; a row shows `✎` for a draft, `#number` (GitHub) or
   `!iid` (GitLab), the title, and `⎇` when a worktree is on its branch. The
   forge is picked by the host of the repo's `origin` (a host naming `github` or
-  `gitlab`). They are read in the background when the panel is shown and on
-  `r` there, never on a timer; the old list stays until the new one arrives.
+  `gitlab`; GitHub Enterprise or GitLab hosts without those words show the
+  no-remote note). They are read in the background when the panel is shown
+  and on `r` there, never on a timer; the old list stays until the new one
+  arrives.
   A repo that can't be read (the CLI missing or not logged in, a network
   error, `gh` or `glab` not answering within 30 s, no GitHub/GitLab remote)
-  says so in one line under its header. The panel has no Claude pane: the
+  says so in one line under its header (with several remotes, `gh` and
+  `glab` pick the project themselves; if `gh` asks for `gh repo set-default`,
+  its words are the line). The panel has no Claude pane: the
   right side shows the selected PR/MR (title, number, state, author,
   branches, review, updated time, URL and description) or, on a repository
   header, its count, its failure line or its note; `Enter` opens the selected

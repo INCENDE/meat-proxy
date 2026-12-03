@@ -181,13 +181,12 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
 
     loop {
         // Size the sessions before drawing, so no frame shows a stale size.
-        // Too small a pane leaves them at their last size.
+        // Too small a pane leaves them at their last size. The PRs/MRs panel
+        // has no pane: keys and clicks reach no session, and `pane_size`
+        // stays the last one shown, so sessions keep their size and a new
+        // one starts at it. On the Worktrees panel it follows `pane_rect` as
+        // ever: a too-small pane unsets it, so a new session starts at 24x80.
         let area: Rect = terminal.size()?.into();
-        // The PRs/MRs panel has no pane: keys and clicks reach no session,
-        // and `pane_size` stays the last one shown, so sessions keep their
-        // size and a new one starts at it. On the Worktrees panel it follows
-        // `pane_rect` as ever: a too-small pane unsets it, so a new session
-        // starts at 24x80.
         app.pane_rect = ui::pane_inner(area)
             .filter(ui::fits)
             .filter(|_| app.panel == Panel::Worktrees);

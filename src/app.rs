@@ -76,7 +76,8 @@ fn load_all(roots: Vec<PathBuf>) -> Loaded {
     }
 }
 
-/// How long a `gh` or `glab` call may take before it is killed.
+/// How long a `gh` or `glab` call may take before it is killed, as
+/// `naming` does for `claude -p`: both go over the network and can hang.
 const FORGE_DEADLINE: Duration = Duration::from_secs(30);
 
 /// Every tracked repo's open PRs/MRs, as read by a background thread.
@@ -98,7 +99,10 @@ fn read_all_prs(roots: Vec<PathBuf>, gh: PathBuf, glab: PathBuf) -> PrsRead {
     }
 }
 
-/// A binary's path: the environment variable `var` if set, else `name`.
+/// A binary's path: the environment variable `var` if set, else `name`. The
+/// environment is read here, where a read starts, and the reader takes the
+/// paths as parameters, so tests never set a variable (`set_var` is `unsafe`
+/// in edition 2024 and races with parallel tests).
 fn binary(var: &str, name: &str) -> PathBuf {
     std::env::var_os(var).map_or_else(|| name.into(), PathBuf::from)
 }
@@ -156,7 +160,12 @@ pub enum PrRow {
     Pr(usize, usize),
 }
 
-/// What the sidebar shows, picked on the rail.
+/// What the sidebar shows, picked on the rail. Not saved between runs: the
+/// app starts on Worktrees.
+///
+/// While the PRs/MRs panel is shown a key or click acts only if it means
+/// something for the PR/MR list; anything that acts on a worktree or on the
+/// Claude session it hides does nothing (see `on_key_normal`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Panel {
     Worktrees,
@@ -438,7 +447,8 @@ pub struct App {
     /// selection, for main to emit.
     pub clipboard_out: Vec<Vec<u8>>,
     /// The pane's inner size (rows, cols) when it has room; set by main
-    /// before each draw.
+    /// before each draw. Kept at its last value while the PRs/MRs panel is
+    /// shown.
     pub pane_size: Option<(u16, u16)>,
     /// Where the pane's terminal is on screen when it has room, for the
     /// mouse; set by main before each draw.
@@ -446,7 +456,7 @@ pub struct App {
     /// Where the sidebar is on screen, for clicks; set by main.
     pub sidebar_rect: Option<Rect>,
     /// Where the rail is on screen when it has room, for clicks; set by
-    /// main.
+    /// main. The rail never takes keyboard focus.
     pub rail_rect: Option<Rect>,
     /// Text selected in the pane with the mouse.
     pub selection: Option<Selection>,
@@ -738,7 +748,10 @@ impl App {
     }
 
     /// Re-read every repo's PRs/MRs on a background thread; the result
-    /// arrives as `AppEvent::Prs`. At most one runs at a time.
+    /// arrives as `AppEvent::Prs`. At most one runs at a time. A read is
+    /// requested when the PRs/MRs panel is shown, when a repository is added
+    /// while it is, and on `r` there, never on a timer. The reads go over the
+    /// network, so the main loop only receives the event.
     pub fn request_pr_read(&mut self) {
         if !self.reload {
             return;
@@ -1206,8 +1219,10 @@ impl App {
         self.list.selected().and_then(|i| self.rows.get(i).copied())
     }
 
-    /// Open the selected PR/MR in the browser. A repo header has nothing
-    /// to open. Only failing to start the opener is reported.
+    /// Open the selected PR/MR in the browser with macOS `open`, the only
+    /// action on a PR/MR: checking one out or creating a worktree from it is
+    /// not done. A repo header has nothing to open. `open_url` reports what
+    /// goes wrong.
     fn open_selected_pr(&mut self) {
         let Some(PrRow::Pr(r, p)) = self.selected_pr_row() else {
             return;
@@ -1817,6 +1832,8 @@ impl App {
         let over_sidebar = self.sidebar_rect.is_some_and(|r| r.contains(at));
         let over_rail = self.rail_rect.is_some_and(|r| r.contains(at));
         match m.kind {
+            // Before the click-to-pane rule: mouse input works with either
+            // focus, and a rail click from the pane must reach `set_panel`.
             MouseEventKind::Down(MouseButton::Left) if over_rail => self.click_rail(m.row),
             MouseEventKind::ScrollUp if over_pane => self.scroll_shown(3),
             MouseEventKind::ScrollDown if over_pane => self.scroll_shown(-3),
@@ -2930,6 +2947,8 @@ impl App {
             return Action::None;
         }
         match key.code {
+            // No ⌥ form from the pane: ⌥P is Claude's, and the PRs/MRs
+            // panel has no pane to be in.
             KeyCode::Char('1') => self.set_panel(Panel::Worktrees),
             KeyCode::Char('2') => self.set_panel(Panel::Prs),
             KeyCode::Char('q') => return self.quit_request(),

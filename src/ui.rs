@@ -46,7 +46,8 @@ fn rail_icon(panel: Panel) -> &'static str {
 /// whenever there's room for a border and a cell, and the rail whenever
 /// it fits as well.
 pub struct Areas {
-    /// Left of the sidebar; its columns come out of the right side.
+    /// Left of the sidebar; its columns come out of the right side, so the
+    /// sidebar's width is what it is without a rail.
     pub rail: Option<Rect>,
     pub sidebar: Rect,
     pub right: Option<Rect>,

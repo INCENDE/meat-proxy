@@ -154,7 +154,9 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 /// A tool's stderr as one line for the status bar or a popup: escape
 /// sequences and progress ("Preparing worktree …", "HEAD is now at …")
 /// removed, a leading `fatal: ` dropped, the remaining lines joined by
-/// spaces. Empty when the tool said nothing more.
+/// spaces. Empty when the tool said nothing more. It lives here for every
+/// caller (`git`, the forge reader, the browser opener), so the cleaning rule
+/// has one home.
 pub fn one_line(stderr: &str) -> String {
     plain(stderr)
         .lines()
@@ -308,7 +310,8 @@ fn held_by_a_ref(repo: &Path, commit: &str) -> bool {
 }
 
 /// The URL of `origin`, or `None` when there is no `origin` or git could
-/// not read it.
+/// not read it. A git read like `repo_root`, so it is here and is tested
+/// against a real repository.
 pub fn remote_url(repo: &Path) -> Option<String> {
     let url = git(repo, &["remote", "get-url", "origin"]).ok()?;
     let url = url.trim();

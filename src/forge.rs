@@ -1,5 +1,13 @@
 //! Read a repository's open pull requests (GitHub, with `gh`) or merge
 //! requests (GitLab, with `glab`).
+//!
+//! The reader keeps no state, and the binaries and the deadline are
+//! parameters. It runs the CLI in the repository root and lets the CLI
+//! resolve the project from that directory's remotes, so no URL is parsed
+//! beyond the host.
+//!
+//! Every outcome is a `RepoPrs`, and a failure is one plain-language line, so
+//! the UI shows it under the repo's header without blocking.
 
 use crate::git;
 use serde::Deserialize;
@@ -9,7 +17,8 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-/// At most this many open PRs/MRs are listed per repository. Both CLIs
+/// At most this many open PRs/MRs are listed per repository, with no author
+/// or reviewer filter; a repository with more shows its first 50. Both CLIs
 /// default to 30; 50 is a round number a little above that, chosen
 /// arbitrarily, to keep a busy repository's list from being cut short.
 const LIMIT: &str = "50";
@@ -23,6 +32,11 @@ pub enum Forge {
 
 impl Forge {
     /// The forge a host name belongs to: one naming `github` or `gitlab`.
+    /// Choosing by host name is the simple option; the alternatives were to
+    /// ask each CLI whether it is logged in to the host (`gh auth status
+    /// --hostname`, `glab auth status --hostname`, which would cover custom
+    /// hosts at one or two more calls per repo) or to try `gh` and then
+    /// `glab`.
     pub fn of_host(host: &str) -> Option<Forge> {
         let host = host.to_ascii_lowercase();
         if host.contains("github") {
@@ -237,7 +251,11 @@ fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
 }
 
 /// The PRs/MRs in `forge`'s JSON `output`, or `None` when it isn't the
-/// list of them.
+/// list of them. The JSON is deserialized with serde into the structs below
+/// rather than read from the CLIs' `--jq` text output: a field's absence or
+/// a null is then a typed case, not a misparsed line. The structs match the
+/// fields of the CLIs this was written against (gh 2.106, glab 1.133); a
+/// later change of shape fails as the one "could not read" line.
 fn parse(forge: Forge, output: &[u8]) -> Option<Vec<PullRequest>> {
     match forge {
         Forge::GitHub => serde_json::from_slice::<Vec<GhPr>>(output)
