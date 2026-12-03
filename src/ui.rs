@@ -1,6 +1,6 @@
 //! Rendering.
 
-use crate::app::{App, Focus, Mode, PRESS_1, Panel, PrRow, Row, count, repo_note};
+use crate::app::{App, Focus, Mode, Panel, PrRow, Row, count, repo_note};
 use crate::config::tilde;
 use crate::forge::{self, Forge, PullRequest, RepoPrs};
 use crate::input::TextInput;
@@ -1797,7 +1797,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let used = if left.width() > 1 { left.width() } else { 0 };
     let hint: &[(&str, &str)] = if app.focus == Focus::Pane {
         &[("⌥?", "help")]
-    } else if app.panel == Panel::Prs && !text.ends_with(PRESS_1) {
+    } else if app.panel == Panel::Prs && !app.status.says_press_1(Instant::now()) {
         &[("1", "Worktrees"), ("?", "help")]
     } else {
         &[("?", "help")]
@@ -2511,36 +2511,54 @@ mod tests {
             .collect()
     }
 
-    /// What a terminal shows after it is sent the updates ratatui sends to
-    /// turn `prev` into `next`, as the crossterm backend sends them: a
-    /// cursor move only where an update isn't the cell right after the
-    /// last one, and each symbol moving the cursor by its width. One
-    /// string a row, cells under a wide symbol left out.
-    fn terminal_after(prev: &Buffer, next: &Buffer) -> Vec<String> {
-        let mut screen = prev.clone();
-        let (mut cursor, mut last) = ((0, 0), None);
-        for (x, y, cell) in prev.diff(next) {
-            if last != Some((x.wrapping_sub(1), y)) {
-                cursor = (x, y);
-            }
-            last = Some((x, y));
-            let width = cell.symbol().width().max(1) as u16;
-            if cursor.0 < screen.area.width {
-                screen[cursor] = cell.clone();
-                for k in 1..width {
-                    if let Some(c) = screen.cell_mut((cursor.0 + k, cursor.1)) {
-                        c.reset();
-                    }
-                }
-            }
-            cursor.0 += width;
-        }
-        shown_rows(&screen)
+    /// How wide a terminal draws `symbol`, as tmux does: as wide as its
+    /// first character, whatever follows it (a variation selector, an
+    /// emoji joined to it, an accent).
+    fn drawn_width(symbol: &str) -> usize {
+        symbol.chars().next().map_or(1, |c| {
+            unicode_width::UnicodeWidthChar::width(c).unwrap_or(0)
+        })
     }
 
-    /// `buf`'s rows as a terminal draws them: cells under a wide symbol
-    /// left out.
+    /// What a terminal shows after it is sent the updates ratatui sends to
+    /// draw `prev` on a blank screen and then turn it into `next`, as the
+    /// crossterm backend sends them: a cursor move only where an update
+    /// isn't the cell right after the last one, and each symbol moving the
+    /// cursor by the width the terminal draws it ([`drawn_width`]). One
+    /// string a row, cells under a wide symbol left out.
+    fn terminal_after(prev: &Buffer, next: &Buffer) -> Vec<String> {
+        let blank = Buffer::empty(prev.area);
+        let mut screen = blank.clone();
+        for (from, to) in [(&blank, prev), (prev, next)] {
+            let (mut cursor, mut last) = ((0, 0), None);
+            for (x, y, cell) in from.diff(to) {
+                if last != Some((x.wrapping_sub(1), y)) {
+                    cursor = (x, y);
+                }
+                last = Some((x, y));
+                let width = drawn_width(cell.symbol()).max(1) as u16;
+                if cursor.0 < screen.area.width {
+                    screen[cursor] = cell.clone();
+                    for k in 1..width {
+                        if let Some(c) = screen.cell_mut((cursor.0 + k, cursor.1)) {
+                            c.reset();
+                        }
+                    }
+                }
+                cursor.0 += width;
+            }
+        }
+        rows_of(&screen, drawn_width)
+    }
+
+    /// `buf`'s rows as ratatui means them: cells under a wide symbol left
+    /// out.
     fn shown_rows(buf: &Buffer) -> Vec<String> {
+        rows_of(buf, |s| s.width())
+    }
+
+    /// `buf`'s rows, a symbol covering as many cells as `width` says.
+    fn rows_of(buf: &Buffer, width: fn(&str) -> usize) -> Vec<String> {
         (0..buf.area.height)
             .map(|y| {
                 let (mut row, mut covered) = (String::new(), 0);
@@ -2551,31 +2569,23 @@ mod tests {
                     }
                     let symbol = buf[(x, y)].symbol();
                     row.push_str(symbol);
-                    covered = symbol.width().saturating_sub(1);
+                    covered = width(symbol).saturating_sub(1);
                 }
                 row
             })
             .collect()
     }
 
-    #[test]
-    fn emoji_titles_redraw_as_a_full_draw_shows_them() {
-        // Gitmoji titles, with the emoji selector U+FE0F, as `gh` gives
-        // them, read the way the app reads them.
+    /// An app on the PRs/MRs panel listing `titles` (each its PR's body
+    /// too) read the way the app reads `gh`'s output.
+    fn app_listing(titles: &[&str]) -> App {
         let tmp = TempDir::new("ui-emoji");
-        let titles = [
-            "♻\u{fe0f} refactor the config loader",
-            "⚡\u{fe0f} speed up the parser ⚡\u{fe0f} speed up the parser",
-            "✏\u{fe0f} fix typos in README",
-            "🏷\u{fe0f} add types",
-            "plain title here",
-        ];
         let json = titles
             .iter()
             .enumerate()
             .map(|(i, t)| {
                 format!(
-                    r#"{{"number":{},"title":"{t}","author":{{"login":"ana"}},"headRefName":"b{i}","baseRefName":"main","updatedAt":"2026-12-02T14:43:59Z","url":"https://github.com/o/r/pull/{i}","body":"{t}"}}"#,
+                    r#"{{"number":{},"title":"{t}","author":{{"login":"ana"}},"headRefName":"b{i}","baseRefName":"main","updatedAt":"2026-12-02T14:43:59Z","url":"https://github.com/o/r/pull/{i}","body":"{t} {t} {t}"}}"#,
                     201 + i
                 )
             })
@@ -2584,32 +2594,90 @@ mod tests {
         let gh = fake_script(tmp.path(), "gh", &format!("cat <<'EOF'\n[{json}]\nEOF"));
         let read = forge::read(tmp.path(), Forge::GitHub, &gh, Duration::from_secs(30));
         assert!(
-            matches!(&read, RepoPrs::Prs { prs, .. } if prs.len() == 5),
+            matches!(&read, RepoPrs::Prs { prs, .. } if prs.len() == titles.len()),
             "{read:?}"
         );
-
         let mut app = app_with_session(b"");
         app.prs.insert(PathBuf::from("/nonexistent/repo"), read);
         app.rebuild_rows();
         app.panel = Panel::Prs;
-        // Every selection after every other, on a list short enough to
-        // scroll: each redraw shows what a full draw does.
-        for from in 0..6 {
-            for to in 0..6 {
-                let frame = |app: &mut App, i| {
-                    app.pr_list.select(Some(i));
-                    let mut t = Terminal::new(TestBackend::new(90, 6)).unwrap();
-                    t.draw(|f| draw(f, app)).unwrap();
-                    t.backend().buffer().clone()
-                };
-                let prev = frame(&mut app, from);
-                let next = frame(&mut app, to);
+        app
+    }
+
+    /// Every selection after every other, on a list short enough to
+    /// scroll, and the help over each: each redraw shows what a full draw
+    /// does.
+    fn assert_redraws_match(app: &mut App, width: u16) {
+        let rows = app.pr_rows.len();
+        let frame = |app: &mut App, i, mode| {
+            app.pr_list.select(Some(i));
+            app.mode = mode;
+            let mut t = Terminal::new(TestBackend::new(width, 10)).unwrap();
+            t.draw(|f| draw(f, app)).unwrap();
+            t.backend().buffer().clone()
+        };
+        for from in 0..rows {
+            for to in 0..rows {
+                let prev = frame(app, from, Mode::Normal);
+                let next = frame(app, to, Mode::Normal);
                 assert_eq!(
                     terminal_after(&prev, &next),
                     shown_rows(&next),
                     "from row {from} to row {to}"
                 );
             }
+            let prev = frame(app, from, Mode::Normal);
+            let next = frame(app, from, Mode::Help);
+            assert_eq!(
+                terminal_after(&prev, &next),
+                shown_rows(&next),
+                "help over row {from}"
+            );
+            assert_eq!(
+                terminal_after(&next, &prev),
+                shown_rows(&prev),
+                "help closed over row {from}"
+            );
+        }
+    }
+
+    #[test]
+    fn emoji_titles_redraw_as_a_full_draw_shows_them() {
+        // Gitmoji titles, with the emoji selector U+FE0F, as `gh` gives
+        // them.
+        let mut app = app_listing(&[
+            "♻\u{fe0f} refactor the config loader",
+            "⚡\u{fe0f} speed up the parser ⚡\u{fe0f} speed up the parser",
+            "✏\u{fe0f} fix typos in README",
+            "🏷\u{fe0f} add types",
+            "plain title here",
+        ]);
+        assert_redraws_match(&mut app, 90);
+    }
+
+    #[test]
+    fn emoji_ratatui_and_terminals_measure_apart_redraw_as_a_full_draw() {
+        // The text selector U+FE0E after an emoji (ratatui 1 cell, a
+        // terminal 2) and emoji joined with U+200D around a U+FE0F
+        // (ratatui 3 cells once the selector goes, a terminal 1 or 2),
+        // beside what both already measure alike.
+        let mut app = app_listing(&[
+            "thumbs 👍\u{fe0e} up here ok",
+            "watch ⌚\u{fe0e} on wrist here",
+            "bug 🐛\u{fe0e} text ✅\u{fe0e} here",
+            "check ✔\u{fe0e} only here ok",
+            "rainbow 🏳\u{fe0f}\u{200d}🌈 flag ok here",
+            "fire ❤\u{fe0f}\u{200d}🔥 heart ok here",
+            "beard 🧔\u{200d}♂\u{fe0f} man ok here",
+            "shrug 🤷\u{200d}♀\u{fe0f} woman ok here",
+            "eye 👁\u{fe0f}\u{200d}🗨\u{fe0f} bubble ok here",
+            "accent e\u{301} a\u{301}\u{302} ก\u{e49} here",
+            "skin 👋🏽 astro 🧑🏽\u{200d}🚀 coder 👨\u{200d}💻",
+            "family 👨\u{200d}👩\u{200d}👧\u{200d}👦 keycap #\u{fe0f}\u{20e3} 1\u{fe0f}\u{20e3}",
+            "zw a\u{200b}b\u{200c}c\u{200d}d here ok",
+        ]);
+        for width in [90, 120] {
+            assert_redraws_match(&mut app, width);
         }
     }
 
@@ -4332,6 +4400,21 @@ mod tests {
                 && !line.contains("Worktrees ·"),
             "{line}"
         );
+        // So does every other message that tells you to press `1`.
+        app.info_press_1(
+            "Claude started in new · press 1, select it and press ⏎",
+            "Claude started in new · select it and press ⏎",
+        );
+        let line = status(&mut app, 120);
+        assert!(
+            line.starts_with(" Claude started in new · press 1, select it and press ⏎ ")
+                && line.ends_with("  ? help")
+                && !line.contains("Worktrees ·"),
+            "{line}"
+        );
+        // One that only mentions it doesn't.
+        app.info("Bad credentials: press 1 to retry");
+        assert!(status(&mut app, 120).ends_with(" 1 Worktrees · ? help"));
         app.info("");
         app.panel = Panel::Worktrees;
         assert!(status(&mut app, 100).ends_with("  ? help"));

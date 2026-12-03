@@ -326,6 +326,9 @@ pub struct Status {
     /// The worktree whose session it's about, so it can go once that
     /// session is restarted.
     pub about: Option<PathBuf>,
+    /// Set when it tells you to press `1`: what it says once the Worktrees
+    /// panel is shown (empty: it goes).
+    pub on_1: Option<String>,
 }
 
 /// Whether `a` and `b` are the same folder, however they're spelled.
@@ -341,10 +344,6 @@ const NO_REPOS: &str = "Add a repository first: press a";
 
 /// What a Worktrees key says on the PRs/MRs panel, after the key.
 const WORKTREES_KEY: &str = "is a Worktrees key: press 1";
-
-/// The end of a message that says to show the Worktrees panel (as
-/// `WORKTREES_KEY` does): such a message goes once that panel is shown.
-pub const PRESS_1: &str = "press 1";
 
 /// The status while `r` on the PRs/MRs panel reads them, kept up for as
 /// long as they're read, a round asked for meanwhile included, and back
@@ -363,6 +362,12 @@ impl Status {
     pub fn shown(&self, now: Instant) -> bool {
         !self.text.is_empty()
             && (self.is_error || now.saturating_duration_since(self.at) < STATUS_FOR)
+    }
+
+    /// Whether the status line shows at `now` a message that tells you to
+    /// press `1`.
+    pub fn says_press_1(&self, now: Instant) -> bool {
+        self.on_1.is_some() && self.shown(now)
     }
 }
 
@@ -618,6 +623,7 @@ impl App {
                 is_error: false,
                 at: Instant::now(),
                 about: None,
+                on_1: None,
             },
             busy: None,
             open_in_window: std::env::var("MEAT_PROXY_LAUNCH").is_ok_and(|v| v == "ghostty"),
@@ -687,7 +693,15 @@ impl App {
             is_error: false,
             at: Instant::now(),
             about: None,
+            on_1: None,
         };
+    }
+
+    /// Say `text`, which tells you to press `1`, and once you have, `then`
+    /// (nothing if empty).
+    pub(crate) fn info_press_1(&mut self, text: impl Into<String>, then: impl Into<String>) {
+        self.info(text);
+        self.status.on_1 = Some(then.into());
     }
 
     pub fn error(&mut self, text: impl Into<String>) {
@@ -696,6 +710,7 @@ impl App {
             is_error: true,
             at: Instant::now(),
             about: None,
+            on_1: None,
         };
     }
 
@@ -1403,9 +1418,11 @@ impl App {
         }
         self.panel = panel;
         self.selection = None;
-        // A hint to press `1` has been followed.
-        if panel == Panel::Worktrees && self.status.text.ends_with(PRESS_1) {
-            self.info("");
+        // A message that tells you to press `1` has been followed: what's
+        // left of it stays.
+        if panel == Panel::Worktrees && self.status.says_press_1(Instant::now()) {
+            let then = self.status.on_1.take().unwrap_or_default();
+            self.info(then);
         }
         if panel == Panel::Prs {
             self.reveal_pr_header();
@@ -2390,12 +2407,13 @@ impl App {
                         "{done_msg}, but git (or its hook) failed: {warning}"
                     )),
                     None if unmoved && prs => {
-                        self.info(format!("{done_msg} · Claude started: {PRESS_1}"))
+                        self.info_press_1(format!("{done_msg} · Claude started: press 1"), "")
                     }
                     None if unmoved => self.info(done_msg),
-                    None if prs => {
-                        self.info(format!("{done_msg} · press 1, select it and press ⏎"))
-                    }
+                    None if prs => self.info_press_1(
+                        format!("{done_msg} · press 1, select it and press ⏎"),
+                        format!("{done_msg} · select it and press ⏎"),
+                    ),
                     None => self.info(format!("{done_msg} · select it and press ⏎")),
                 }
                 Action::StartPane {
@@ -3146,7 +3164,7 @@ impl App {
         if self.focus_key.matches(&key) {
             if prs {
                 // The PRs/MRs panel has no pane to focus.
-                self.info(format!("{} {WORKTREES_KEY}", self.focus_key.label()));
+                self.info_press_1(format!("{} {WORKTREES_KEY}", self.focus_key.label()), "");
             } else if self.shown_session().is_some() {
                 self.set_focus(Focus::Pane);
             } else if self.repos.is_empty() {
@@ -3187,7 +3205,7 @@ impl App {
         if prs {
             match key.code {
                 KeyCode::Char(c @ ('w' | 'n' | 'x' | 'd' | 'o')) => {
-                    self.info(format!("{c} {WORKTREES_KEY}"));
+                    self.info_press_1(format!("{c} {WORKTREES_KEY}"), "");
                     return Action::None;
                 }
                 KeyCode::Char('h' | 'l') => return Action::None,
@@ -4360,6 +4378,13 @@ mod tests {
             app.status.text,
             "Claude started in new · press 1, select it and press ⏎"
         );
+        // Followed: what's left to do stays.
+        app.set_panel(Panel::Worktrees);
+        assert_eq!(
+            app.status.text,
+            "Claude started in new · select it and press ⏎"
+        );
+        assert!(app.shown_status(Instant::now()).is_some());
     }
 
     fn type_prompt(app: &mut App, text: &str) {

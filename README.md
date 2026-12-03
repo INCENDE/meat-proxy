@@ -190,24 +190,30 @@ columns (a terminal under 23 columns wide).
   repository, a read), or a resize while it is selected, scrolls the list so
   that as many of its PRs/MRs as fit show under it.
 - **Keys.** Only the keys that mean something for the list act: `j`/`k`,
-  `J`/`K`, `g`/`G`, the arrows, `Tab`/`S-Tab`, `Home`/`End`, `1`/`2`, `r`,
-  `a`, `?`, `q`, `Enter`/`→` and the scrolling keys, and a `⌥` chord pressed
-  there acts as its plain key. `w`, `n`, `d`, `x`, `o`, `h`, `l` and the focus
+  `J`/`K`, `g`/`G`, `↑`/`↓`, `Tab`/`S-Tab`, `Home`/`End`, `1`/`2`, `r`, `a`,
+  `?`, `q`, `Enter`/`→` and the scrolling keys, and a `⌥` chord pressed there
+  acts as its plain key. `w`, `n`, `d`, `x`, `o`, `h`, `l` and the focus
   key do nothing, as they would act on a worktree or on the Claude session
   the panel hides; all but `h` and `l` say in the status bar that they are
   Worktrees keys: press `1`, which goes once the Worktrees panel shows.
 - **The status bar** names `1 Worktrees`, the way back, beside `? help`,
-  unless its message already says to press `1`; a long message takes their
-  room, the way back first.
+  unless its message already says to press `1` (a Worktrees key's, or that
+  Claude started in a new worktree); a long message takes their room, the way
+  back first. Once the Worktrees panel shows, such a message goes, or keeps
+  only what is left to do (`select it and press ⏎`).
 - **Small screens.** On a short screen the key hints under the details make
   way for them (they are in `?`). Details under 16 columns are left out and
   the sidebar takes their columns; the Worktrees panel keeps its right side,
   where Claude's pane says when it is too small.
-- **Forge text** is shown as plain text: escape sequences, bidi controls and
-  the emoji selector U+FE0F (so `♻️` shows as the one-cell `♻`, which keeps
-  every terminal's columns in step) are dropped, and in a one-line field (a
-  title, an author, a branch, the URL) each run of tabs, line breaks and
-  spaces becomes one space, with none at either end.
+- **Forge text** is shown as plain text: escape sequences and bidi controls
+  are dropped, and so is what terminals draw wider or narrower than the app
+  counts it, which would shift the rest of the row or leave old text in it:
+  the variation selectors U+FE0E and U+FE0F (`♻️` shows as `♻`, `👍︎` as
+  `👍`), and in an emoji sequence joined with U+200D that the app counts wider
+  than its first emoji, all but that emoji (`🏳️‍🌈` shows as `🏳`, `❤️‍🔥` as
+  `❤`; `👨‍💻` stays whole). In a one-line field (a title, an author, a branch,
+  the URL) each run of tabs, line breaks and spaces becomes one space, with
+  none at either end.
 
 ### In the Claude pane
 

@@ -3,6 +3,8 @@
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use unicode_segmentation::UnicodeSegmentation;
+use unicode_width::UnicodeWidthStr;
 
 #[derive(Debug, Clone)]
 pub struct Worktree {
@@ -181,13 +183,16 @@ pub fn one_line(stderr: &str) -> String {
 }
 
 /// `text` without terminal escape sequences (a hook's colours, a title
-/// string, a DCS string up to its end) or other control characters; tabs become spaces and a line redrawn after a
-/// carriage return (a progress line) keeps only its last drawing. Bidi
-/// controls go too, as a terminal that honours them would reorder the
-/// rest of the row, and so does the emoji selector U+FE0F (`♻️` becomes
-/// `♻`): with it ratatui counts the emoji 2 cells wide but redraws the
-/// cell after it as well, which a terminal that draws it 2 wide then puts
-/// one cell too far right, shifting the rest of the row.
+/// string, a DCS string up to its end) or other control characters; tabs
+/// become spaces and a line redrawn after a carriage return (a progress
+/// line) keeps only its last drawing. Bidi controls go too, as a terminal
+/// that honours them would reorder the rest of the row. So does what
+/// ratatui and terminals measure differently, which would shift the rest
+/// of the row or leave cells of an earlier screen in it: the variation
+/// selectors U+FE0E and U+FE0F (`👍︎` becomes `👍`, `♻️` `♻`), and an emoji
+/// sequence joined with U+200D that ratatui counts wider than its first
+/// emoji, which is all some terminals draw of it (`🏳️‍🌈` becomes `🏳`,
+/// while `👨‍💻` stays).
 pub fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -230,7 +235,8 @@ pub fn plain(text: &str) -> String {
             }
             '\r' => redraw = true,
             c if c.is_control() && c != '\t' => {}
-            '\u{FE0F}'
+            '\u{FE0E}'
+            | '\u{FE0F}'
             | '\u{061C}'
             | '\u{200E}'
             | '\u{200F}'
@@ -244,7 +250,15 @@ pub fn plain(text: &str) -> String {
             }
         }
     }
-    out
+    if !out.contains('\u{200D}') {
+        return out;
+    }
+    out.graphemes(true)
+        .map(|g| match g.split_once('\u{200D}') {
+            Some((first, _)) if !first.is_empty() && g.width() != first.width() => first,
+            _ => g,
+        })
+        .collect()
 }
 
 /// Resolve any path inside a repository (or one of its worktrees) to the
@@ -543,14 +557,24 @@ mod tests {
         assert_eq!(plain("lockfile\r\r\n"), "lockfile\n");
         assert_eq!(plain("lockfile\r\x1b[0m\n"), "lockfile\n");
         assert_eq!(plain("10%\r\x1b[K100%\n"), "100%\n");
-        // Bidi controls and the emoji selector go; the text selector
-        // (U+FE0E) and joiners stay.
+        // Bidi controls and both variation selectors go; joiners stay.
+        assert_eq!(
+            plain("a\u{202E}RLO\u{202C} \u{2067}x\u{2069}\u{200F} ♻\u{FE0F} ✔\u{FE0E} 👍\u{FE0E}"),
+            "aRLO x ♻ ✔ 👍"
+        );
+        // An emoji joined into one ratatui counts wider than its first
+        // emoji keeps that first emoji; one it counts as wide stays whole,
+        // and so does a joiner outside an emoji sequence.
         assert_eq!(
             plain(
-                "a\u{202E}RLO\u{202C} \u{2067}x\u{2069}\u{200F} ♻\u{FE0F} ✔\u{FE0E} 👨\u{200D}👧"
+                "🏳\u{FE0F}\u{200D}🌈 ❤\u{FE0F}\u{200D}🔥 🧔\u{200D}♂\u{FE0F} \
+                 🤷\u{200D}♀\u{FE0F} 👁\u{FE0F}\u{200D}🗨\u{FE0F} 🏃\u{200D}➡\u{FE0F}"
             ),
-            "aRLO x ♻ ✔\u{FE0E} 👨\u{200D}👧"
+            "🏳 ❤ 🧔 🤷 👁 🏃"
         );
+        let kept = "👨\u{200D}👩\u{200D}👧\u{200D}👦 👨\u{200D}💻 🧑🏽\u{200D}🚀 a\u{200D}b 👋🏽 e\u{301} #\u{20E3}";
+        assert_eq!(plain(kept), kept);
+        assert_eq!(plain("#\u{FE0F}\u{20E3}"), "#\u{20E3}");
     }
     use crate::testutil::{TempDir, repo_with_worktrees};
     use std::time::{Duration, SystemTime};
