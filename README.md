@@ -100,7 +100,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `j`/`k`, ↑/↓           | move; the right side follows (Claude session, or details) |
 | `J`/`K`, `Tab`/`S-Tab` | next / previous repository                               |
 | `g`/`G`, Home/End      | first / last row                                         |
-| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter`, `l` and → open the selected PR/MR in the browser (macOS `open`; the status bar says so, or why it failed; on a header they say to select a PR/MR) |
+| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter`, `l` and → open the selected PR/MR in the browser (macOS `open`; the status bar says so, or why it failed; on a header they say to select a PR/MR, and with no repositories to add one) |
 | `Ctrl-\`               | focus the Claude pane (if the selection has a session)   |
 | `n`                    | new worktree from a prompt (in the selected repo); its Claude always starts in the pane (also in window mode), and takes focus unless you've moved on meanwhile (the PRs/MRs panel shown included: the status bar then says to press `1`) or have a popup open when it's ready |
 | `o`                    | open Claude in a new Ghostty window                      |
@@ -110,8 +110,8 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `a`                    | add a repository by path (`Tab` completes folder names)  |
 | `r`                    | refresh (on the PRs/MRs panel it re-reads PRs/MRs too; git is also re-read in the background when you leave the pane, when a Claude turn finishes, when a session exits, and when a remove popup opens or git refuses its removal; a remove popup whose worktree changes meanwhile says so and waits 0.4 s again before taking `y`/`f`. A worktree removed outside meat-proxy leaves the sidebar on the next read and its Claude is stopped; so is one moved with `git worktree move`, as Claude keeps its folder's old path: ⏎ starts a new one in the moved worktree) |
 | `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` | scroll the shown Claude session back / forward a page, or to the oldest line / back to the live screen (see [Scrolling](#scrolling)); on the PRs/MRs panel, the details, to their top / end |
-| `?`                    | help: the shown panel's keys first, then the other panel's, the pane's, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
-| `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created); in a popup or prompt `Ctrl-C` backs out, as `Esc` does |
+| `?`                    | help: the shown panel's keys first, then the others in the order Worktrees, Claude pane, PRs/MRs, then the icons and how confirmations work (on a narrow screen each key goes over its description); any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
+| `q`, `Ctrl-C`          | quit (asks first while Claude sessions run, a worktree is being created or a prompt draft is kept); in a popup or prompt `Ctrl-C` backs out, as `Esc` does |
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository, quit)
 name their keys on the popup's bottom border: `y` (or `f`, to discard changes
@@ -120,10 +120,16 @@ or commits on no branch; `q` again, to quit) confirms and any other key,
 says what was kept. For 0.4 seconds after a popup opens its confirming keys
 are ignored, so a `y` typed on to Claude right after an accidental `⌥X` or
 `⌥D` doesn't answer it; the popup then says the key came too soon, so press it
-again if you meant it. (On a popup only `f` confirms, `y` says why at once.) Git removes a worktree in the background: the popup
+again if you meant it. On a popup where only `f` confirms, `y` doesn't
+cancel: it says why. Git removes a worktree in the background: the popup
 shows a spinner until it's done, and shows git's reason if it refuses. Once
 it's removed, the selection moves to a neighbouring worktree of the same
-repository.
+repository. A popup sits above the status bar and grows downward when a key
+adds a line, so its question stays put. On a short screen it gives up the
+worktree's path, its blank lines and then that the branch is kept, never the
+question, what would be lost or what a key did; on a narrow one its keys are
+said shorter, and `esc cancel` stands for the other keys where `y` has no
+room.
 
 In the prompt and path inputs: the arrows, `Home` / `End` (or `Ctrl-A` /
 `Ctrl-E`) move the cursor and edits happen there, `Ctrl-U` clear, `Ctrl-W` /
@@ -134,7 +140,7 @@ newline (in terminals with the kitty keyboard protocol, like Ghostty), as does
 `Alt-Enter` (with Ghostty's `macos-option-as-alt`) or ending the line with `\`
 before pressing Enter. Pasting is safe (pasted newlines stay in the prompt),
 and a cancelled (`Esc` or `Ctrl-C`) or failed prompt is kept as a draft for
-the next `n`. Drafts live in memory only, so quitting loses them.
+the next `n`. Drafts live in memory only, so quitting with one asks first.
 
 ### The PRs/MRs panel
 
@@ -158,11 +164,14 @@ columns (a terminal under 23 columns wide).
   forge's `Draft:`-style prefix, and `⎇` when a worktree is on its branch
   (never for a PR from a fork, whose branch only shares a name). The panel
   has no Claude pane, so its sidebar is wider: two fifths of the terminal, up
-  to 60 columns.
+  to 60 columns, and what the details leave past 94 (about 90 columns of
+  text, as longer lines are hard to read). The `⎇` marks line up at the
+  rows' end.
 - **Reading.** PRs/MRs are read in the background when the panel is shown
   and on `r` there, never on a timer, each repository on its own so a slow
   one holds back no other. A first read shows a spinner and `reading…` under
-  the header; a later one keeps the old list, with a spinner after its count,
+  the header; a later one keeps the old list, with a spinner in place of its count
+  (a long name is cut to leave it room either way, so it doesn't jump),
   until the new one arrives. After `r` the status bar says `Reading PRs/MRs…`
   until all are in (a second `r` meanwhile included, and back once a message
   shown meanwhile fades), then `PRs/MRs read`, with `· 1 repository failed`
@@ -186,13 +195,18 @@ columns (a terminal under 23 columns wide).
   `none`, the `✗` failure line or the note the list has under it, after a
   spinner on a first read and followed by one on a later read. A value too long for its line beside its label goes under
   the label where it fits whole there; one too long for both is cut beside
-  the label, or under it where beside would give it under 16 columns;
-  `updated` leaves out the local time before it goes under or is cut.
+  the label, or under it where beside would give it under 16 columns
+  (a branch keeps ` → target` whole, cutting its source);
+  `updated` leaves out the local time before it goes under or is cut. A
+  word too long for a line, such as a long name or URL, is broken after a
+  `-`, `/` or the like where it can.
   Another PR/MR's details, and the scrolled one's when you come back to it,
   start at their top.
 - **Scrolling.** `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the wheel scroll
   the details; dim lines at their top and bottom say how many lines are above
-  and below, and a page down starts with the line the bottom one covered. A
+  and below, naming the key in bold, and a page down starts with the line the
+  bottom one covered. A note that would sit under a heading or a label
+  whose text it cuts covers that too, so none is left alone. A
   jump to a repository's header (`2`, `J`/`K`, `g`/`G`, adding the
   repository, a read), or a resize while it is selected, scrolls the list so
   that as many of its PRs/MRs as fit show under it.
@@ -395,7 +409,7 @@ can drive meat-proxy without leaving Claude:
 | `⌥D`                 | remove this worktree (asks first)                            |
 | `⌥A` / `⌥R`          | add a repository / refresh                                   |
 | `⌥?`                 | help                                                         |
-| `⌥Q`                 | quit (asks first while Claude sessions run)                  |
+| `⌥Q`                 | quit (asks first if it would stop or lose something)         |
 
 A popup opened from the pane (the prompt, help, a confirmation) gives the
 keyboard back to Claude when it closes. An `⌥` command typed while the help is

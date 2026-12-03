@@ -489,9 +489,9 @@ pub struct App {
     /// at the top, and the scroll is dropped once the selection leaves the
     /// row, so coming back to it starts at the top too.
     pr_scroll: (u16, Option<(PathBuf, Option<u64>)>),
-    /// The PRs/MRs details' page and how far they scroll at most; set by
-    /// the UI as it draws them.
-    pub pr_details_view: (u16, u16),
+    /// How the PRs/MRs details page and scroll; set by the UI as it draws
+    /// them.
+    pub pr_details_view: DetailsView,
     /// Text selected in the pane with the mouse.
     pub selection: Option<Selection>,
     /// How far down the help is scrolled, in rows.
@@ -583,7 +583,8 @@ impl App {
             match repo_root(&p) {
                 Ok(root) if !roots.contains(&root) => roots.push(root),
                 Ok(_) => {}
-                Err(e) if p != Path::new(".") => error = Some(e),
+                // On the status bar, without the input above: name it.
+                Err(e) if p != Path::new(".") => error = Some(format!("{e}: {}", tilde(&p))),
                 Err(_) => {}
             }
         }
@@ -642,7 +643,7 @@ impl App {
             rail_rect: None,
             details_rect: None,
             pr_scroll: (0, None),
-            pr_details_view: (0, 0),
+            pr_details_view: DetailsView::default(),
             selection: None,
             mouse_held: None,
             help_scroll: 0,
@@ -894,7 +895,7 @@ impl App {
     /// Scroll the PRs/MRs details by `lines` (down when positive), within
     /// what they hold as last drawn.
     fn scroll_pr_details(&mut self, lines: i32) {
-        let (_, max) = self.pr_details_view;
+        let max = self.pr_details_view.max;
         let to = (i32::from(self.pr_details_scroll()) + lines).clamp(0, i32::from(max));
         self.pr_scroll = (u16::try_from(to).unwrap_or(0), self.pr_selection());
     }
@@ -1396,7 +1397,9 @@ impl App {
     /// reports what goes wrong.
     fn open_selected_pr(&mut self) {
         let Some(PrRow::Pr(r, p)) = self.selected_pr_row() else {
-            if self.selected_pr_row().is_some() {
+            if self.repos.is_empty() {
+                self.info(NO_REPOS);
+            } else if self.selected_pr_row().is_some() {
                 self.instruct("Select a PR/MR to open it");
             }
             return;
@@ -2575,22 +2578,24 @@ impl App {
 
     /// Quit now if nothing would be lost, else ask.
     fn quit_request(&mut self) -> Action {
-        if self.quit_stakes() == (0, false) {
+        if self.quit_stakes().is_none() {
             return Action::Quit;
         }
         self.confirm(Mode::ConfirmQuit);
         Action::None
     }
 
-    /// What quitting would stop: how many Claude sessions are running,
-    /// and whether a worktree is being created.
-    pub fn quit_stakes(&self) -> (usize, bool) {
-        let running = self
-            .sessions
-            .values()
-            .filter(|s| !matches!(s.state, State::Exited(_)))
-            .count();
-        (running, self.is_creating())
+    /// What quitting would stop or lose.
+    pub fn quit_stakes(&self) -> Stakes {
+        Stakes {
+            running: self
+                .sessions
+                .values()
+                .filter(|s| !matches!(s.state, State::Exited(_)))
+                .count(),
+            creating: self.is_creating(),
+            draft: !self.draft.is_empty(),
+        }
     }
 
     /// Open a confirmation popup.
@@ -3202,10 +3207,10 @@ impl App {
             return Action::None;
         }
         if prs && is_scroll_key(&key, true) {
-            let page = i32::from(self.pr_details_view.0);
+            let view = self.pr_details_view;
             match key.code {
-                KeyCode::PageUp => self.scroll_pr_details(-page),
-                KeyCode::PageDown => self.scroll_pr_details(page),
+                KeyCode::PageUp => self.scroll_pr_details(-i32::from(view.page_up)),
+                KeyCode::PageDown => self.scroll_pr_details(i32::from(view.page_down)),
                 KeyCode::Home => self.scroll_pr_details(i32::MIN / 2),
                 _ => self.scroll_pr_details(i32::MAX / 2),
             }
@@ -3370,6 +3375,33 @@ fn is_visible(window_focused: bool, shown: Option<SessionId>, id: SessionId) -> 
     window_focused && shown == Some(id)
 }
 
+/// How the PRs/MRs details, as drawn, scroll: a page down and up (they
+/// differ where a scroll note covers a heading), and how far at most.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DetailsView {
+    pub page_down: u16,
+    pub page_up: u16,
+    pub max: u16,
+}
+
+/// What quitting would stop or lose (see `App::quit_stakes`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stakes {
+    /// Claude sessions running.
+    pub running: usize,
+    /// A worktree is being created.
+    pub creating: bool,
+    /// A prompt is kept as a draft, which lives in memory only.
+    pub draft: bool,
+}
+
+impl Stakes {
+    /// Nothing would be lost.
+    pub fn is_none(self) -> bool {
+        self.running == 0 && !self.creating && !self.draft
+    }
+}
+
 /// `n` and `noun`, plural when `n` isn't 1: "1 file", "3 files",
 /// "2 repositories" (a `y` after a consonant), "2 days".
 pub fn count(n: usize, noun: &str) -> String {
@@ -3395,29 +3427,31 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// `git::repo_root` with a plain-language error for paths that aren't repos.
+/// `git::repo_root` with a plain-language error for paths that aren't
+/// repos. It doesn't repeat the path, which the add-repository input shows
+/// right above it.
 fn repo_root(path: &Path) -> Result<PathBuf, String> {
     // Asked without a trailing slash, so a file reads as one.
     let bare = Path::new(path.to_str().map_or(path.as_os_str(), |p| {
         std::ffi::OsStr::new(p.trim_end_matches('/'))
     }));
     match std::fs::metadata(path) {
-        Ok(m) if !m.is_dir() => return Err(format!("Not a folder: {}", tilde(path))),
+        Ok(m) if !m.is_dir() => return Err("Not a folder".into()),
         Ok(_) => {}
-        Err(_) if bare.is_file() => return Err(format!("Not a folder: {}", tilde(path))),
+        Err(_) if bare.is_file() => return Err("Not a folder".into()),
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
-            return Err(format!("Can't read {}: permission denied", tilde(path)));
+            return Err("Can't read it: permission denied".into());
         }
-        Err(_) => return Err(format!("No such folder: {}", tilde(path))),
+        Err(_) => return Err("No such folder".into()),
     }
     // A folder we may not enter: git can't tell if it's a repository.
     if std::fs::read_dir(path).is_err() {
-        return Err(format!("Can't read {}: permission denied", tilde(path)));
+        return Err("Can't read it: permission denied".into());
     }
     git::repo_root(path).map_err(|e| {
         let msg = format!("{e:#}");
         if msg.contains("not a git repository") || msg.contains("cannot change to") {
-            format!("Not a git repository: {}", tilde(path))
+            "Not a git repository".into()
         } else {
             msg
         }
@@ -3701,7 +3735,7 @@ mod tests {
         assert_eq!(input(&app), "/nonexistent/x", "path input stays one line");
         assert!(matches!(
             &app.mode,
-            Mode::AddRepo { error: Some(e), .. } if e == "No such folder: /nonexistent/x"
+            Mode::AddRepo { error: Some(e), .. } if e == "No such folder"
         ));
     }
 
@@ -3710,20 +3744,16 @@ mod tests {
         let tmp = TempDir::new("addpath");
         let file = tmp.path().join("f");
         std::fs::write(&file, "x").unwrap();
-        let shown = tilde(&file);
-        assert_eq!(repo_root(&file), Err(format!("Not a folder: {shown}")));
+        assert_eq!(repo_root(&file), Err("Not a folder".into()));
         let slashed = PathBuf::from(format!("{}/", file.display()));
-        assert_eq!(repo_root(&slashed), Err(format!("Not a folder: {shown}/")));
+        assert_eq!(repo_root(&slashed), Err("Not a folder".into()));
         let shut = tmp.path().join("shut");
         std::fs::create_dir(&shut).unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o000)).unwrap();
         let result = repo_root(&shut);
         std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(
-            result,
-            Err(format!("Can't read {}: permission denied", tilde(&shut)))
-        );
+        assert_eq!(result, Err("Can't read it: permission denied".into()));
     }
 
     #[test]
@@ -3967,7 +3997,7 @@ mod tests {
             add_fake(&mut app, &wt_a());
             assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::None));
             assert!(matches!(app.mode, Mode::ConfirmQuit));
-            assert_eq!(app.quit_stakes(), (1, false));
+            assert_eq!(app.quit_stakes().running, 1);
             assert!(matches!(app.on_key(confirm), Action::Quit));
         }
         let mut app = pane_app();
@@ -4004,6 +4034,34 @@ mod tests {
         app.on_key(key(KeyCode::Esc));
         assert_eq!(app.status.text, "");
         assert_eq!(app.draft, "");
+    }
+
+    #[test]
+    fn quitting_asks_before_losing_a_draft() {
+        let mut app = app();
+        app.on_key(key(KeyCode::Char('n')));
+        app.on_key(key(KeyCode::Char('x')));
+        app.on_key(key(KeyCode::Esc));
+        assert_eq!(app.draft, "x");
+        assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::None));
+        assert!(matches!(app.mode, Mode::ConfirmQuit));
+        assert!(app.quit_stakes().draft);
+        assert!(!app.quit_stakes().is_none());
+        // Without one, it quits at once.
+        app.on_key(key(KeyCode::Esc));
+        app.draft.clear();
+        assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::Quit));
+    }
+
+    #[test]
+    fn enter_on_an_empty_prs_panel_says_to_add_a_repository() {
+        let mut app = App::with_repos(vec![]);
+        app.set_panel(Panel::Prs);
+        for code in [KeyCode::Enter, KeyCode::Char('l'), KeyCode::Right] {
+            app.info("");
+            app.on_key(key(code));
+            assert_eq!(app.status.text, NO_REPOS, "{code:?}");
+        }
     }
 
     #[test]
@@ -5387,7 +5445,11 @@ mod tests {
         );
         app.pr_list.select(Some(1));
         // As drawn: a page of 5 lines, 20 more to scroll.
-        app.pr_details_view = (5, 20);
+        app.pr_details_view = DetailsView {
+            page_down: 5,
+            page_up: 5,
+            max: 20,
+        };
         let press = |app: &mut App, code| {
             app.handle(AppEvent::Term(Event::Key(key(code)))).unwrap();
         };
