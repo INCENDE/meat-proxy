@@ -180,8 +180,8 @@ pub fn one_line(stderr: &str) -> String {
     out
 }
 
-/// `text` without terminal escape sequences (a hook's colours) or other
-/// control characters; tabs become spaces and a line redrawn after a
+/// `text` without terminal escape sequences (a hook's colours, a title
+/// string, a DCS string up to its end) or other control characters; tabs become spaces and a line redrawn after a
 /// carriage return (a progress line) keeps only its last drawing. Bidi
 /// controls go too, as a terminal that honours them would reorder the
 /// rest of the row, and so does the emoji selector U+FE0F (`♻️` becomes
@@ -205,14 +205,23 @@ pub fn plain(text: &str) -> String {
                         }
                     }
                 }
-                // OSC: up to BEL or ST.
-                Some(']') => {
+                // A string (OSC, DCS, SOS, PM, APC): up to BEL or ST.
+                Some(']' | 'P' | 'X' | '^' | '_') => {
                     while let Some(c) = chars.next() {
                         if c == '\x07' || (c == '\x1b' && chars.next_if_eq(&'\\').is_some()) {
                             break;
                         }
                     }
                 }
+                // Intermediates up to a final byte (`ESC ( B`).
+                Some(' '..='/') => {
+                    for c in chars.by_ref() {
+                        if ('0'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                // Any other: that one character (`ESC 7`).
                 _ => {}
             },
             '\n' => {
@@ -524,6 +533,12 @@ mod tests {
             "red ok\n100%\nwarning: x\n"
         );
         assert_eq!(plain("\x1b]0;title\x07done"), "done");
+        // DCS, APC and the like up to their ST; a two-character escape and
+        // one with an intermediate.
+        assert_eq!(
+            plain("a\x1bP1;2q\x1b\\b\x1b_apc\x1b\\c\x1b^pm\x07d\x1b(Be\x1b7f"),
+            "abcdef"
+        );
         // A carriage return with nothing drawn after it keeps the line.
         assert_eq!(plain("lockfile\r\r\n"), "lockfile\n");
         assert_eq!(plain("lockfile\r\x1b[0m\n"), "lockfile\n");

@@ -83,8 +83,8 @@ impl Forge {
 pub struct PullRequest {
     /// GitHub's number, GitLab's iid.
     pub number: u64,
-    /// This and the other texts but `source` and `url` are one plain line
-    /// (`plain_line`), as drawn.
+    /// This and the other texts but `source` and `description` are one
+    /// plain line (`plain_line`), as drawn.
     pub title: String,
     pub draft: bool,
     pub author: String,
@@ -466,8 +466,8 @@ impl GhPr {
             }),
             target: plain_line(&self.base_ref_name),
             review: self.review_decision.as_deref().and_then(review_words),
-            updated: self.updated_at,
-            url: self.url,
+            updated: plain_line(&self.updated_at),
+            url: plain_line(&self.url),
             description: plain_text(&self.body.unwrap_or_default()),
             forge: Forge::GitHub,
         }
@@ -508,8 +508,8 @@ impl GlabMr {
             fork: (self.source_project_id != self.target_project_id).then(String::new),
             target: plain_line(&self.target_branch),
             review: self.detailed_merge_status.as_deref().and_then(merge_words),
-            updated: self.updated_at,
-            url: self.web_url,
+            updated: plain_line(&self.updated_at),
+            url: plain_line(&self.web_url),
             description: plain_text(&self.description.unwrap_or_default()),
             forge: Forge::GitLab,
         }
@@ -523,7 +523,7 @@ fn review_words(decision: &str) -> Option<String> {
         "APPROVED" => "approved".into(),
         "REVIEW_REQUIRED" => "review required".into(),
         "CHANGES_REQUESTED" => "changes requested".into(),
-        other => other.to_lowercase().replace('_', " "),
+        other => plain_line(&other.to_lowercase().replace('_', " ")),
     })
 }
 
@@ -546,24 +546,37 @@ fn merge_words(status: &str) -> Option<String> {
         "need_rebase" => "needs a rebase".into(),
         "merge_request_blocked" => "blocked by another MR".into(),
         "status_checks_must_pass" => "status checks must pass".into(),
-        other => other.replace('_', " "),
+        other => plain_line(&other.replace('_', " ")),
     })
 }
 
-/// A description as plain text: tabs as four spaces, so indented text
-/// keeps its indent, then escape sequences and control characters dropped
-/// (`git::plain`).
+/// A description as plain text: line breaks as `\n` (`one_break`), tabs
+/// as four spaces, so indented text keeps its indent, then escape
+/// sequences and control characters dropped (`git::plain`).
 fn plain_text(text: &str) -> String {
-    git::plain(&text.replace('\t', "    "))
+    git::plain(&one_break(text).replace('\t', "    "))
 }
 
-/// A one-line field (a title, a login, a branch) as plain text: tabs and
-/// line breaks each one space, so words don't run together, then as
-/// `git::plain` cleans it. Every text the forge gives goes through this or
-/// `plain_text` on its way in, so nothing drawn holds what a terminal
-/// would draw otherwise than ratatui counts it.
+/// A one-line field (a title, a login, a branch, a URL) as plain text:
+/// cleaned as `git::plain` does, then each run of whitespace (a tab, a
+/// line break, a space left where an escape was) one space, with none at
+/// either end, so words neither run together nor drift apart. Every text
+/// the forge gives goes through this or `plain_text` on its way in, so
+/// nothing drawn holds what a terminal would draw otherwise than ratatui
+/// counts it.
 fn plain_line(text: &str) -> String {
-    git::plain(&text.replace(['\t', '\n', '\r'], " "))
+    git::plain(&one_break(text))
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// `text` with each line break as `\n`: CRLF as one, and a lone CR (which
+/// `git::plain` would take for a redrawn line) and the Unicode line and
+/// paragraph separators (U+2028, U+2029, U+0085) as one each.
+fn one_break(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace(['\r', '\u{2028}', '\u{2029}', '\u{85}'], "\n")
 }
 
 #[cfg(test)]
@@ -711,6 +724,29 @@ mod tests {
         assert!(pr.source.contains('\t'));
         // A description keeps its lines and indents.
         assert_eq!(pr.description, "Tab    here and\naRLO ♻ red");
+    }
+
+    #[test]
+    fn forge_line_breaks_spaces_and_strings_are_cleaned() {
+        // CRLF, a lone CR, U+2028, leading and doubled spaces around a
+        // bidi control, a DCS and an APC string, and colours in the URL.
+        let odd = r#"\u202e\u202e   lead\r\nbreak\u2028sep\rcr  \u001bP1;2q\u001b\\ dcs\u001b_x\u001b\\ end  "#;
+        let json = format!(
+            r#"[{{"number":1,"title":"{odd}","author":{{"login":"{odd}"}},
+               "headRefName":"b","baseRefName":"{odd}",
+               "updatedAt":"2026-12-02T14:43:59Z\u001b[0m",
+               "url":"https://x/pull/1\u001b[31m",
+               "body":"a\r\nb\u2028c\r\n\tindent \u001bPq\u001b\\x"}}]"#
+        );
+        let pr = parse(Forge::GitHub, json.as_bytes()).unwrap().remove(0);
+        let line = "lead break sep cr dcs end";
+        assert_eq!(pr.title, line);
+        assert_eq!(pr.author, line);
+        assert_eq!(pr.target, line);
+        assert_eq!(pr.url, "https://x/pull/1");
+        assert_eq!(pr.updated, "2026-12-02T14:43:59Z");
+        // A description keeps one line per break and its indent.
+        assert_eq!(pr.description, "a\nb\nc\n    indent x");
     }
 
     #[test]

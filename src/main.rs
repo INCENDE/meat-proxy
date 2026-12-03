@@ -100,7 +100,9 @@ fn main() -> Result<()> {
              Repos are remembered in ~/.config/meat-proxy/repos.\n\n\
              Claude runs in the right pane, one session per worktree. Ctrl-\\ moves\n\
              the keyboard between the sidebar and Claude; ? lists the keys and icons.\n\
-             The rail left of the sidebar picks its panel: 1 Worktrees, 2 PRs/MRs;\n\
+             The rail left of the sidebar picks its panel: 1 Worktrees, 2 PRs/MRs\n\
+             (on PRs/MRs, a mark beside the Worktrees icon says a hidden Claude\n\
+             needs you: !, or finished a turn: ✓ ✗);\n\
              Enter on a PR/MR opens it in the browser, the wheel over the list moves\n\
              through it, and PgUp/PgDn and the wheel over its details scroll them.\n\n\
              Env:\n  \

@@ -125,7 +125,7 @@ pub fn fits(r: &Rect) -> bool {
 pub fn draw(f: &mut Frame, app: &mut App) {
     let areas = layout(f.area(), app.panel);
     if let Some(rail) = areas.rail {
-        draw_rail(f, app.panel, rail);
+        draw_rail(f, app, rail);
     }
     match app.panel {
         Panel::Worktrees => draw_sidebar(f, app, areas.sidebar),
@@ -452,6 +452,10 @@ const PANE_KEYS: &[(&str, &str)] = &[
 /// so none of it rests on colour.
 const LEGEND: &[(&str, &str)] = &[
     ("≡  ⇄", "rail: Worktrees · PRs/MRs (▌ = shown)"),
+    (
+        "!≡  ✗≡  ✓≡",
+        "on PRs/MRs: a Claude needs you · error · done",
+    ),
     ("● ○  ◆ ◇", "changes · clean (◆ ◇: main worktree)"),
     ("⊘  ✗", "folder missing · error"),
     ("✎  ⎇", "PR/MR: draft · a worktree is on its branch"),
@@ -547,7 +551,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
     app.help_scroll = app.help_scroll.min(max);
     let hint = if max > 0 { HELP_SCROLL_HINT } else { HELP_HINT };
     let area = centered(screen, width, height);
-    f.render_widget(Clear, area);
+    clear_popup(f, area);
     let block = popup_block(" Help ", hint, area.width).padding(Padding::horizontal(1));
     f.render_widget(text.scroll((app.help_scroll, 0)).block(block), area);
     if max > 0 {
@@ -749,8 +753,10 @@ fn draw_list(
 }
 
 /// The rail: one icon per panel, the active one marked by `▌` beside it
-/// and drawn reversed and bold, so it is told apart without colour.
-fn draw_rail(f: &mut Frame, active: Panel, area: Rect) {
+/// and drawn reversed and bold, so it is told apart without colour. While
+/// the PRs/MRs panel hides the sessions, the Worktrees icon has their news
+/// beside it (`rail_news`).
+fn draw_rail(f: &mut Frame, app: &App, area: Rect) {
     let block = Block::new()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -761,7 +767,7 @@ fn draw_rail(f: &mut Frame, active: Panel, area: Rect) {
         .iter()
         .map(|&panel| {
             let icon = rail_icon(panel);
-            if panel == active {
+            if panel == app.panel {
                 Line::from(vec![
                     Span::styled(SELECTED, Style::new().bold()),
                     Span::styled(
@@ -770,11 +776,31 @@ fn draw_rail(f: &mut Frame, active: Panel, area: Rect) {
                     ),
                 ])
             } else {
-                Line::from(vec![Span::raw(" "), Span::styled(icon, Style::new().dim())])
+                let news = (panel == Panel::Worktrees)
+                    .then(|| rail_news(app))
+                    .flatten();
+                Line::from(vec![
+                    news.unwrap_or_else(|| Span::raw(" ")),
+                    Span::styled(icon, Style::new().dim()),
+                ])
             }
         })
         .collect();
     f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The sessions' news, as the Worktrees panel's badges give it: `!` when
+/// one needs you, else `✗` or `✓` when one's turn ended (with an error or
+/// done) and hasn't been looked at; `None` when there is none.
+fn rail_news(app: &App) -> Option<Span<'static>> {
+    const NEWS: [&str; 3] = ["!", "✗", "✓"];
+    app.sessions
+        .values()
+        .filter(|s| s.is_running())
+        .map(|s| badge(app, s))
+        .filter_map(|b| Some((NEWS.iter().position(|&g| b.content == g)?, b)))
+        .min_by_key(|(rank, _)| *rank)
+        .map(|(_, b)| b)
 }
 
 /// The PRs/MRs panel: a header per tracked repository, its note when it
@@ -1563,10 +1589,10 @@ const VALUE_INDENT: &str = "  ";
 
 /// A field of the PRs/MRs details within `room` columns: `name`'s label
 /// and the first of `values` (ways to say it, longest first) that fits
-/// whole beside it. Where none does, the last is cut by `cut` beside the
-/// label, or, where that would leave it under `MIN_VALUE` columns, goes on
-/// a line of its own under the label: the first that fits there, else the
-/// last cut.
+/// whole beside it, else the first that fits whole on a line of its own
+/// under the label. Where none does, the last is cut by `cut` beside the
+/// label, or under it where beside would leave it under `MIN_VALUE`
+/// columns.
 fn field_lines(
     name: &'static str,
     values: &[String],
@@ -1576,17 +1602,23 @@ fn field_lines(
     let fitting = |room| values.iter().find(|v| v.width() <= room).cloned();
     let last = values.last().map_or("", String::as_str);
     let beside = room.saturating_sub(LABEL);
-    if let Some(value) =
-        fitting(beside).or_else(|| (beside >= MIN_VALUE).then(|| cut(last, beside)))
-    {
-        return vec![Line::from(vec![label(name), Span::raw(value)])];
-    }
     let under = room.saturating_sub(VALUE_INDENT.width());
-    let value = fitting(under).unwrap_or_else(|| cut(last, under));
-    vec![
-        Line::from(name.dim()),
-        Line::from(vec![Span::raw(VALUE_INDENT), Span::raw(value)]),
-    ]
+    let beside_line = |value| vec![Line::from(vec![label(name), Span::raw(value)])];
+    let under_lines = |value| {
+        vec![
+            Line::from(name.dim()),
+            Line::from(vec![Span::raw(VALUE_INDENT), Span::raw(value)]),
+        ]
+    };
+    if let Some(value) = fitting(beside) {
+        beside_line(value)
+    } else if let Some(value) = fitting(under) {
+        under_lines(value)
+    } else if beside >= MIN_VALUE {
+        beside_line(cut(last, beside))
+    } else {
+        under_lines(cut(last, under))
+    }
 }
 
 /// Where the text of a markdown list item starts (after `- `, `* `, `+ `
@@ -1987,9 +2019,27 @@ fn draw_popup(f: &mut Frame, title: &str, mut lines: Vec<Line>, hint: &[(&str, &
     let text = Paragraph::new(lines).wrap(Wrap { trim: false });
     let height = text.line_count(width.saturating_sub(POPUP_CHROME)) as u16 + 2;
     let area = centered(f.area(), width, height);
-    f.render_widget(Clear, area);
+    clear_popup(f, area);
     let block = popup_block(title, hint, area.width).padding(Padding::horizontal(1));
     f.render_widget(text.block(block), area);
+}
+
+/// Clear `area` for a popup, and blank a wide character just left of it
+/// whose second half is the popup's first column: the terminal would draw
+/// it over the popup's left border, which ratatui then never sends, as it
+/// skips the cell after a wide one.
+fn clear_popup(f: &mut Frame, area: Rect) {
+    f.render_widget(Clear, area);
+    let Some(x) = area.x.checked_sub(1) else {
+        return;
+    };
+    let buf = f.buffer_mut();
+    for y in area.top()..area.bottom() {
+        let cell = &mut buf[(x, y)];
+        if cell.symbol().width() > 1 {
+            cell.set_symbol(" ");
+        }
+    }
 }
 
 /// An input's width, wider than `popup_width`: inputs don't fit their
@@ -2084,7 +2134,7 @@ fn draw_input(
     let height = (text_height + below_height + 4).clamp(min_height, max_height);
 
     let area = centered(screen, width, height);
-    f.render_widget(Clear, area);
+    clear_popup(f, area);
     let block = popup_block(title, hint, area.width).padding(Padding::horizontal(1));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -2251,6 +2301,53 @@ mod tests {
                 .contains(Modifier::REVERSED | Modifier::BOLD)
         );
         assert!(!buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn on_the_prs_panel_the_worktrees_icon_has_the_sessions_news() {
+        let mut app = app_with_session(b"");
+        let rail = |app: &mut App| -> Vec<String> {
+            render(app, 100, 12)
+                .iter()
+                .take(3)
+                .map(|row| row.chars().take(4).collect())
+                .collect()
+        };
+        let set = |app: &mut App, f: &dyn Fn(&mut PaneSession)| {
+            f(app.sessions.get_mut(Path::new(WT)).unwrap());
+        };
+        app.panel = Panel::Prs;
+        // Nothing new: no mark.
+        assert_eq!(rail(&mut app), ["╭──╮", "│ ≡│", "│▌⇄│"]);
+        // Its turn ended unseen, done or with an error, as its badge says.
+        set(&mut app, &|s| {
+            s.last_turn = Some(Outcome::Done);
+            s.unseen = true;
+        });
+        assert_eq!(rail(&mut app), ["╭──╮", "│✓≡│", "│▌⇄│"]);
+        set(&mut app, &|s| s.last_turn = Some(Outcome::Error));
+        assert_eq!(rail(&mut app), ["╭──╮", "│✗≡│", "│▌⇄│"]);
+        // Needs you: `!`, over any other's news, in its badge's style.
+        let (mut other, _rx) = PaneSession::fake(2, PathBuf::from("/nonexistent/repo"));
+        other.last_turn = Some(Outcome::Done);
+        other.unseen = true;
+        app.sessions
+            .insert(PathBuf::from("/nonexistent/repo"), other);
+        set(&mut app, &|s| s.activity = Activity::Waiting);
+        assert_eq!(rail(&mut app), ["╭──╮", "│!≡│", "│▌⇄│"]);
+        let mut t = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let cell = &t.backend().buffer()[(1, 1)];
+        assert_eq!((cell.symbol(), cell.fg), ("!", Color::Yellow));
+        assert!(cell.modifier.contains(Modifier::BOLD));
+        // Working: not news yet.
+        set(&mut app, &|s| s.activity = Activity::Busy);
+        app.sessions.remove(Path::new("/nonexistent/repo"));
+        assert_eq!(rail(&mut app), ["╭──╮", "│ ≡│", "│▌⇄│"]);
+        // The Worktrees panel's rail is as ever: the badges are on its rows.
+        set(&mut app, &|s| s.activity = Activity::Waiting);
+        app.panel = Panel::Worktrees;
+        assert_eq!(rail(&mut app), ["╭──╮", "│▌≡│", "│ ⇄│"]);
     }
 
     #[test]
@@ -3083,16 +3180,36 @@ mod tests {
         );
         let lines = pr_details(&mut app);
         assert!(ago(&lines).ends_with(')'), "whole where it fits: {lines:?}");
-        // A value too long for its line is cut beside the label from 16
-        // columns there (54 wide), else goes under it.
+        // A value too long beside the label goes whole under it where it
+        // fits there (54 wide: 16 columns beside, 24 under), rather than
+        // cut beside it.
+        let branch = |lines: &[String]| {
+            let at = lines.iter().position(|l| l.starts_with("branch")).unwrap();
+            lines[at..at + 2].to_vec()
+        };
+        for w in [53, 54, 60] {
+            let lines = pr_details_at(&mut app, w, 30);
+            assert_eq!(
+                branch(&lines),
+                ["branch", "  feature/branch-1 → main"],
+                "{w}: {lines:?}"
+            );
+            assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
+        }
+        // One too long for both is cut beside the label from 16 columns
+        // there (54 wide), else under it.
+        let long = "feature/a-much-longer-branch-name";
+        if let Some(RepoPrs::Prs { prs, .. }) = app.prs.values_mut().next() {
+            prs[0].source = long.into();
+        }
         let lines = pr_details_at(&mut app, 54, 30);
         assert!(
-            lines.iter().any(|l| l.starts_with("branch    feature/")),
+            branch(&lines)[0].starts_with("branch    feature/a-"),
             "{lines:?}"
         );
         let lines = pr_details_at(&mut app, 53, 30);
-        assert!(lines.iter().any(|l| l == "branch"), "{lines:?}");
-        assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
+        assert_eq!(branch(&lines)[0], "branch", "{lines:?}");
+        assert!(branch(&lines)[1].starts_with("  feature/a-"), "{lines:?}");
     }
 
     #[test]
@@ -3483,6 +3600,58 @@ mod tests {
             row.contains('…'),
             "long name is cut, not the badge: {row:?}"
         );
+    }
+
+    #[test]
+    fn a_popup_keeps_its_left_border_over_wide_characters() {
+        // CJK titles under the help popup, one shifted by a column, so on
+        // one row or the other a character's second half is the column of
+        // the popup's left border.
+        let mut app = app_with_session(b"");
+        let title = "中文".repeat(30);
+        app.prs.insert(
+            PathBuf::from("/nonexistent/repo"),
+            listed(
+                (0..20)
+                    .map(|i| {
+                        let t = if i % 2 == 0 {
+                            title.clone()
+                        } else {
+                            format!("x{title}")
+                        };
+                        pull(i, &t, "b", false, Forge::GitHub)
+                    })
+                    .collect(),
+            ),
+        );
+        app.rebuild_rows();
+        app.panel = Panel::Prs;
+        app.mode = Mode::Help;
+        for w in [100, 101, 120] {
+            let mut t = Terminal::new(TestBackend::new(w, 30)).unwrap();
+            t.draw(|f| draw(f, &mut app)).unwrap();
+            let buf = t.backend().buffer();
+            // As a terminal shows a full draw: cells under a wide one
+            // left out.
+            let shown = terminal_after(&Buffer::empty(buf.area), buf);
+            let top = (0..buf.area.height)
+                .find(|&y| shown[usize::from(y)].contains("╭ Help"))
+                .unwrap();
+            let left = (0..w).find(|&x| buf[(x, top)].symbol() == "╭").unwrap();
+            let bottom = (top..buf.area.height)
+                .find(|&y| buf[(left, y)].symbol() == "╰")
+                .unwrap();
+            for y in top + 1..bottom {
+                let row = &shown[usize::from(y)];
+                let mut at = 0;
+                let border = row.chars().find(|&c| {
+                    let here = at;
+                    at += c.to_string().width();
+                    here >= usize::from(left)
+                });
+                assert_eq!(border, Some('│'), "{w} wide, row {y}: {row}");
+            }
+        }
     }
 
     #[test]

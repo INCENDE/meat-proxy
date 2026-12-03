@@ -339,9 +339,12 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// What keys that need a repository say when there's none.
 const NO_REPOS: &str = "Add a repository first: press a";
 
-/// What a Worktrees key says on the PRs/MRs panel, after the key: gone
-/// once the Worktrees panel is shown.
-const PRESS_1: &str = "is a Worktrees key: press 1";
+/// What a Worktrees key says on the PRs/MRs panel, after the key.
+const WORKTREES_KEY: &str = "is a Worktrees key: press 1";
+
+/// The end of a message that says to show the Worktrees panel (as
+/// `WORKTREES_KEY` does): such a message goes once that panel is shown.
+const PRESS_1: &str = "press 1";
 
 /// The status while `r` on the PRs/MRs panel reads them, kept up for as
 /// long as they're read, a round asked for meanwhile included, and back
@@ -2379,12 +2382,20 @@ impl App {
                 } else {
                     format!("Claude started in {name}")
                 };
+                // Claude takes the keyboard only where its pane shows.
+                let prs = self.panel == Panel::Prs;
                 match done.warning {
                     // Not about the session, which starting it would clear.
                     Some(warning) => self.error(format!(
                         "{done_msg}, but git (or its hook) failed: {warning}"
                     )),
+                    None if unmoved && prs => {
+                        self.info(format!("{done_msg} · Claude started: {PRESS_1}"))
+                    }
                     None if unmoved => self.info(done_msg),
+                    None if prs => {
+                        self.info(format!("{done_msg} · press 1, select it and press ⏎"))
+                    }
                     None => self.info(format!("{done_msg} · select it and press ⏎")),
                 }
                 Action::StartPane {
@@ -3135,6 +3146,7 @@ impl App {
         if self.focus_key.matches(&key) {
             if prs {
                 // The PRs/MRs panel has no pane to focus.
+                self.info(format!("{} {WORKTREES_KEY}", self.focus_key.label()));
             } else if self.shown_session().is_some() {
                 self.set_focus(Focus::Pane);
             } else if self.repos.is_empty() {
@@ -3175,7 +3187,7 @@ impl App {
         if prs {
             match key.code {
                 KeyCode::Char(c @ ('w' | 'n' | 'x' | 'd' | 'o')) => {
-                    self.info(format!("{c} {PRESS_1}"));
+                    self.info(format!("{c} {WORKTREES_KEY}"));
                     return Action::None;
                 }
                 KeyCode::Char('h' | 'l') => return Action::None,
@@ -4317,6 +4329,36 @@ mod tests {
         assert_eq!(app.list.selected(), Some(2));
     }
 
+    #[test]
+    fn creation_on_the_prs_panel_says_claude_started_and_where() {
+        const NEW: &str = "/nonexistent/repo.worktrees/new";
+        // Moved to the PRs/MRs panel while git worked: Claude starts with
+        // no pane to show it, so the message says where it is.
+        let mut app = pane_app();
+        app.list.select(Some(0));
+        app.mark_create_origin();
+        app.panel = Panel::Prs;
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { .. }));
+        assert_eq!(app.status.text, "Created new · Claude started: press 1");
+        // Followed: it goes.
+        app.set_panel(Panel::Worktrees);
+        assert_eq!(app.status.text, "");
+
+        // With the selection moved too.
+        let mut app = pane_app();
+        app.list.select(Some(0));
+        app.mark_create_origin();
+        app.list.select(Some(3));
+        app.panel = Panel::Prs;
+        finish_creation(&mut app, NEW);
+        assert!(matches!(app.poll(), Action::StartPane { focus: false, .. }));
+        assert_eq!(
+            app.status.text,
+            "Claude started in new · press 1, select it and press ⏎"
+        );
+    }
+
     fn type_prompt(app: &mut App, text: &str) {
         for c in text.chars() {
             app.on_key(key(KeyCode::Char(c)));
@@ -4991,6 +5033,13 @@ mod tests {
             assert_eq!(app.status.text, format!("{c} is a Worktrees key: press 1"));
             assert!(matches!(app.mode, Mode::Normal), "{c}");
         }
+        // The focus key too, named as it is set.
+        app.on_key(ctrl('\\'));
+        assert_eq!(app.status.text, "⌃\\ is a Worktrees key: press 1");
+        app.focus_key = FocusKey::F(5);
+        app.on_key(key(KeyCode::F(5)));
+        assert_eq!(app.status.text, "F5 is a Worktrees key: press 1");
+        assert_eq!((app.panel, app.focus), (Panel::Prs, Focus::Sidebar));
     }
 
     #[test]
@@ -6206,7 +6255,7 @@ mod tests {
         app.events = mpsc::channel().0;
         app.on_key(key(KeyCode::Char('r')));
         app.on_key(key(KeyCode::Char('n')));
-        let hint = format!("n {PRESS_1}");
+        let hint = format!("n {WORKTREES_KEY}");
         let now = Instant::now();
         assert_eq!(app.shown_status(now), Some((hint.as_str(), false)));
         // Once the hint fades, the read is what the bar says again.

@@ -19,7 +19,10 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
 - **Sidebar grouped by git repository**, listing every worktree of each repo.
 - **A rail of panels** left of the sidebar: one icon per panel, `≡` for
   Worktrees (the panel above) and `⇄` for PRs/MRs, the shown one marked with
-  `▌` and drawn reversed, so it doesn't rest on colour. `1` and `2` in the
+  `▌` and drawn reversed, so it doesn't rest on colour. While the PRs/MRs
+  panel is shown, the `≡` icon has the hidden sessions' news beside it, as
+  their badges give it: `!` when one needs you, else `✗` or `✓` when one's
+  turn ended (with an error or done) and you haven't looked at it yet. `1` and `2` in the
   sidebar, or a click on an icon, switch the panel; the Worktrees panel
   behaves as ever while it's shown, and its selection is kept while the other
   is. The PRs/MRs panel lists the open GitHub PRs (read with `gh`) and GitLab
@@ -31,7 +34,8 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   only shares a name). Text from the forge is shown as plain text: escape
   sequences, bidi controls and the emoji selector U+FE0F (so `♻️` shows as the
   one-cell `♻`, which keeps every terminal's columns in step) are dropped, and
-  a title's tabs and line breaks become spaces. The panel has no Claude pane, so its sidebar is wider:
+  in a one-line field (a title, an author, a branch, the URL) each run of
+  tabs, line breaks and spaces becomes one space, with none at either end. The panel has no Claude pane, so its sidebar is wider:
   two fifths of the terminal, up to 60 columns. The
   forge is picked by the host of the repo's `origin` (a host naming `github` or
   `gitlab`; GitHub Enterprise or GitLab hosts without those words show the
@@ -57,10 +61,10 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   (`3 h ago`, then the local time), URL (cut in the middle when long, so its
   end shows) and description) or, on a repository header, its name (wrapped
   when long, as a title is), its count, its failure line or the note the list
-  has under it. A field's value too long for its line goes under its label on
-  narrow details (where it would get under 16 columns beside the label), and
-  is cut beside it on wider ones; `updated` leaves out the local time rather
-  than cut it. `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
+  has under it. A field's value too long for its line beside its label goes
+  under the label where it fits whole there; one too long for both is cut
+  beside the label, or under it where beside would give it under 16 columns;
+  `updated` leaves out the local time rather than go under or be cut. `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
   wheel scroll it, and dim lines at its top and bottom say how many lines are
   above and below; a page down starts with the line the bottom one covered.
   Another PR/MR's details start at their top, as do the scrolled one's when
@@ -73,15 +77,15 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   first).
   On a short screen the key hints under it make way for the details (they are
   in `?`). `Enter` (or `→`) opens the selected PR/MR in the browser (on a
-  header it says to select a PR/MR), and the keys that act on a worktree or its Claude do nothing
-  there (`n`, `w`, `d`, `x` and `o` say they are Worktrees keys: press `1`). The rail takes 4 columns
+  header it says to select a PR/MR); the keys that act on a worktree or its
+  Claude don't act there (see [In the sidebar](#in-the-sidebar)). The rail takes 4 columns
   from the right side, and is left out when that would leave the right side
   under 3 columns (a terminal under 23 columns wide). On the PRs/MRs panel,
   details under 16 columns are left out and the sidebar takes their columns;
   the Worktrees panel keeps its right side, where Claude's pane says when it
   is too small.
-- **New worktree from a prompt** (`n`, or `⌥N` from anywhere, even while
-  typing to Claude): type what you want Claude to do. A short kebab-case name is generated from the prompt (via `claude -p --model haiku`,
+- **New worktree from a prompt** (`n`, or `⌥N` from anywhere but the PRs/MRs
+  panel, even while typing to Claude): type what you want Claude to do. A short kebab-case name is generated from the prompt (via `claude -p --model haiku`,
   with a local fallback), a branch + worktree of that name is created off the
   repo's current `HEAD`, and Claude Code starts in it with your prompt.
 - **Claude runs in the right pane**, next to the sidebar, which stays visible
@@ -150,7 +154,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `g`/`G`, Home/End      | first / last row                                         |
 | `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter` and → open the selected PR/MR in the browser (macOS `open`; if it fails, the status bar says why) |
 | `Ctrl-\`               | focus the Claude pane (if the selection has a session)   |
-| `n`                    | new worktree from a prompt (in the selected repo); its Claude always starts in the pane (also in window mode), and takes focus unless you've moved on meanwhile or have a popup open when it's ready |
+| `n`                    | new worktree from a prompt (in the selected repo); its Claude always starts in the pane (also in window mode), and takes focus unless you've moved on meanwhile (the PRs/MRs panel shown included: the status bar then says to press `1`) or have a popup open when it's ready |
 | `o`                    | open Claude in a new Ghostty window                      |
 | `w`                    | toggle what Enter does: Claude in the pane vs. a new Ghostty window |
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
@@ -167,9 +171,9 @@ On the PRs/MRs panel only the keys that mean something for its list act:
 PR/MR in the browser; the status bar says so) and the scrolling keys (they
 scroll the details), and a `⌥` chord pressed there acts as its plain key.
 `w`, `n`, `d`, `x`, `o`, `h`, `l` and the focus key do nothing, as they would
-act on a worktree or on the Claude session the panel hides (`w`, `n`, `d`,
-`x` and `o` say in the status bar to press `1`, which goes once the
-Worktrees panel shows).
+act on a worktree or on the Claude session the panel hides (all but `h` and
+`l` say in the status bar that they are Worktrees keys: press `1`, which
+goes once the Worktrees panel shows).
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
 quit) name their keys on the popup's bottom border: `y` (or `f`, to discard
@@ -233,7 +237,8 @@ read](#how-statuses-are-read)):
 | `✗` (red)     | `✗ exited with code N`, `✗ stopped (…)` | Claude exited with an error or was stopped from outside |
 
 The `✓` and `✗` badges for a finished turn stay until you focus that
-session. The status bar also tells you when a session in the background is
+session. On the PRs/MRs panel, which hides the badges, the most pressing
+one (`!`, then `✗`, then `✓`) shows beside the rail's `≡`. The status bar also tells you when a session in the background is
 done, needs you or hits an error, and a desktop notification can too (see
 [Notifications](#notifications)). With hooks, "done" and "error" show the
 moment Claude ends the turn, and they are exact. Without hooks, a turn counts
@@ -348,7 +353,7 @@ reach Claude as `PgUp` / `PgDn`, and `Shift-Home` / `Shift-End` as
 ### Option keys
 
 Holding `⌥` with a sidebar key does what the key does in the sidebar, from
-anywhere, so you can drive meat-proxy without leaving Claude:
+anywhere (on the PRs/MRs panel, see [In the sidebar](#in-the-sidebar)), so you can drive meat-proxy without leaving Claude:
 
 | Key                  | Action                                                       |
 | -------------------- | ------------------------------------------------------------ |
