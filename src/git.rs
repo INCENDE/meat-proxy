@@ -139,28 +139,34 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
         .output()
         .context("failed to run git (is it installed?)")?;
     if !out.status.success() {
-        let err = plain(&String::from_utf8_lossy(&out.stderr));
-        // One line for the status bar or a popup, without git's progress
-        // ("Preparing worktree …", "HEAD is now at …").
-        let err: Vec<&str> = err
-            .lines()
-            .map(str::trim)
-            .filter(|l| {
-                !l.is_empty()
-                    && !l.starts_with("Preparing worktree")
-                    && !l.starts_with("HEAD is now at")
-            })
-            .map(|l| l.strip_prefix("fatal: ").unwrap_or(l))
-            .collect();
+        let err = one_line(&String::from_utf8_lossy(&out.stderr));
         if err.is_empty() {
             match out.status.code() {
                 Some(code) => bail!("git exited with code {code} and said nothing more"),
                 None => bail!("git was stopped by a signal"),
             }
         }
-        bail!("{}", err.join(" "));
+        bail!("{err}");
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// A tool's stderr as one line for the status bar or a popup: escape
+/// sequences and progress ("Preparing worktree …", "HEAD is now at …")
+/// removed, a leading `fatal: ` dropped, the remaining lines joined by
+/// spaces. Empty when the tool said nothing more.
+pub fn one_line(stderr: &str) -> String {
+    plain(stderr)
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("Preparing worktree")
+                && !l.starts_with("HEAD is now at")
+        })
+        .map(|l| l.strip_prefix("fatal: ").unwrap_or(l))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// `text` without terminal escape sequences (a hook's colours) or other
@@ -494,6 +500,26 @@ mod tests {
     }
     use crate::testutil::{TempDir, repo_with_worktrees};
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn failing_git_loses_the_fatal_prefix() {
+        let tmp = TempDir::new("fatal");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let err = git(&root, &["rev-parse", "--verify", "no-such-ref"]).unwrap_err();
+        assert!(!err.to_string().starts_with("fatal: "), "{err}");
+        assert!(!err.to_string().is_empty());
+    }
+
+    #[test]
+    fn one_line_drops_progress_and_joins() {
+        assert_eq!(
+            one_line(
+                "Preparing worktree (x)\n\x1b[31mfatal: bad\x1b[0m\n\nsecond\nHEAD is now at abc\n"
+            ),
+            "bad second"
+        );
+        assert_eq!(one_line("HEAD is now at abc\n"), "");
+    }
 
     /// A file whose stat info no longer matches the index makes a plain
     /// `git status` refresh and rewrite the index (taking `index.lock`).

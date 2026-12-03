@@ -103,9 +103,11 @@ Two things the reader needs already exist or belong with git:
 - `pub fn remote_url(repo: &Path) -> Option<String>` returns the URL of
   `origin` (`git remote get-url origin`), `None` when there is none.
 - The cleaning that makes tool stderr one line (escape sequences and progress
-  lines removed, lines joined) is today inside `git::git` and the private
-  `plain`. It moves into a `pub` function in `git.rs` that both `git::git`
-  and the reader call.
+  lines removed, a leading `fatal: ` dropped, lines joined) was inside
+  `git::git`. It is now `pub fn one_line(stderr: &str) -> String` in `git.rs`
+  (built on the private `plain`; empty when nothing is left), which both
+  `git::git` and the reader call. `git::git` keeps its own exit-code message
+  for the empty case.
 
 Both stay in `git.rs` rather than being copied into `forge.rs`: a copy would
 give the cleaning rule two homes that drift apart, and `remote_url` is a git
@@ -245,7 +247,8 @@ vars with the reader step, Enter with the browser step.
   value for the reader's deadline parameter). No test sets an environment variable: it is
   `unsafe` in edition 2024 and races with parallel tests.
 - `git.rs`: `remote_url` against a real repository in a temp dir, and the
-  cleaner as `plain` is tested today.
+  cleaner: `plain` as tested today, `one_line` dropping progress, a prefix
+  and escapes, and `git::git` on a failing command losing `fatal: `.
 - App: tests build an `App` with background reads off (as git reloads are off)
   and feed it key events and the new `AppEvent`, covering the switch, the
   principle's keys (including that plain `PgUp` and the focus key reach no
