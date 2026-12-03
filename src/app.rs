@@ -329,6 +329,9 @@ pub struct Status {
     /// Set when it tells you to press `1`: what it says once the Worktrees
     /// panel is shown (empty: it goes).
     pub on_1: Option<String>,
+    /// Set when it is an instruction for this panel's rows only ("Select a
+    /// PR/MR to open it"): it goes once the other panel shows.
+    pub only_on: Option<Panel>,
 }
 
 /// Whether `a` and `b` are the same folder, however they're spelled.
@@ -624,6 +627,7 @@ impl App {
                 at: Instant::now(),
                 about: None,
                 on_1: None,
+                only_on: None,
             },
             busy: None,
             open_in_window: std::env::var("MEAT_PROXY_LAUNCH").is_ok_and(|v| v == "ghostty"),
@@ -694,7 +698,15 @@ impl App {
             at: Instant::now(),
             about: None,
             on_1: None,
+            only_on: None,
         };
+    }
+
+    /// Say `text`, an instruction for the shown panel's rows only, so it
+    /// goes once the other panel shows.
+    fn instruct(&mut self, text: impl Into<String>) {
+        self.info(text);
+        self.status.only_on = Some(self.panel);
     }
 
     /// Say `text`, which tells you to press `1`, and once you have, `then`
@@ -711,6 +723,7 @@ impl App {
             at: Instant::now(),
             about: None,
             on_1: None,
+            only_on: None,
         };
     }
 
@@ -1384,7 +1397,7 @@ impl App {
     fn open_selected_pr(&mut self) {
         let Some(PrRow::Pr(r, p)) = self.selected_pr_row() else {
             if self.selected_pr_row().is_some() {
-                self.info("Select a PR/MR to open it");
+                self.instruct("Select a PR/MR to open it");
             }
             return;
         };
@@ -1419,10 +1432,12 @@ impl App {
         self.panel = panel;
         self.selection = None;
         // A message that tells you to press `1` has been followed: what's
-        // left of it stays.
+        // left of it stays. One for the other panel's rows no longer applies.
         if panel == Panel::Worktrees && self.status.says_press_1(Instant::now()) {
             let then = self.status.on_1.take().unwrap_or_default();
             self.info(then);
+        } else if self.status.only_on.is_some_and(|p| p != panel) {
+            self.info("");
         }
         if panel == Panel::Prs {
             self.reveal_pr_header();
@@ -2728,9 +2743,9 @@ impl App {
                     "y"
                 };
                 match self.answer(&key, keys) {
-                    Answer::TooSoon(c) => self.too_soon = Some(c),
-                    // `y` is the reflex key: explain rather than cancel.
-                    Answer::Confirm('y') if force => {
+                    // `y` is the reflex key: explain rather than cancel. It
+                    // removes nothing here, so it needn't wait out the guard.
+                    Answer::Confirm('y') | Answer::TooSoon('y') if force => {
                         let error = Some(if wt.at_risk() {
                             let doing = if wt.prunable {
                                 "Cleaning it up"
@@ -2748,6 +2763,7 @@ impl App {
                         };
                         self.popup_explained = true;
                     }
+                    Answer::TooSoon(c) => self.too_soon = Some(c),
                     // f loses what the popup lists, and nothing new.
                     Answer::Confirm('f') => {
                         let losing = wt.losing();
@@ -3172,7 +3188,7 @@ impl App {
             } else if let Err(why) = self.selected_target() {
                 self.error(why);
             } else {
-                self.info(if self.open_in_window {
+                self.instruct(if self.open_in_window {
                     "No Claude session here · ⏎ opens one in a Ghostty window"
                 } else {
                     "No Claude session here · ⏎ starts one"
@@ -3208,11 +3224,17 @@ impl App {
                     self.info_press_1(format!("{c} {WORKTREES_KEY}"), "");
                     return Action::None;
                 }
-                KeyCode::Char('h' | 'l') => return Action::None,
+                KeyCode::Char('h') => return Action::None,
                 _ => {}
             }
         }
-        if prs && matches!(key.code, KeyCode::Enter | KeyCode::Right) {
+        // As on the Worktrees panel, ⏎ l → all open the selection.
+        if prs
+            && matches!(
+                key.code,
+                KeyCode::Enter | KeyCode::Right | KeyCode::Char('l')
+            )
+        {
             self.open_selected_pr();
             return Action::None;
         }
@@ -3289,11 +3311,11 @@ impl App {
             }
             KeyCode::Char('x') => {
                 let Ok(Some(path)) = self.selected_target() else {
-                    self.info(if self.repos.is_empty() {
-                        NO_REPOS
+                    if self.repos.is_empty() {
+                        self.info(NO_REPOS);
                     } else {
-                        "No Claude session here"
-                    });
+                        self.instruct("No Claude session here");
+                    }
                     return Action::None;
                 };
                 match self.sessions.get(&path).map(|s| &s.state) {
@@ -3303,12 +3325,12 @@ impl App {
                         self.sessions.remove(&path);
                         self.info(format!("Closed Claude in {}", path_name(&path)));
                     }
-                    None => self.info("No Claude session here"),
+                    None => self.instruct("No Claude session here"),
                 }
             }
             KeyCode::Char('d') => match self.selected_row() {
                 Some(Row::Worktree(r, w)) if self.repos[r].worktrees[w].is_main => {
-                    self.info("Can't remove the main worktree · untrack its repository instead")
+                    self.instruct("Can't remove the main worktree · untrack its repository instead")
                 }
                 Some(Row::Worktree(r, w)) => {
                     self.confirm(Mode::ConfirmRemove {
@@ -5013,7 +5035,7 @@ mod tests {
     }
 
     #[test]
-    fn enter_and_right_open_the_selected_pr_with_the_opener() {
+    fn enter_l_and_right_open_the_selected_pr_with_the_opener() {
         let tmp = TempDir::new("opener");
         let (mut app, rx) = opener_app(&tmp);
         app.on_key(key(KeyCode::Char('j')));
@@ -5022,8 +5044,10 @@ mod tests {
         handle_next(&mut app, &rx);
         app.on_key(key(KeyCode::Right));
         handle_next(&mut app, &rx);
+        app.on_key(key(KeyCode::Char('l')));
+        handle_next(&mut app, &rx);
         let log = std::fs::read_to_string(tmp.path().join("log")).unwrap();
-        assert_eq!(log, "https://x/1\nhttps://x/1\n");
+        assert_eq!(log, "https://x/1\nhttps://x/1\nhttps://x/1\n");
         assert!(!app.status.is_error);
     }
 
@@ -5047,13 +5071,21 @@ mod tests {
         handle_next(&mut app, &rx);
         app.on_key(key(KeyCode::Char('g')));
         assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(0)));
-        for code in [KeyCode::Enter, KeyCode::Right] {
+        for code in [KeyCode::Enter, KeyCode::Right, KeyCode::Char('l')] {
             app.on_key(key(code));
             assert_eq!(app.status.text, "Select a PR/MR to open it");
         }
         // Only the PR was opened.
         let log = std::fs::read_to_string(tmp.path().join("log")).unwrap();
         assert_eq!(log, "https://x/1\n");
+        // It is about the PRs/MRs list: the Worktrees panel drops it, but
+        // keeps news of what happened.
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.status.text, "");
+        app.on_key(key(KeyCode::Char('2')));
+        app.info("Opened #1 in the browser");
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.status.text, "Opened #1 in the browser");
     }
 
     #[test]
@@ -5223,7 +5255,6 @@ mod tests {
             key(KeyCode::Char('x')),
             key(KeyCode::Char('o')),
             key(KeyCode::Char('h')),
-            key(KeyCode::Char('l')),
             focus_key,
             key(KeyCode::PageUp),
             key(KeyCode::PageDown),
@@ -6576,6 +6607,33 @@ mod tests {
             Some("Removing it loses work: press f if you mean to.")
         );
         assert!(d.exists());
+    }
+
+    #[test]
+    fn a_reflex_y_on_a_popup_that_needs_f_explains_at_once() {
+        let tmp = TempDir::new("soony");
+        let root = repo_with_worktrees(tmp.path(), &["a"]);
+        let a = tmp.path().join("wts/a");
+        std::fs::write(a.join("dirt.txt"), "x").unwrap();
+        let (mut app, _rx) = git_app(&root);
+        app.confirm_guard = Duration::from_secs(3600);
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('d')));
+        assert!(screen(&mut app).contains("y says why"));
+        // y removes nothing here, so the guard doesn't hold it back.
+        app.on_key(key(KeyCode::Char('y')));
+        assert_eq!(app.too_soon, None);
+        let Mode::ConfirmRemove { error, .. } = &app.mode else {
+            panic!("y doesn't close it")
+        };
+        assert_eq!(
+            error.as_deref(),
+            Some("Removing it loses work: press f if you mean to.")
+        );
+        // f still waits out the guard.
+        app.on_key(key(KeyCode::Char('f')));
+        assert_eq!(app.too_soon, Some('f'));
+        assert!(a.exists());
     }
 
     #[test]

@@ -43,11 +43,12 @@ fn rail_icon(panel: Panel) -> &'static str {
 }
 
 /// On the PRs/MRs panel the details are left out below this width, and the
-/// sidebar takes their columns: narrower ones show too little to be read (a
-/// line cut to a few letters, words split across lines). The Worktrees
-/// panel keeps any right side of 3 or more, where Claude's pane says when
-/// it's too small, so a session shown there is always drawn.
-const MIN_RIGHT: u16 = 16;
+/// sidebar takes their columns: narrower ones show too little to be read
+/// (fields wrapped under their labels, a word to a line), and the list,
+/// its rows cut to a few letters, needs them more. The Worktrees panel
+/// keeps any right side of 3 or more, where Claude's pane says when it's
+/// too small, so a session shown there is always drawn.
+const MIN_RIGHT: u16 = 24;
 
 /// The widest the sidebar gets on the PRs/MRs panel.
 const MAX_PRS_SIDEBAR: u16 = 60;
@@ -301,7 +302,16 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             // Must match the keys accepted in `App::on_key`.
             let (verb, force) = (w.remove_verb(), w.force_action());
             let unreadable = w.unreadable();
-            let hint: &[(&str, &str)] = if w.needs_force() && !unreadable {
+            // y, the reflex key, explains why only f will do, so it isn't
+            // one of the keys that cancel; said where the border has room.
+            let says_why = [("f", force.as_str()), ("y", "says why"), CANCEL];
+            let on_border = |hint: &[(&str, &str)]| {
+                let width = popup_fit_width(f.area().width, &lines, hint);
+                hint_line(hint, true).width() + 2 <= usize::from(width)
+            };
+            let hint: &[(&str, &str)] = if w.needs_force() && !unreadable && on_border(&says_why) {
+                &says_why
+            } else if w.needs_force() && !unreadable {
                 &[("f", &force), CANCEL]
             } else if error.is_some() && !unreadable {
                 &[("y", verb), ("f", &force), CANCEL]
@@ -401,13 +411,17 @@ fn push_too_soon(lines: &mut Vec<Line>, app: &App) {
 /// Key, description. `{key}` is replaced by the focus key, `{opens}` by
 /// where Enter starts Claude. Keys that go with "·"-separated actions are
 /// two spaces apart; alternatives for one action, one.
-const KEYS: &[(&str, &str)] = &[
+///
+/// The keys both panels share, first in help, before the shown panel's own.
+const MOVE_KEYS: &[(&str, &str)] = &[
     ("1  2", "show Worktrees · PRs/MRs (or click the rail)"),
     ("j k  ↑ ↓", "move · g G first / last"),
     ("J K  ⇥ ⇧⇥", "next / previous repository"),
+];
+
+/// The Worktrees panel's own keys.
+const WORKTREES_KEYS: &[(&str, &str)] = &[
     ("⏎  l  →", "focus Claude, or start it {opens}"),
-    ("⏎  →", "on PRs/MRs: open in the browser"),
-    ("wheel", "on PRs/MRs: move in the list · scroll details"),
     ("{key}", "switch focus: sidebar ⇄ pane"),
     ("n", "new worktree from a prompt"),
     ("o", "open Claude in a new Ghostty window"),
@@ -415,16 +429,24 @@ const KEYS: &[(&str, &str)] = &[
     ("x", "stop / close Claude here"),
     ("d", "remove worktree · untrack repository"),
     ("a  r", "add a repository · refresh"),
-    (
-        "PgUp PgDn",
-        "scroll the Claude pane · on PRs/MRs, the details",
-    ),
-    ("⇧Home End", "scroll the same to its top · end"),
-    ("?  q  ⌃C", "help · quit"),
+    ("PgUp PgDn", "scroll the Claude pane"),
+    ("⇧Home End", "scroll it to its top · end"),
 ];
 
+/// The PRs/MRs panel's own keys.
+const PRS_KEYS: &[(&str, &str)] = &[
+    ("⏎  l  →", "open in the browser"),
+    ("a  r", "add a repository · read PRs/MRs again"),
+    ("PgUp PgDn", "scroll the details"),
+    ("⇧Home End", "scroll them to their top · end"),
+    ("wheel", "move in the list · scroll the details"),
+];
+
+/// Last of the shown panel's keys.
+const LEAVE_KEYS: &[(&str, &str)] = &[("?  q  ⌃C", "help · quit")];
+
 const PROMPT_KEYS: &[(&str, &str)] = &[
-    ("⇧⏎  \\⏎", "newline"),
+    ("⇧⏎  ⌥⏎  \\⏎", "newline"),
     ("⌃U", "clear"),
     ("← → ↑ ↓", "move · ⌃A ⌃E line start / end"),
     ("⌃W  ⌥⌫", "delete word"),
@@ -434,7 +456,7 @@ const PROMPT_KEYS: &[(&str, &str)] = &[
 const PANE_KEYS: &[(&str, &str)] = &[
     ("⌥J  ⌥K", "next / previous worktree, past repo rows"),
     ("⌥⇧J  ⌥⇧K", "next / previous repository"),
-    ("⌥ + key", "g G n x d a r ? q, as in the list"),
+    ("⌥ + key", "g G l n x d a r ? q, as in the list"),
     ("⌥H  {key}", "back to the sidebar"),
     ("⇧⏎  ⌥⏎  \\⏎", "newline (⌃⏎ arrives as ⏎)"),
     ("⇧PgUp PgDn", "scroll back · forward (or the wheel)"),
@@ -469,10 +491,15 @@ const LEGEND: &[(&str, &str)] = &[
 /// The width of the help's key column.
 const HELP_KEY_WIDTH: usize = 12;
 
-/// The help text: the sidebar's keys, the pane's, the icons and the
-/// prompt's keys. Descriptions wider than `width` less the key column wrap
-/// under themselves, keeping the two columns.
-fn help_lines(focus_key: &str, open_in_window: bool, width: usize) -> Vec<Line<'static>> {
+/// The help text: the shown panel's keys, the other panel's own, the
+/// pane's, the icons and the prompt's. Descriptions wider than `width`
+/// less the key column wrap under themselves, keeping the two columns.
+fn help_lines(
+    panel: Panel,
+    focus_key: &str,
+    open_in_window: bool,
+    width: usize,
+) -> Vec<Line<'static>> {
     let accent = Style::new().fg(ACCENT).bold();
     let key_text = |key: &str| key.replace("{key}", focus_key);
     let opens = if open_in_window {
@@ -492,13 +519,28 @@ fn help_lines(focus_key: &str, open_in_window: bool, width: usize) -> Vec<Line<'
             })
             .collect::<Vec<_>>()
     };
-    let mut lines: Vec<Line> = KEYS.iter().flat_map(rows).collect();
-    for (title, keys) in [
-        ("In the Claude pane", PANE_KEYS),
-        ("Icons and confirmations", LEGEND),
-        ("In a prompt", PROMPT_KEYS),
-    ] {
-        lines.push(Line::default());
+    let shown = |own| [MOVE_KEYS, own, LEAVE_KEYS].concat();
+    let sections: [(&str, Vec<(&str, &str)>); 5] = match panel {
+        Panel::Worktrees => [
+            ("On Worktrees", shown(WORKTREES_KEYS)),
+            ("In the Claude pane", PANE_KEYS.to_vec()),
+            ("On PRs/MRs (press 2)", PRS_KEYS.to_vec()),
+            ("Icons and confirmations", LEGEND.to_vec()),
+            ("In a prompt", PROMPT_KEYS.to_vec()),
+        ],
+        Panel::Prs => [
+            ("On PRs/MRs", shown(PRS_KEYS)),
+            ("On Worktrees (press 1)", WORKTREES_KEYS.to_vec()),
+            ("In the Claude pane", PANE_KEYS.to_vec()),
+            ("Icons and confirmations", LEGEND.to_vec()),
+            ("In a prompt", PROMPT_KEYS.to_vec()),
+        ],
+    };
+    let mut lines: Vec<Line> = vec![];
+    for (title, keys) in sections {
+        if !lines.is_empty() {
+            lines.push(Line::default());
+        }
         lines.push(Line::from(title.bold()));
         lines.extend(keys.iter().flat_map(rows));
     }
@@ -523,31 +565,47 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
     lines
 }
 
-/// The help popup. On a screen too short for all of it, it scrolls (see
+/// The help popup, above the status bar with a margin row above and below.
+/// On a screen too short for all of it, it scrolls (see
 /// `App::help_scroll`) and shows a scrollbar on its right border.
 fn draw_help(f: &mut Frame, app: &mut App) {
     let screen = f.area();
-    let (focus_key, window) = (app.focus_key.label(), app.open_in_window);
+    let above_status = Rect {
+        height: screen.height.saturating_sub(1),
+        ..screen
+    };
+    let (panel, focus_key, window) = (app.panel, app.focus_key.label(), app.open_in_window);
     let width = popup_fit_width(
         screen.width,
-        &help_lines(focus_key, window, usize::MAX),
+        &help_lines(panel, focus_key, window, usize::MAX),
         HELP_HINT,
     );
     let lines = help_lines(
+        panel,
         focus_key,
         window,
         usize::from(width.saturating_sub(POPUP_CHROME)),
     );
     let total = lines.len() as u16;
     let text = Paragraph::new(lines);
-    // Borders, and a margin row above and below.
-    let height = (total + 2).min(screen.height.saturating_sub(2));
+    let height = (total + 2).min(above_status.height.saturating_sub(2));
     let rows = height.saturating_sub(2);
     let max = total.saturating_sub(rows);
     app.help_view = (rows, max);
     app.help_scroll = app.help_scroll.min(max);
-    let hint = if max > 0 { HELP_SCROLL_HINT } else { HELP_HINT };
-    let area = centered(screen, width, height);
+    // Its longest hint that fits, so how to close it always shows.
+    let hints: &[&[(&str, &str)]] = if max > 0 {
+        &[HELP_SCROLL_HINT, HELP_SCROLL_HINT_SHORT]
+    } else {
+        &[HELP_HINT]
+    };
+    let area = centered(above_status, width, height);
+    let room = usize::from(area.width.saturating_sub(2));
+    let hint = hints
+        .iter()
+        .copied()
+        .find(|hint| hint_line(hint, true).width() <= room)
+        .unwrap_or(hints[hints.len() - 1]);
     clear_popup(f, area);
     let block = popup_block(" Help ", hint, area.width).padding(Padding::horizontal(1));
     f.render_widget(text.scroll((app.help_scroll, 0)).block(block), area);
@@ -573,6 +631,7 @@ fn draw_help(f: &mut Frame, app: &mut App) {
 
 const HELP_HINT: &[(&str, &str)] = &[("", "any key closes"), ("⌥ + key", "also runs it")];
 const HELP_SCROLL_HINT: &[(&str, &str)] = &[("↑↓ j k", "scroll"), ("", "other keys close")];
+const HELP_SCROLL_HINT_SHORT: &[(&str, &str)] = &[("↑↓", "scroll"), ("", "other keys close")];
 
 /// A session at `path` is running (so removing it would stop Claude).
 fn running_at(app: &App, path: &Path) -> bool {
@@ -1165,79 +1224,92 @@ fn label(s: &'static str) -> Span<'static> {
 }
 
 fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
-    let block = panel(false)
-        .title(" Details ".bold())
-        .padding(Padding::horizontal(1));
-
-    // Paths stay on one line next to their label, losing their start first.
-    let path_width = usize::from(block.inner(area).width).saturating_sub(LABEL);
-    let path = |p: &Path| Span::raw(ellipsize_start(&tilde(p), path_width));
-    // A value kept to its row, losing its end.
-    let value = |s: &str| Span::raw(ellipsize_end(s, path_width));
+    let block = details_block(area.width);
+    let room = usize::from(block.inner(area).width);
+    // A field as the PRs/MRs details have them: beside its label, or under
+    // it where that is too narrow, cut by `cut` where it fits neither way.
+    let field = |name, value: &str, cut: fn(&str, usize) -> String, style: Style| {
+        let mut lines = field_lines(name, &[value.to_string()], room, cut);
+        if let Some(span) = lines.last_mut().and_then(|l| l.spans.last_mut()) {
+            span.style = style;
+        }
+        lines
+    };
     let mut lines: Vec<Line> = vec![];
     // What can be done here, kept in view under `lines`.
-    let mut hints: Vec<Line> = vec![];
+    let mut hints: Vec<(&str, &str)> = vec![];
 
     match app.selected_row() {
         None if app.repos.is_empty() => {
-            // The sidebar offers `a`; this says what comes after.
-            lines.push(Line::from("Then press n to start a task.".dim()));
+            // The sidebar offers `a`; this says what it leads to.
+            lines.push(Line::from("Getting started".bold().fg(ACCENT)));
+            lines.push(Line::default());
+            lines.push(Line::from(
+                "Add a repository (a), then press n to start a task.",
+            ));
         }
         None => {}
         Some(Row::Repo(r)) => {
             let repo = &app.repos[r];
-            let room = usize::from(block.inner(area).width);
             lines.push(Line::from(
                 ellipsize_end(&repo.name(), room).bold().fg(ACCENT),
             ));
             lines.push(Line::default());
-            lines.push(Line::from(vec![label("path"), path(&repo.root)]));
-            lines.push(Line::from(vec![
-                label("worktrees"),
-                Span::raw(repo.worktrees.len().to_string()),
-            ]));
+            lines.extend(field(
+                "path",
+                &tilde(&repo.root),
+                ellipsize_start,
+                Style::new(),
+            ));
+            lines.extend(field(
+                "worktrees",
+                &repo.worktrees.len().to_string(),
+                ellipsize_end,
+                Style::new(),
+            ));
             if let Some(e) = &repo.error {
                 lines.push(Line::default());
                 lines.push(Line::from(format!("✗ {e}").red()));
             }
-            hints.push(hint_line(&[("n", "new worktree from a prompt")], false));
-            hints.push(hint_line(
-                &[(
-                    "⏎",
-                    if app.open_in_window {
-                        "open Claude in its main worktree, in a new Ghostty window"
-                    } else {
-                        "open Claude in its main worktree"
-                    },
-                )],
-                false,
+            hints.push(("n", "new worktree from a prompt"));
+            hints.push((
+                "⏎",
+                if app.open_in_window {
+                    "open Claude in its main worktree, in a new Ghostty window"
+                } else {
+                    "open Claude in its main worktree"
+                },
             ));
         }
         Some(Row::Worktree(r, w)) => {
             let wt = app.repos[r].worktrees[w].clone();
             let d = app.details(r, w);
-            let room = usize::from(block.inner(area).width);
             lines.push(Line::from(
                 ellipsize_name(&wt.name(), room).bold().fg(ACCENT),
             ));
             lines.push(Line::default());
-            lines.push(Line::from(vec![
-                label("branch"),
-                value(wt.branch.as_deref().unwrap_or("(detached)")),
-            ]));
-            lines.push(Line::from(vec![label("path"), path(&wt.path)]));
-            lines.push(Line::from(vec![label("HEAD"), Span::raw(wt.head.clone())]));
+            let plain = Style::new();
+            lines.extend(field(
+                "branch",
+                wt.branch.as_deref().unwrap_or("(detached)"),
+                ellipsize_end,
+                plain,
+            ));
+            lines.extend(field("path", &tilde(&wt.path), ellipsize_start, plain));
+            lines.extend(field("HEAD", &wt.head, ellipsize_end, plain));
             if let Some(c) = &d.last_commit {
-                lines.push(Line::from(vec![label("commit"), value(c)]));
+                lines.extend(field("commit", c, ellipsize_end, plain));
             }
-            let changes = match wt.changed {
-                _ if wt.prunable => Span::styled("folder missing", Style::new().dim()),
-                Some(0) => Span::styled("clean", Style::new().green()),
-                Some(_) => value(&format!("uncommitted: {}", wt.changes_text()))
-                    .style(Style::new().yellow()),
-                None => Span::styled("unknown", Style::new().red()),
+            let (changes, style) = match wt.changed {
+                _ if wt.prunable => ("folder missing".into(), Style::new().dim()),
+                Some(0) => ("clean".into(), Style::new().green()),
+                Some(_) => (
+                    format!("uncommitted: {}", wt.changes_text()),
+                    Style::new().yellow(),
+                ),
+                None => ("unknown".into(), Style::new().red()),
             };
-            lines.push(Line::from(vec![label("status"), changes]));
+            lines.extend(field("status", &changes, ellipsize_end, style));
             let mut flags = vec![];
             if wt.is_main {
                 flags.push("main worktree");
@@ -1249,7 +1321,7 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
                 flags.push("commits on no branch");
             }
             if !flags.is_empty() {
-                lines.push(Line::from(vec![label("flags"), value(&flags.join(", "))]));
+                lines.extend(field("flags", &flags.join(", "), ellipsize_end, plain));
             }
             if let Some(prompt) = &d.prompt {
                 lines.push(Line::default());
@@ -1260,38 +1332,50 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             }
             if wt.prunable {
                 // Claude can't start without the folder.
-                hints.push(hint_line(
-                    &[(
-                        "d",
-                        if wt.unkept {
-                            "clean up: its commits on no branch are lost"
-                        } else {
-                            "clean up: git forgets the missing folder"
-                        },
-                    )],
-                    false,
+                hints.push((
+                    "d",
+                    if wt.unkept {
+                        "clean up: its commits on no branch are lost"
+                    } else {
+                        "clean up: git forgets the missing folder"
+                    },
                 ));
             } else if app.open_in_window {
-                hints.push(hint_line(
-                    &[("⏎", "start Claude in a new Ghostty window")],
-                    false,
-                ));
+                hints.push(("⏎", "start Claude in a new Ghostty window"));
             } else {
-                hints.push(hint_line(&[("⏎", "start Claude in this pane")], false));
-                hints.push(hint_line(
-                    &[("o", "open Claude in a new Ghostty window")],
-                    false,
-                ));
+                hints.push(("⏎", "start Claude in this pane"));
+                hints.push(("o", "open Claude in a new Ghostty window"));
             }
         }
     }
 
-    render_details(f, block, area, lines, hints);
+    render_details(f, block, area, lines, &hints);
+}
+
+/// Details narrower than this inside show nothing: a line would be cut to
+/// a few letters, and words split across lines.
+const MIN_DETAILS: u16 = 10;
+
+/// A Details panel's frame for a right side `width` columns wide, titled
+/// where it has room for content (see `MIN_DETAILS`).
+fn details_block(width: u16) -> Block<'static> {
+    let block = panel(false).padding(Padding::horizontal(1));
+    if block.inner(Rect::new(0, 0, width, 3)).width >= MIN_DETAILS {
+        block.title(" Details ".bold())
+    } else {
+        block
+    }
 }
 
 /// Draw a Details panel: `lines` wrapped (cut with a note when they don't fit),
-/// `hints` kept in view under them.
-fn render_details(f: &mut Frame, block: Block, area: Rect, lines: Vec<Line>, hints: Vec<Line>) {
+/// `hints` (key, action) kept in view under them.
+fn render_details(
+    f: &mut Frame,
+    block: Block,
+    area: Rect,
+    lines: Vec<Line>,
+    hints: &[(&str, &str)],
+) {
     render_details_scrolled(f, block, area, lines, hints, None);
 }
 
@@ -1304,13 +1388,28 @@ fn render_details_scrolled(
     block: Block,
     area: Rect,
     lines: Vec<Line>,
-    hints: Vec<Line>,
+    hints: &[(&str, &str)],
     scroll: Option<u16>,
 ) -> (u16, u16) {
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let wrap = Wrap { trim: false };
     let width = inner.width;
+    if width < MIN_DETAILS {
+        return (1, 0);
+    }
+    let wrap = Wrap { trim: false };
+    // Each hint wrapped under its action's start; one with a word too wide
+    // for that would be split mid-word, so it goes (they are all in help).
+    let hints: Vec<Line> = hints
+        .iter()
+        .filter(|(key, action)| {
+            let indent = if key.is_empty() { 0 } else { key.width() + 1 };
+            action
+                .split(' ')
+                .all(|w| indent + w.width() <= usize::from(width))
+        })
+        .flat_map(|(key, action)| hint_lines(key, action, usize::from(width)))
+        .collect();
     let hints = Paragraph::new(hints).wrap(wrap);
     let hints_height = match hints.line_count(width) as u16 {
         0 => 0,
@@ -1319,17 +1418,15 @@ fn render_details_scrolled(
     };
     let text = Paragraph::new(lines).wrap(wrap);
     let full_height = text.line_count(width) as u16;
-    // The PRs/MRs details put their content first: on a short screen the
-    // key hints (also in help) go rather than take over a quarter of the
-    // box from text that doesn't fit.
-    let hints_height = if scroll.is_some()
-        && full_height + hints_height > inner.height
-        && hints_height * 4 > inner.height
-    {
-        0
-    } else {
-        hints_height
-    };
+    // Details put their content first: on a short screen the key hints
+    // (also in help) go rather than take over a quarter of the box from
+    // text that doesn't fit.
+    let hints_height =
+        if full_height + hints_height > inner.height && hints_height * 4 > inner.height {
+            0
+        } else {
+            hints_height
+        };
     // A long prompt is cut, with a note saying so, rather than pushing the
     // keys out of view.
     let room = inner.height.saturating_sub(hints_height);
@@ -1434,15 +1531,15 @@ fn above_note(above: u16, width: u16) -> String {
 /// with `PgUp`/`PgDn` (`App::pr_details_scroll`); how far it can is noted
 /// in `App::pr_details_view` for the keys.
 fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
-    let block = panel(false)
-        .title(" Details ".bold())
-        .padding(Padding::horizontal(1));
+    let block = details_block(area.width);
     let room = usize::from(block.inner(area).width);
     let mut lines: Vec<Line> = vec![];
-    let mut hints: Vec<Line> = vec![];
+    let mut hints: Vec<(&str, &str)> = vec![];
     match app.selected_pr_row() {
         None if app.repos.is_empty() => {
-            lines.push(Line::from("Add a repository to list its PRs/MRs."));
+            lines.push(Line::from("Getting started".bold().fg(ACCENT)));
+            lines.push(Line::default());
+            lines.push(Line::from("Add a repository (a) to list its PRs/MRs."));
         }
         None => {}
         Some(PrRow::Repo(r) | PrRow::Note(r)) => {
@@ -1456,65 +1553,80 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
                 room,
                 ellipsize_start,
             ));
+            // One row says what was read, whatever it was.
             let result = app.prs.get(&repo.root);
-            match result {
+            let pending = app.pr_read_pending(r);
+            let spin = Span::styled(spinner(app), Style::new().fg(ACCENT));
+            let dim = Style::new().dim();
+            let red = Style::new().red();
+            let (mark, open, style) = match result {
                 Some(RepoPrs::Prs { prs, more, .. }) if !prs.is_empty() => {
                     let open = if *more {
                         format!("{}+ (the first {} are listed)", prs.len(), prs.len())
                     } else {
                         prs.len().to_string()
                     };
-                    let beside = room.saturating_sub(LABEL);
-                    if beside >= MIN_VALUE || open.width() <= beside {
-                        lines.extend(hanging(vec![label("open")], &open, Style::new(), room));
-                    } else {
-                        lines.push(Line::from("open".dim()));
-                        let indent = vec![Span::raw(VALUE_INDENT)];
-                        lines.extend(hanging(indent, &open, Style::new(), room));
-                    }
+                    (vec![], open, Style::new())
                 }
+                Some(RepoPrs::Prs { .. }) => (vec![], "none".into(), Style::new()),
                 // A first read, with the spinner a re-read has.
-                None if app.pr_read_pending(r) => {
-                    lines.push(Line::from(vec![
-                        Span::styled(spinner(app), Style::new().fg(ACCENT)),
-                        Span::raw(" reading…").dim(),
-                    ]));
-                }
+                None if pending => (vec![spin.clone(), Span::raw(" ")], "reading…".into(), dim),
+                Some(RepoPrs::Failed(line)) => (vec![Span::styled("✗ ", red)], line.clone(), red),
                 // The words the list has under the header.
-                None | Some(RepoPrs::NoForge | RepoPrs::Prs { .. }) => {
-                    lines.extend(repo_note(result).map(|note| Line::from(note.dim())));
+                None | Some(RepoPrs::NoForge) => {
+                    (vec![], repo_note(result).unwrap_or_default(), dim)
                 }
-                Some(RepoPrs::Failed(line)) => {
-                    lines.push(Line::default());
-                    let red = Style::new().red();
-                    lines.extend(hanging(vec![Span::styled("✗ ", red)], line, red, room));
-                }
+            };
+            let mut open = labelled("open", mark, &open, style, room);
+            // A re-read keeps what the last one found, the spinner after it.
+            if pending
+                && result.is_some()
+                && let Some(last) = open.last_mut()
+            {
+                last.push_span(Span::raw(" "));
+                last.push_span(spin);
             }
-            if app.pr_read_pending(r) && result.is_some() {
-                lines.push(Line::default());
-                lines.push(Line::from(vec![
-                    Span::styled(spinner(app), Style::new().fg(ACCENT)),
-                    Span::raw(" reading…").dim(),
-                ]));
-            }
+            lines.extend(open);
             // "again" once a read is in.
             let read = if result.is_some() {
                 "read PRs/MRs again"
             } else {
                 "read PRs/MRs"
             };
-            hints.extend(hint_lines("r", read, room));
+            hints.push(("r", read));
         }
         Some(PrRow::Pr(r, p)) => {
             if let Some(pr) = app.pr(r, p) {
                 pr_lines(pr, SystemTime::now(), room, &mut lines);
-                hints.extend(hint_lines("⏎", "open in the browser", room));
-                hints.extend(hint_lines("r", "read PRs/MRs again", room));
+                hints.push(("⏎", "open in the browser"));
+                hints.push(("r", "read PRs/MRs again"));
             }
         }
     }
     app.pr_details_view =
-        render_details_scrolled(f, block, area, lines, hints, Some(app.pr_details_scroll()));
+        render_details_scrolled(f, block, area, lines, &hints, Some(app.pr_details_scroll()));
+}
+
+/// `name`'s label and `text` after `mark` (a spinner, a ✗), wrapped under
+/// the text's start: beside the label, or under it where beside would
+/// leave the text under `MIN_VALUE` columns and it doesn't fit whole.
+fn labelled(
+    name: &'static str,
+    mark: Vec<Span<'static>>,
+    text: &str,
+    style: Style,
+    room: usize,
+) -> Vec<Line<'static>> {
+    let width = mark.iter().map(Span::width).sum::<usize>() + text.width();
+    let beside = room.saturating_sub(LABEL);
+    if beside >= MIN_VALUE || width <= beside {
+        hanging([vec![label(name)], mark].concat(), text, style, room)
+    } else {
+        let mut lines = vec![Line::from(name.dim())];
+        let first = [vec![Span::raw(VALUE_INDENT)], mark].concat();
+        lines.extend(hanging(first, text, style, room));
+        lines
+    }
 }
 
 /// A PR/MR's details within `room` columns: its title and description,
@@ -1986,13 +2098,17 @@ fn hint_lines(key: &str, action: &str, room: usize) -> Vec<Line<'static>> {
 /// A popup's borders plus one column of padding on each side.
 const POPUP_CHROME: u16 = 4;
 
+/// The widest a popup gets, on any screen.
+const POPUP_MAX: u16 = 72;
+
 /// The widest a popup gets on a screen `screen_width` wide.
 fn popup_width(screen_width: u16) -> u16 {
-    // Wide enough for a worktree's path on most screens; popups are
-    // only as wide as their lines (see `popup_fit_width`).
-    // A margin keeps it off the panels' borders, where there's room.
+    // Popups are only as wide as their lines (see `popup_fit_width`), up
+    // to a width that reads as one block, not a band across the screen; a
+    // worktree's path loses its start rather than widen it. A margin keeps
+    // it off the panels' borders, where there's room.
     let margin = if screen_width >= 70 { 6 } else { 2 };
-    screen_width.saturating_sub(margin).min(96)
+    screen_width.saturating_sub(margin).min(POPUP_MAX)
 }
 
 /// The width of a popup for `lines` and `hint`, on a screen
@@ -2041,8 +2157,8 @@ fn clear_popup(f: &mut Frame, area: Rect) {
     }
 }
 
-/// An input's width, wider than `popup_width`: inputs don't fit their
-/// content, and a prompt wraps less in a wider box.
+/// An input's width, near `POPUP_MAX` whatever it holds: inputs don't fit
+/// their content, and a prompt wraps less in a wider box.
 const INPUT_WIDTH: u16 = 70;
 
 /// An input box's width on a screen `screen_width` wide.
@@ -2235,7 +2351,7 @@ mod tests {
     fn layout_widths() {
         // Width, the sidebar's width on Worktrees and on PRs/MRs, and
         // whether the rail is there: it is when the right side keeps 3
-        // columns after giving up its 4. On PRs/MRs, details under 16
+        // columns after giving up its 4. On PRs/MRs, details under 24
         // columns go to the sidebar; Worktrees keeps its right side.
         for (w, side, prs_side, rail) in [
             (12, 12, 12, false),
@@ -2244,7 +2360,9 @@ mod tests {
             (29, 16, 25, true),
             (30, 16, 26, true),
             (35, 16, 31, true),
-            (36, 16, 16, true),
+            (36, 16, 32, true),
+            (43, 16, 39, true),
+            (44, 16, 16, true),
             (50, 16, 20, true),
             (60, 16, 24, true),
             (79, 19, 30, true),
@@ -2770,7 +2888,7 @@ mod tests {
         let mut pr = pull(8, "From a fork", "main", false, Forge::GitHub);
         pr.fork = Some("someone".into());
         let mut own = pull(9, "Ours", "main", false, Forge::GitHub);
-        own.review = Some("review required".into());
+        own.review = Some("required".into());
         app.prs.insert(
             PathBuf::from("/nonexistent/repo"),
             listed(vec![mr, pr, own]),
@@ -2788,7 +2906,7 @@ mod tests {
         app.pr_list.select(Some(3));
         let lines = pr_details(&mut app);
         assert_eq!(lines[5], "branch    main → main", "{lines:?}");
-        assert_eq!(lines[6], "review    review required", "{lines:?}");
+        assert_eq!(lines[6], "review    required", "{lines:?}");
         // Only the repository's own branch has the local mark.
         let rows = pr_panel(&mut app);
         assert_eq!(rows[1], "    !7 Do it", "{rows:?}");
@@ -2990,7 +3108,7 @@ mod tests {
         };
         // The hints would take three of nine lines, or most of them on a
         // narrow screen: the content gets them.
-        for (w, h) in [(200, 12), (36, 12)] {
+        for (w, h) in [(200, 12), (44, 12)] {
             assert!(!hinted(&mut app, w, h), "{w}x{h}");
             let all = render(&mut app, w, h).join("\n");
             assert!(all.contains("… "), "the cut note stays: {all}");
@@ -3005,6 +3123,55 @@ mod tests {
             rows.iter().any(|r| r.contains("r read PRs/MRs again")),
             "{rows:#?}"
         );
+    }
+
+    #[test]
+    fn short_worktree_details_keep_their_lines_for_the_content_too() {
+        let mut app = app_with_session(b"");
+        app.sessions.clear();
+        let hinted = |rows: &[String]| rows.iter().any(|r| r.contains("start Claude"));
+        // 90x10: six lines of facts and two hints (and a blank) in eight
+        // rows.
+        let rows = render(&mut app, 90, 10);
+        assert!(!hinted(&rows), "{rows:#?}");
+        assert!(
+            rows.iter().any(|r| r.contains("status    clean")),
+            "{rows:#?}"
+        );
+        assert!(!rows.iter().any(|r| r.contains("more line")), "{rows:#?}");
+        // With room, the hints are back.
+        assert!(hinted(&render(&mut app, 90, 20)));
+    }
+
+    #[test]
+    fn narrow_details_drop_their_title_and_split_no_word() {
+        let mut app = app_with_session(b"");
+        app.sessions.clear();
+        let all = |app: &mut App, w| render(app, w, 30).join("\n");
+        // 36 wide: inner 12 columns, titled, values under their labels,
+        // hints wrapped under their action.
+        let shown = all(&mut app, 36);
+        assert!(shown.contains("╭ Details ─────╮"), "{shown}");
+        assert!(shown.contains("│ branch       │"), "{shown}");
+        assert!(shown.contains("│   a-rather-… │"), "{shown}");
+        assert!(shown.contains("│ ⏎ start      │"), "{shown}");
+        assert!(shown.contains("│   Claude in  │"), "{shown}");
+        // 34 wide, inner 10: a hint with a word too wide for that goes
+        // whole.
+        app.open_in_window = true;
+        app.list.select(Some(0));
+        let shown = all(&mut app, 34);
+        assert!(shown.contains("╭ Details ───╮"), "{shown}");
+        assert!(shown.contains("│ n new      │"), "{shown}");
+        assert!(!shown.contains("⏎"), "{shown}");
+        // Narrower, an empty frame: no title run into the corner, no
+        // words a few letters to a line.
+        for w in [30, 26, 23] {
+            let shown = all(&mut app, w);
+            assert!(!shown.contains("Det"), "{w}: {shown}");
+            assert!(!shown.contains("⏎"), "{w}: {shown}");
+            assert!(!shown.contains("branch"), "{w}: {shown}");
+        }
     }
 
     #[test]
@@ -3157,12 +3324,11 @@ mod tests {
         let row = &pr_panel(&mut app)[0];
         assert!(row.starts_with("▌ repo (1) "), "{row}");
         assert!(SPINNER.iter().any(|s| row.ends_with(s)), "{row}");
-        assert!(
-            pr_details(&mut app)
-                .iter()
-                .any(|l| l.ends_with(" reading…")),
-            "the details say it too"
-        );
+        // The details say it too, after the count it keeps meanwhile.
+        let lines = pr_details(&mut app);
+        let open = lines.iter().find(|l| l.starts_with("open ")).unwrap();
+        assert!(open.starts_with("open      1 "), "{lines:?}");
+        assert!(SPINNER.iter().any(|s| open.ends_with(s)), "{lines:?}");
     }
 
     #[test]
@@ -3181,8 +3347,9 @@ mod tests {
         let mut app = App::with_repos(vec![]);
         app.panel = Panel::Prs;
         let all = render(&mut app, 100, 12).join("\n");
+        assert!(all.contains("Getting started"), "{all}");
         assert!(
-            all.contains("Add a repository to list its PRs/MRs."),
+            all.contains("Add a repository (a) to list its PRs/MRs."),
             "{all}"
         );
     }
@@ -3195,7 +3362,7 @@ mod tests {
         // Unread and not being read: the plain note.
         assert_eq!(pr_panel(&mut app)[1], "    reading…");
         let lines = pr_details(&mut app);
-        assert!(lines.iter().any(|l| l == "reading…"), "{lines:?}");
+        assert_eq!(lines[3], "open      reading…", "{lines:?}");
         assert!(lines.iter().any(|l| l == "r read PRs/MRs"), "{lines:?}");
         app.mark_pr_read_pending(Path::new("/nonexistent/repo"));
         // Its spinner where a PR's draft mark is, in the accent colour.
@@ -3214,8 +3381,10 @@ mod tests {
             .find(|c| SPINNER.contains(&c.symbol()))
             .unwrap();
         assert_eq!(cell.fg, ACCENT);
+        // In the details, on the row the count takes once read.
         let lines = pr_details(&mut app);
-        let reading = lines.iter().find(|l| l.ends_with(" reading…")).unwrap();
+        let reading = lines[3].strip_prefix("open      ").unwrap();
+        assert!(reading.ends_with(" reading…"), "{lines:?}");
         assert!(SPINNER.iter().any(|s| reading.starts_with(s)), "{lines:?}");
         assert!(lines.iter().any(|l| l == "r read PRs/MRs"), "{lines:?}");
         // Once read, "again".
@@ -3232,31 +3401,30 @@ mod tests {
     fn narrow_details_put_a_value_under_its_label() {
         let mut app = app_with_session(b"");
         let mut pr = pull(7, "Do it", "feature/branch-1", false, Forge::GitHub);
-        pr.review = Some("approved".into());
+        pr.review = Some("changes requested".into());
         app.prs
             .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
         app.rebuild_rows();
         app.pr_list.select(Some(1));
-        // 40 wide: 6 columns beside the label, too few for most values;
-        // one that fits whole stays beside it.
-        let lines = pr_details_at(&mut app, 40, 30);
+        // 44 wide, the narrowest details: 10 columns beside the label, too
+        // few for most values; one that fits whole stays beside it.
+        let lines = pr_details_at(&mut app, 44, 30);
         assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "number    #7"), "{lines:?}");
         let review = lines.iter().position(|l| l == "review").unwrap();
-        assert_eq!(lines[review + 1], "  approved", "{lines:?}");
+        assert_eq!(lines[review + 1], "  changes requested", "{lines:?}");
         let url = lines.iter().position(|l| l == "url").unwrap();
         assert!(lines[url + 1].ends_with("/7"), "{lines:?}");
         assert!(lines[url + 1].len() > "  ht…l/7".len(), "{lines:?}");
         // The header's fields too.
         app.pr_list.select(Some(0));
-        let lines = pr_details_at(&mut app, 40, 30);
+        let lines = pr_details_at(&mut app, 44, 30);
         assert_eq!(lines[2], "path", "{lines:?}");
-        assert_eq!(lines[3], "  …existent/repo", "{lines:?}");
+        assert_eq!(lines[3], "  /nonexistent/repo", "{lines:?}");
         assert_eq!(lines[4], "open      1", "{lines:?}");
-        // A wrapped key hint goes under its action.
-        assert_eq!(lines[6..8], ["r read PRs/MRs", "  again"], "{lines:?}");
+        assert_eq!(lines[6], "r read PRs/MRs again", "{lines:?}");
         // `updated` drops its local time rather than cut it, beside or
-        // under its label (42 wide: 8 columns beside the label).
+        // under its label.
         app.pr_list.select(Some(1));
         let ago = |lines: &[String]| {
             lines
@@ -3265,7 +3433,7 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         };
-        let lines = pr_details_at(&mut app, 42, 30);
+        let lines = pr_details_at(&mut app, 44, 30);
         assert!(ago(&lines).ends_with(" ago"), "{lines:?}");
         let lines = pr_details_at(&mut app, 54, 30);
         assert!(
@@ -3361,24 +3529,26 @@ mod tests {
         assert_eq!(lines[2], "path      /nonexistent/repo", "{lines:?}");
         assert_eq!(lines[3], "open      2", "{lines:?}");
 
+        // Whatever the read found takes the same row.
         app.prs.insert(root.clone(), RepoPrs::NoForge);
         let lines = pr_details(&mut app);
-        assert_eq!(lines[3], "no GitHub/GitLab remote", "{lines:?}");
+        assert_eq!(lines[3], "open      no GitHub/GitLab remote", "{lines:?}");
 
-        // No open ones: the list's words, not `open 0`.
+        // No open ones: `none`, not `open 0`.
         app.prs.insert(root.clone(), listed(vec![]));
         let lines = pr_details(&mut app);
-        assert_eq!(lines[3], "no open PRs", "{lines:?}");
+        assert_eq!(lines[3], "open      none", "{lines:?}");
 
         // A failure line far wider than the right side is shown whole,
-        // wrapped.
+        // wrapped under its start.
         let line = "gh: HTTP 401: Bad credentials, run gh auth login to authenticate with your \
                     account and try again, then press r to read the pull requests once more";
         app.prs.insert(root, RepoPrs::Failed(line.into()));
         let lines = pr_details(&mut app);
-        let shown = lines[4..].join(" ");
+        let shown = lines[3..].join(" ");
         let shown = shown.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(shown.starts_with(&format!("✗ {line}")), "{lines:?}");
+        assert!(shown.starts_with(&format!("open ✗ {line}")), "{lines:?}");
+        assert!(lines[4].starts_with(&" ".repeat(LABEL + 2)), "{lines:?}");
     }
 
     /// The header's details begin with the repository name.
@@ -3434,8 +3604,8 @@ mod tests {
             ]),
         );
         app.rebuild_rows();
-        // 40 columns: a 16-column sidebar, 11 for a row.
-        let rows = render(&mut app, 40, 8);
+        // 44 columns: a 16-column sidebar, 11 for a row.
+        let rows = render(&mut app, 44, 8);
         assert!(rows[2].contains("   #14 Fix…  ┃"), "{rows:?}");
         // Too little room for both: the title stays, the local mark goes.
         assert!(rows[3].contains("   #1144 Ad… ┃"), "{rows:?}");
@@ -3752,13 +3922,20 @@ mod tests {
     fn help_scrolls_on_a_short_screen() {
         let mut app = app_with_session(b"");
         app.mode = Mode::Help;
-        let all = render(&mut app, 100, 60).join("\n");
+        let all = render(&mut app, 100, 80).join("\n");
         assert!(all.contains("any key closes"), "fits: {all}");
         assert_eq!(app.help_view.1, 0);
 
-        let top = render(&mut app, 100, 20).join("\n");
+        let screen = render(&mut app, 100, 20);
+        let top = screen.join("\n");
         let (rows, max) = app.help_view;
-        assert_eq!(rows, 16, "borders and a margin row above and below");
+        assert_eq!(
+            rows, 15,
+            "the status bar, borders and a margin row above and below"
+        );
+        // Off the panels' bottom border, which stays whole.
+        assert!(screen[17].contains("other keys close"), "{top}");
+        assert!(screen[18].starts_with("╰──╯┗━━"), "{top}");
         assert!(max > 0);
         assert!(top.contains("↑↓ j k scroll · other keys close"), "{top}");
         assert!(top.contains("move · g G first / last"), "{top}");
@@ -3919,7 +4096,7 @@ mod tests {
     #[test]
     fn help_says_where_enter_starts_claude() {
         let text = |window| {
-            help_lines("⌃\\", window, 60)
+            help_lines(Panel::Worktrees, "⌃\\", window, 60)
                 .iter()
                 .map(|l| l.to_string())
                 .collect::<Vec<_>>()
@@ -3929,7 +4106,7 @@ mod tests {
         assert!(text(true).contains("or start it in a Ghostty window"));
         // Within the popup (64 wide, less borders and padding): no wrapping.
         for window in [false, true] {
-            let lines = help_lines("⌃\\", window, usize::MAX);
+            let lines = help_lines(Panel::Worktrees, "⌃\\", window, usize::MAX);
             assert!(lines.iter().all(|l| l.width() <= 60));
         }
         assert!(!text(true).contains("in the pane\n"));
@@ -4007,8 +4184,14 @@ mod tests {
             assert!(all.contains("No"), "{all}");
             assert!(all.contains(" a add one"), "{all}");
             assert_eq!(all.matches(" add ").count(), 1, "offered once: {all}");
-            assert!(all.contains("Then press n to"), "{all}");
+            assert!(all.contains("Getting started"), "{all}");
         }
+        // The next steps, as a sentence of their own.
+        let all = render(&mut app, 100, 12).join("\n");
+        assert!(
+            all.contains("Add a repository (a), then press n to start a task."),
+            "{all}"
+        );
     }
 
     #[test]
@@ -4091,7 +4274,7 @@ mod tests {
 
     #[test]
     fn help_has_a_legend() {
-        let full = help_lines("⌃\\", false, usize::MAX)
+        let full = help_lines(Panel::Worktrees, "⌃\\", false, usize::MAX)
             .iter()
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
@@ -4109,12 +4292,60 @@ mod tests {
         assert!(full.lines().any(|l| l.starts_with("⌃\\")), "{full}");
         // How else the pane and the PRs/MRs details scroll.
         assert!(
-            full.contains("⇧Home End   scroll the same to its top · end"),
+            full.contains("⇧Home End   scroll it to its top · end"),
             "{full}"
         );
         assert!(
-            full.contains("wheel       on PRs/MRs: move in the list · scroll details"),
+            full.contains("wheel       move in the list · scroll the details"),
             "{full}"
+        );
+        // What README lists: ⌥L from the pane, ⌥⏎ in a prompt.
+        assert!(full.contains("g G l n x d a r ? q"), "{full}");
+        let prompt = full.split("In a prompt").nth(1).unwrap();
+        assert!(prompt.contains("⇧⏎  ⌥⏎  \\⏎  newline"), "{full}");
+    }
+
+    #[test]
+    fn help_starts_with_the_shown_panels_keys() {
+        let text = |panel| {
+            help_lines(panel, "⌃\\", false, usize::MAX)
+                .iter()
+                .map(|l| l.to_string().trim_end().to_string())
+                .collect::<Vec<_>>()
+        };
+        let section = |lines: &[String], title: &str| {
+            let at = lines.iter().position(|l| l == title).unwrap();
+            lines[at + 1..]
+                .iter()
+                .take_while(|l| !l.is_empty())
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let worktrees = text(Panel::Worktrees);
+        assert_eq!(worktrees[0], "On Worktrees");
+        let own = section(&worktrees, "On Worktrees");
+        assert!(own.contains(&"⏎  l  →     focus Claude, or start it in the pane".into()));
+        assert!(own.contains(&"?  q  ⌃C    help · quit".into()));
+        let other = section(&worktrees, "On PRs/MRs (press 2)");
+        assert!(
+            other.contains(&"⏎  l  →     open in the browser".into()),
+            "{other:?}"
+        );
+        assert!(
+            !other.iter().any(|l| l.starts_with("j k")),
+            "shared keys once"
+        );
+
+        let prs = text(Panel::Prs);
+        assert_eq!(prs[0], "On PRs/MRs");
+        let own = section(&prs, "On PRs/MRs");
+        assert_eq!(own[3], "⏎  l  →     open in the browser", "{own:?}");
+        assert!(own.contains(&"a  r        add a repository · read PRs/MRs again".into()));
+        assert!(!own.iter().any(|l| l.contains("Claude")), "{own:?}");
+        let other = section(&prs, "On Worktrees (press 1)");
+        assert_eq!(
+            other[0],
+            "⏎  l  →     focus Claude, or start it in the pane"
         );
     }
 
@@ -4122,7 +4353,9 @@ mod tests {
     fn help_fits_a_narrow_screen_with_its_hint() {
         let mut app = app_with_session(b"");
         app.mode = Mode::Help;
-        for (w, h) in [(50, 40), (40, 24), (100, 16)] {
+        // At 36 columns the scroll keys are named shorter rather than
+        // leave out how to close it.
+        for (w, h) in [(50, 40), (40, 24), (100, 16), (36, 20)] {
             let rows = render(&mut app, w, h);
             assert!(
                 rows.iter().any(|r| r.contains("other keys close")),
@@ -4130,6 +4363,35 @@ mod tests {
                 rows.join("\n")
             );
         }
+    }
+
+    #[test]
+    fn a_confirmation_popup_stays_a_block_on_a_wide_screen() {
+        let mut app = app_with_session(b"");
+        // A path far wider than the popup: it loses its start.
+        let long = PathBuf::from(format!("/nonexistent/{}/wt", "deep/".repeat(30)));
+        app.repos[0].worktrees[1].path = long.clone();
+        app.repos[0].worktrees[1].changed = Some(3);
+        app.mode = Mode::ConfirmRemove {
+            path: long,
+            error: None,
+            removing: false,
+        };
+        let rows = render(&mut app, 160, 30);
+        let top = rows
+            .iter()
+            .find(|r| r.contains("╭ Remove worktree"))
+            .unwrap();
+        let at = top.find("╭ Remove").unwrap();
+        let width = top[at..].chars().take_while(|&c| c != '╮').count() + 1;
+        assert_eq!(width, usize::from(POPUP_MAX), "{}", rows.join("\n"));
+        // y is named for what it does here, not left among the keys that
+        // cancel.
+        let all = rows.join("\n");
+        assert!(
+            all.contains("f discard changes & remove · y says why · other keys cancel"),
+            "{all}"
+        );
     }
 
     #[test]
@@ -4293,7 +4555,7 @@ mod tests {
 
     #[test]
     fn help_wraps_descriptions_under_themselves() {
-        let lines: Vec<String> = help_lines("⌃\\", false, 34)
+        let lines: Vec<String> = help_lines(Panel::Worktrees, "⌃\\", false, 34)
             .iter()
             .map(|l| l.to_string())
             .collect();

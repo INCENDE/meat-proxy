@@ -62,7 +62,13 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   those keys, in its middle.
 - Status-bar messages fade after 6 seconds, so an old one doesn't read as
   news. Errors (`✗`) stay until something replaces them, you press a key
-  in the sidebar, or you restart the session they're about.
+  in the sidebar, or you restart the session they're about. One about a
+  panel's rows (`Select a PR/MR to open it`, `No Claude session here`) goes
+  when the other panel shows.
+- The details pane puts its facts first: on a short screen its key hints
+  (all in `?`) make way for them. On a narrow one a value goes under its
+  label, a hint with a word too wide for its line is left out, and under 10
+  columns inside the pane is left empty.
 - Key hints (on popups, the status bar and the details pane) show each key
   in bold and its action in plain text, so they stay readable on light as
   well as dark themes.
@@ -94,17 +100,17 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `j`/`k`, ↑/↓           | move; the right side follows (Claude session, or details) |
 | `J`/`K`, `Tab`/`S-Tab` | next / previous repository                               |
 | `g`/`G`, Home/End      | first / last row                                         |
-| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter` and → open the selected PR/MR in the browser (macOS `open`; the status bar says so, or why it failed; on a header they say to select a PR/MR) |
+| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter`, `l` and → open the selected PR/MR in the browser (macOS `open`; the status bar says so, or why it failed; on a header they say to select a PR/MR) |
 | `Ctrl-\`               | focus the Claude pane (if the selection has a session)   |
 | `n`                    | new worktree from a prompt (in the selected repo); its Claude always starts in the pane (also in window mode), and takes focus unless you've moved on meanwhile (the PRs/MRs panel shown included: the status bar then says to press `1`) or have a popup open when it's ready |
 | `o`                    | open Claude in a new Ghostty window                      |
 | `w`                    | toggle what Enter does: Claude in the pane vs. a new Ghostty window |
 | `x`                    | stop the selection's Claude (asks first) · close it once exited |
-| `d`                    | remove worktree (asks first; branch is kept; `y` remove, or only `f` (discard & remove) if it has changes, is detached on commits no branch holds, or is locked; after `y` is refused `f` forces it; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
+| `d`                    | remove worktree (asks first; branch is kept; `y` remove, or only `f` (discard & remove) if it has changes, is detached on commits no branch holds, or is locked, when `y` says why; after `y` is refused `f` forces it; its Claude is stopped); on a repo: untrack it, so it leaves the sidebar (asks first, nothing deleted) |
 | `a`                    | add a repository by path (`Tab` completes folder names)  |
 | `r`                    | refresh (on the PRs/MRs panel it re-reads PRs/MRs too; git is also re-read in the background when you leave the pane, when a Claude turn finishes, when a session exits, and when a remove popup opens or git refuses its removal; a remove popup whose worktree changes meanwhile says so and waits 0.4 s again before taking `y`/`f`. A worktree removed outside meat-proxy leaves the sidebar on the next read and its Claude is stopped; so is one moved with `git worktree move`, as Claude keeps its folder's old path: ⏎ starts a new one in the moved worktree) |
 | `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` | scroll the shown Claude session back / forward a page, or to the oldest line / back to the live screen (see [Scrolling](#scrolling)); on the PRs/MRs panel, the details, to their top / end |
-| `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
+| `?`                    | help: the shown panel's keys first, then the other panel's, the pane's, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created); in a popup or prompt `Ctrl-C` backs out, as `Esc` does |
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository, quit)
@@ -114,7 +120,7 @@ or commits on no branch; `q` again, to quit) confirms and any other key,
 says what was kept. For 0.4 seconds after a popup opens its confirming keys
 are ignored, so a `y` typed on to Claude right after an accidental `⌥X` or
 `⌥D` doesn't answer it; the popup then says the key came too soon, so press it
-again if you meant it. Git removes a worktree in the background: the popup
+again if you meant it. (On a popup only `f` confirms, `y` says why at once.) Git removes a worktree in the background: the popup
 shows a spinner until it's done, and shows git's reason if it refuses. Once
 it's removed, the selection moves to a neighbouring worktree of the same
 repository.
@@ -172,12 +178,13 @@ columns (a terminal under 23 columns wide).
 - **Details.** The right side shows the selected PR/MR: title, number, state
   (`open` or `draft`), author, branches (a fork's as `owner:branch` on
   GitHub, `branch (fork)` on GitLab), GitHub's review decision or GitLab's
-  merge status in plain words (`approved`, `CI must pass`,
+  merge status in plain words (`approved`, `required`, `CI must pass`,
   `unresolved threads`...), when it was updated (`3 hours ago`, then the
   local time), the URL (cut in the middle when long, so its end shows) and
   the description. On a repository header they show its name (wrapped when
-  long, as a title is), its count, and its failure line or the note the list
-  has under it. A value too long for its line beside its label goes under
+  long, as a title is) and, beside `open`, what the read found: the count,
+  `none`, the `✗` failure line or the note the list has under it, after a
+  spinner on a first read and followed by one on a later read. A value too long for its line beside its label goes under
   the label where it fits whole there; one too long for both is cut beside
   the label, or under it where beside would give it under 16 columns;
   `updated` leaves out the local time before it goes under or is cut.
@@ -191,10 +198,10 @@ columns (a terminal under 23 columns wide).
   that as many of its PRs/MRs as fit show under it.
 - **Keys.** Only the keys that mean something for the list act: `j`/`k`,
   `J`/`K`, `g`/`G`, `↑`/`↓`, `Tab`/`S-Tab`, `Home`/`End`, `1`/`2`, `r`, `a`,
-  `?`, `q`, `Enter`/`→` and the scrolling keys, and a `⌥` chord pressed there
-  acts as its plain key. `w`, `n`, `d`, `x`, `o`, `h`, `l` and the focus
+  `?`, `q`, `Enter`/`l`/`→` and the scrolling keys, and a `⌥` chord pressed
+  there acts as its plain key. `w`, `n`, `d`, `x`, `o`, `h` and the focus
   key do nothing, as they would act on a worktree or on the Claude session
-  the panel hides; all but `h` and `l` say in the status bar that they are
+  the panel hides; all but `h` say in the status bar that they are
   Worktrees keys: press `1`, which goes once the Worktrees panel shows.
 - **The status bar** names `1 Worktrees`, the way back, beside `? help`,
   unless its message already says to press `1` (a Worktrees key's, or that
@@ -202,9 +209,9 @@ columns (a terminal under 23 columns wide).
   back first. Once the Worktrees panel shows, such a message goes, or keeps
   only what is left to do (`select it and press ⏎`).
 - **Small screens.** On a short screen the key hints under the details make
-  way for them (they are in `?`). Details under 16 columns are left out and
-  the sidebar takes their columns; the Worktrees panel keeps its right side,
-  where Claude's pane says when it is too small.
+  way for them (they are in `?`). Details under 24 columns are left out and
+  the sidebar takes their columns, so the list stays readable; the Worktrees
+  panel keeps its right side, where Claude's pane says when it is too small.
 - **Forge text** is shown as plain text: escape sequences and bidi controls
   are dropped, and so is what terminals draw wider or narrower than the app
   counts it, which would shift the rest of the row or leave old text in it:

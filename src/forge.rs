@@ -521,7 +521,8 @@ fn review_words(decision: &str) -> Option<String> {
     Some(match decision {
         "" => return None,
         "APPROVED" => "approved".into(),
-        "REVIEW_REQUIRED" => "review required".into(),
+        // Beside the "review" label.
+        "REVIEW_REQUIRED" => "required".into(),
         "CHANGES_REQUESTED" => "changes requested".into(),
         other => plain_line(&other.to_lowercase().replace('_', " ")),
     })
@@ -678,10 +679,7 @@ mod tests {
 
     #[test]
     fn review_and_merge_states_are_plain_words() {
-        assert_eq!(
-            review_words("REVIEW_REQUIRED").as_deref(),
-            Some("review required")
-        );
+        assert_eq!(review_words("REVIEW_REQUIRED").as_deref(), Some("required"));
         assert_eq!(
             review_words("SOMETHING_NEW").as_deref(),
             Some("something new")
