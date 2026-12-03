@@ -50,6 +50,10 @@ fn rail_icon(panel: Panel) -> &'static str {
 /// too small, so a session shown there is always drawn.
 const MIN_RIGHT: u16 = 24;
 
+/// The narrowest the PRs/MRs list gets beside the details: narrower, a
+/// row's title is cut to a word or two, and the details go instead.
+const MIN_PR_LIST: u16 = 24;
+
 /// The widest the sidebar gets on the PRs/MRs panel, unless the details
 /// would be wider than `MAX_PR_DETAILS`.
 const MAX_PRS_SIDEBAR: u16 = 60;
@@ -74,8 +78,9 @@ pub struct Areas {
 /// (22 to 30 columns), or a quarter on a narrow screen (16 to 20), and
 /// leaves the rest to Claude. The PRs/MRs panel has no Claude pane and its
 /// rows are titles, so its sidebar is two fifths of the width, up to
-/// `MAX_PRS_SIDEBAR`, and never narrower than the Worktrees one; on a wide
-/// screen it takes what the details leave past `MAX_PR_DETAILS`.
+/// `MAX_PRS_SIDEBAR`, and never narrower than the Worktrees one or, beside
+/// the details, `MIN_PR_LIST`; on a wide screen it takes what the details
+/// leave past `MAX_PR_DETAILS`.
 pub fn layout(area: Rect, panel: Panel) -> Areas {
     let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let w = main.width;
@@ -97,11 +102,12 @@ pub fn layout(area: Rect, panel: Panel) -> Areas {
     } else {
         0
     };
-    // Too narrow details go to the sidebar.
-    let sidebar_w = if panel == Panel::Prs && w - rail_w - sidebar_w < MIN_RIGHT {
-        w - rail_w
-    } else {
-        sidebar_w
+    // Beside details the list keeps `MIN_PR_LIST`; too narrow details go
+    // to the sidebar.
+    let sidebar_w = match panel {
+        Panel::Prs if w - rail_w < sidebar_w.max(MIN_PR_LIST) + MIN_RIGHT => w - rail_w,
+        Panel::Prs => sidebar_w.max(MIN_PR_LIST),
+        Panel::Worktrees => sidebar_w,
     };
     let [rail, sidebar, right] = Layout::horizontal([
         Constraint::Length(rail_w),
@@ -378,12 +384,12 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             // Read now: sessions start and end while it's open.
             let stakes = app.quit_stakes();
             let mut body = PopupBody::default();
-            if stakes.running > 0 {
-                body.push(Line::from(format!(
-                    "{} running.",
-                    count(stakes.running, "Claude session")
-                )));
-            }
+            // The question first, as every confirmation has it, so a short
+            // screen never loses it.
+            body.push(Line::from(match stakes.running {
+                0 => "Quit?".to_string(),
+                n => format!("Quit and stop {}?", count(n, "Claude session")),
+            }));
             if stakes.creating {
                 body.push(Line::from("A worktree is being created."));
             }
@@ -393,12 +399,6 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             if stakes.is_none() {
                 body.push(Line::from("Nothing is running any more."));
             }
-            body.push(Line::from(match stakes.running {
-                0 if stakes.is_none() => "Quit?",
-                0 => "Quit anyway?",
-                1 => "Quit and stop it?",
-                _ => "Quit and stop them?",
-            }));
             body.feedback();
             push_too_soon(&mut body, app);
             draw_popup(f, " Quit ", body, &confirm_hints(&[("y q", &["quit"])]));
@@ -435,7 +435,8 @@ const CANCEL: (&str, &str) = ("", "other keys cancel");
 /// it does in ways from longest to shortest: every key, then that the
 /// others cancel, each said shorter step by step. The last says that `esc`
 /// cancels, which stays true where the border leaves out keys between the
-/// first and it (see `fit_hints`), as "other keys" would not.
+/// first and it (see `fit_hints`), as "other keys" would not. On the
+/// narrowest borders, `esc` and then the keys go without their words.
 fn confirm_hints<'a>(keys: &[(&'a str, &[&'a str])]) -> Vec<Vec<(&'a str, &'a str)>> {
     let steps = keys.iter().map(|(_, says)| says.len()).max().unwrap_or(1);
     let at = |step: usize| -> Vec<(&'a str, &'a str)> {
@@ -449,6 +450,11 @@ fn confirm_hints<'a>(keys: &[(&'a str, &[&'a str])]) -> Vec<Vec<(&'a str, &'a st
         hints.push([at(step), vec![("", "others cancel")]].concat());
     }
     hints.push([at(steps - 1), vec![("esc", "cancel")]].concat());
+    // Narrower, the keys alone, `esc` first, as it reads as cancel by
+    // itself: on a narrow screen both ways out stay named.
+    hints.push([at(steps - 1), vec![("esc", "")]].concat());
+    let bare: Vec<_> = keys.iter().map(|&(key, _)| (key, "")).collect();
+    hints.push([bare, vec![("esc", "")]].concat());
     hints
 }
 
@@ -635,6 +641,12 @@ fn help_lines(
 /// keeping its spans' styles. A word wider than a line is broken where it
 /// reads best (see `break_word`) rather than wherever the line ends.
 fn wrap_line(line: &Line, width: usize) -> Vec<Line<'static>> {
+    wrap_hanging(line, width, 0)
+}
+
+/// `wrap_line` with the lines after the first `indent` columns in, under
+/// the text after a mark such as `⚠ `.
+fn wrap_hanging(line: &Line, width: usize, indent: usize) -> Vec<Line<'static>> {
     // Its words, each in styled pieces, as a word may run across spans.
     let mut words: Vec<Vec<Span<'static>>> = vec![vec![]];
     for span in &line.spans {
@@ -648,15 +660,24 @@ fn wrap_line(line: &Line, width: usize) -> Vec<Line<'static>> {
             }
         }
     }
+    let room = width.saturating_sub(indent).max(1);
     let mut lines: Vec<Vec<Span<'static>>> = vec![vec![]];
     // Columns used on the last line, and whether a word is on it yet (a
     // leading space is a word too, an empty one).
     let (mut used, mut started) = (0, false);
-    for word in words.into_iter().flat_map(|w| break_spans(w, width)) {
+    for word in words.into_iter().flat_map(|w| break_spans(w, room)) {
         let w: usize = word.iter().map(Span::width).sum();
         if started && used + 1 + w > width {
-            lines.push(vec![]);
-            (used, started) = (0, false);
+            // Spaces never start a line: where they don't fit, they go.
+            if w == 0 {
+                continue;
+            }
+            lines.push(if indent > 0 {
+                vec![Span::raw(" ".repeat(indent))]
+            } else {
+                vec![]
+            });
+            (used, started) = (indent, false);
         }
         let last = lines.last_mut().expect("never empty");
         if started {
@@ -715,7 +736,8 @@ fn wrap_words(text: &str, width: usize) -> Vec<String> {
         } else if Line::from(format!("{line} {word}")).width() <= width {
             line.push(' ');
             line.push_str(word);
-        } else {
+        } else if !word.is_empty() {
+            // Spaces never start a line: where they don't fit, they go.
             lines.push(word.to_string());
         }
     }
@@ -1021,6 +1043,18 @@ fn rail_news(app: &App) -> Option<Span<'static>> {
 fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     // As the Worktrees panel's rows have it.
     let room = usize::from(area.width).saturating_sub(2 + SELECTED.width() + 1 + 1);
+    // PRs/MRs' local marks line up just after the longest row, not at the
+    // list's far edge, away from the titles they mark.
+    let pr_room = app
+        .pr_rows
+        .iter()
+        .filter_map(|row| match *row {
+            PrRow::Pr(r, p) => app.pr(r, p).map(|pr| pr_item_width(pr) + LOCAL.width() + 1),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(room)
+        .min(room);
     let items: Vec<ListItem> = app
         .pr_rows
         .iter()
@@ -1087,7 +1121,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                 }
             }
             PrRow::Pr(r, p) => match app.pr(r, p) {
-                Some(pr) => pr_item(pr, is_local(app, r, pr), room),
+                Some(pr) => pr_item(pr, is_local(app, r, pr), pr_room),
                 None => ListItem::new(Line::default()),
             },
         })
@@ -1128,14 +1162,25 @@ fn is_local(app: &App, r: usize, pr: &PullRequest) -> bool {
             .any(|w| w.branch.as_deref() == Some(pr.source.as_str()))
 }
 
+/// A PR/MR's `#number ` (GitHub) or `!iid ` (GitLab), as its row has it.
+fn pr_number(pr: &PullRequest) -> String {
+    format!("{}{} ", pr.forge.sign(), pr.number)
+}
+
+/// The columns a PR/MR's row takes whole, without its local mark.
+fn pr_item_width(pr: &PullRequest) -> usize {
+    2 + pr_number(pr).width() + pr.shown_title().width()
+}
+
 /// A PR/MR's row within `room` columns: the draft mark (or a gap of the
 /// same width, so numbers line up), `#number` (GitHub) or `!iid` (GitLab),
 /// the title (without a draft's `Draft:`), and the local mark at the end of
-/// the row, so the marks line up. The title keeps at least `MIN_TITLE`
-/// columns before the local mark, which gives way first.
+/// the room, so the marks of rows given the same room line up. The title
+/// keeps at least `MIN_TITLE` columns before the local mark, which gives
+/// way first.
 fn pr_item(pr: &PullRequest, local: bool, room: usize) -> ListItem<'static> {
     const MIN_TITLE: usize = 3;
-    let number = format!("{}{} ", pr.forge.sign(), pr.number);
+    let number = pr_number(pr);
     let draft = if pr.draft { DRAFT } else { " " };
     let title_room = room.saturating_sub(2 + number.width());
     let mark = if local && title_room >= MIN_TITLE + 2 {
@@ -1612,26 +1657,57 @@ fn render_details_scrolled(
     };
     // Wrapped here, so a row is a line, and a word too long for one is
     // broken where it reads best.
-    let lines: Vec<Line> = lines
+    let mut lines: Vec<Line> = lines
         .iter()
         .flat_map(|l| wrap_line(l, usize::from(width)))
         .collect();
-    let full_height = lines.len() as u16;
-    // The text's row `row` leads into the next.
-    let ends_lead = |row: u16| lines.get(usize::from(row)).is_some_and(leads);
-    let text = Paragraph::new(lines.clone());
     // Details put their content first: on a short screen the key hints
     // (also in help) go rather than take over a quarter of the box from
     // text that doesn't fit.
     let hints_height =
-        if full_height + hints_height > inner.height && hints_height * 4 > inner.height {
+        if lines.len() as u16 + hints_height > inner.height && hints_height * 4 > inner.height {
             0
         } else {
             hints_height
         };
+    let room = inner.height.saturating_sub(hints_height);
+    // Where leaving out blank lines between paragraphs, the lowest first,
+    // lets it all fit, they go rather than what's after them.
+    let blanks: Vec<usize> = (1..lines.len())
+        .filter(|&i| lines[i].width() == 0)
+        .collect();
+    let over = (lines.len() as u16).saturating_sub(room);
+    if over > 0 && usize::from(over) <= blanks.len() {
+        for &i in blanks.iter().rev().take(usize::from(over)) {
+            lines.remove(i);
+        }
+    }
+    // Cut unscrolled, it is cut right after text: blank lines at the cut
+    // (and above a heading or label the note covers) go, so the note on
+    // the last row isn't set apart from the text it cuts. Scrolled details
+    // keep them, so pages stay the same.
+    let room_rows = usize::from(room);
+    while scroll.is_none() && room_rows >= 2 && lines.len() > room_rows {
+        let k = room_rows - 2;
+        let blank = |i: usize| lines[i].width() == 0;
+        let gap = if blank(k) {
+            k
+        } else if leads(&lines[k]) && k >= 1 && blank(k - 1) {
+            k - 1
+        } else {
+            break;
+        };
+        if gap == 0 {
+            break;
+        }
+        lines.remove(gap);
+    }
+    let full_height = lines.len() as u16;
+    // The text's row `row` leads into the next.
+    let ends_lead = |row: u16| lines.get(usize::from(row)).is_some_and(leads);
+    let text = Paragraph::new(lines.clone());
     // A long prompt is cut, with a note saying so, rather than pushing the
     // keys out of view.
-    let room = inner.height.saturating_sub(hints_height);
     let max_scroll = full_height.saturating_sub(room);
     let scrolled = scroll.unwrap_or(0).min(max_scroll);
     let text = text.scroll((scrolled, 0));
@@ -1644,38 +1720,36 @@ fn render_details_scrolled(
     .areas(inner);
     f.render_widget(text, text_area);
     // Scrolled down, the first line says what is above, as the last says
-    // what is below.
-    let above = scroll.is_some() && scrolled > 0 && text_area.height >= 2;
+    // what is below, where that leaves a line between them.
+    let above = scroll.is_some() && scrolled > 0 && text_area.height >= 3;
     // How many lines the bottom note covers.
     let mut covered = 0u16;
-    if cut && text_area.height > 0 {
-        let mut last = Rect {
+    // A single row shows a line rather than only a note about others.
+    if cut && text_area.height >= 2 {
+        // On the last row, where it ends the text as the hints' blank line
+        // or the box's border would.
+        let last = Rect {
             y: text_area.bottom() - 1,
             height: 1,
             ..text_area
         };
-        let mut more = text_height - text_area.height + 1;
         f.render_widget(Clear, last);
         covered = 1;
-        // Right under the text it cuts: not after a paragraph's blank line
-        // (scrolled details keep those, so a page ends at the note), nor
-        // under a heading or label whose text it cuts, which it covers too.
-        let (left, right) = (last.x, last.right());
-        let blank =
-            |f: &mut Frame, y: u16| (left..right).all(|x| f.buffer_mut()[(x, y)].symbol() == " ");
+        // It covers a heading or label whose text it cuts, as long as a
+        // line above stays in view, leaving its row blank.
+        let top = text_area.y + u16::from(above);
+        let mut y = last.y;
         // Scrolled, it covers one such line at most, which paging allows
         // for.
-        let top = text_area.y + u16::from(above);
-        while last.y > top
-            && (scroll.is_none() && blank(f, last.y - 1)
-                || ends_lead(scrolled + last.y - 1 - text_area.y)
-                    && (scroll.is_none() || covered == 1))
+        while y > top + 1
+            && ends_lead(scrolled + y - 1 - text_area.y)
+            && (scroll.is_none() || covered == 1)
         {
-            last.y -= 1;
-            more += 1;
+            y -= 1;
             covered += 1;
-            f.render_widget(Clear, last);
+            f.render_widget(Clear, Rect { y, ..last });
         }
+        let more = text_height - text_area.height + covered;
         f.render_widget(
             Paragraph::new(cut_note(more, scroll.is_some(), last.width)),
             last,
@@ -1700,13 +1774,34 @@ fn render_details_scrolled(
     // Pages meet: a page down starts with the first line the bottom note
     // covered (the top note now covering the one before it), and a page up
     // ends with the line the top note covered. Its bottom note covers two
-    // where that line is a heading or label, which can't show above it: it
-    // shows the line after it again instead.
+    // where that line is a heading or label it can (a line above stays in
+    // view), which can't show above it: it shows the line after it again
+    // instead.
+    let page_up_covers_two = ends_lead(scrolled) && {
+        let up = scrolled.saturating_sub(room.saturating_sub(2));
+        room >= 3 + u16::from(up > 0 && room >= 3)
+    };
+    let mut page_down = room.saturating_sub(1 + covered.max(1)).max(1);
+    let mut page_up = room
+        .saturating_sub(2 + u16::from(page_up_covers_two))
+        .max(1);
+    // And no page shows only its notes and blank lines: a page down starts
+    // past a blank line (under the top note), and a page up whose lines
+    // would all be blank goes past them too (under the bottom note).
+    let first_shown = |at: u16| at + u16::from(at > 0 && room >= 3);
+    let blank_at = |row: u16| lines.get(usize::from(row)).is_some_and(|l| l.width() == 0);
+    while scrolled + page_down < max_scroll && blank_at(first_shown(scrolled + page_down)) {
+        page_down += 1;
+    }
+    while scrolled > page_up
+        && (first_shown(scrolled - page_up)..(scrolled - page_up + room).saturating_sub(1))
+            .all(blank_at)
+    {
+        page_up += 1;
+    }
     DetailsView {
-        page_down: room.saturating_sub(1 + covered.max(1)).max(1),
-        page_up: room
-            .saturating_sub(2 + u16::from(ends_lead(scrolled)))
-            .max(1),
+        page_down,
+        page_up,
         max: max_scroll,
     }
 }
@@ -2043,11 +2138,16 @@ fn hanging(first: Vec<Span<'static>>, text: &str, style: Style, room: usize) -> 
 
 /// `word` in pieces of at most `room` columns. A break goes where a URL
 /// reads best, just after the last `/`, `.`, `-`, `_`, `?`, `&`, `=` or `#`
-/// in the piece's second half that a letter or digit follows; else where
-/// the room ends, moved back to before a letter or digit if it can be, so
-/// a line doesn't start with `).`.
+/// in the piece's second half that a letter, digit or wide character (an
+/// emoji) follows; else where the room ends, moved back to before one if
+/// it can be, so a line doesn't start with `).`. The last break moves back
+/// further where it would leave the last piece under a quarter of the
+/// room, so a line isn't left with a letter or two. A character wider than
+/// the room is a piece of its own (and is cut when drawn).
 fn break_word(word: &str, room: usize) -> Vec<String> {
-    let starts_word = |g: &str| g.chars().next().is_some_and(char::is_alphanumeric);
+    // A letter or digit, or a wide character such as an emoji.
+    let starts_word =
+        |g: &str| g.chars().next().is_some_and(char::is_alphanumeric) || g.width() > 1;
     let separator = |g: &str| matches!(g, "/" | "." | "-" | "_" | "?" | "&" | "=" | "#");
     let mut pieces = vec![];
     let mut left = word;
@@ -2063,15 +2163,42 @@ fn break_word(word: &str, room: usize) -> Vec<String> {
             })
             .count()
             .max(1);
+        if fit == graphemes.len() {
+            break;
+        }
+        // Breaks before grapheme `k`: before a letter or digit, best after
+        // a separator.
         let starts = |k: usize| starts_word(graphemes[k].1);
+        let after_separator = |k: usize| starts(k) && separator(graphemes[k - 1].1);
+        let rest = |k: usize| left[graphemes[k].0..].width();
         // Pieces of at least half the room never fit two to a line, so the
         // spaces put between them never show.
         let half = fit.div_ceil(2);
-        let at = (half..=fit)
+        let mut at = (half..=fit)
             .rev()
-            .find(|&k| starts(k) && separator(graphemes[k - 1].1))
+            .find(|&k| after_separator(k))
             .or_else(|| (half..=fit).rev().find(|&k| starts(k)))
             .unwrap_or(fit);
+        // The last two pieces are wider than the room together, so either
+        // may be under half of it, as long as the piece before can't take
+        // the first one beside it.
+        let quarter = room.div_ceil(4);
+        if rest(at) < quarter {
+            let alone = |k: usize| {
+                pieces
+                    .last()
+                    .is_none_or(|p: &String| p.width() + 1 + left[..graphemes[k].0].width() > room)
+            };
+            let even = |k: &usize| (quarter..=room).contains(&rest(*k)) && alone(*k);
+            if let Some(k) = (1..at)
+                .rev()
+                .filter(even)
+                .find(|&k| after_separator(k))
+                .or_else(|| (1..at).rev().filter(even).find(|&k| starts(k)))
+            {
+                at = k;
+            }
+        }
         let (piece, rest) = left.split_at(graphemes[at].0);
         pieces.push(piece.to_string());
         left = rest;
@@ -2163,7 +2290,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         text
     };
     let room = usize::from(area.width).saturating_sub(left.width());
-    left.push_span(Span::styled(ellipsize_end(&text, room), style));
+    left.push_span(Span::styled(ellipsize_keeping_key(&text, room), style));
 
     // Only offered where it opens help: popups and inputs take `?`
     // themselves. The PRs/MRs panel names its way back too, as nothing
@@ -2202,6 +2329,25 @@ fn ellipsize_end(s: &str, max: usize) -> String {
     let mut out = take_width(s.graphemes(true), max - 1);
     out.push('…');
     out
+}
+
+/// Cut a status message to at most `max` columns like [`ellipsize_words`],
+/// but keeping a closing "press X..." whole where that leaves a few words
+/// before it: the key it asks for is what the message is for.
+fn ellipsize_keeping_key(s: &str, max: usize) -> String {
+    const MIN_HEAD: usize = 8;
+    if s.width() <= max {
+        return s.to_string();
+    }
+    match s.rfind("press ").map(|i| s.split_at(i)) {
+        Some((head, tail)) if !head.trim().is_empty() && max >= tail.width() + 1 + MIN_HEAD => {
+            format!(
+                "{} {tail}",
+                ellipsize_words(head.trim_end(), max - tail.width() - 1)
+            )
+        }
+        _ => ellipsize_words(s, max),
+    }
 }
 
 /// Cut `s` to at most `max` columns, keeping its start and its end (the
@@ -2342,7 +2488,7 @@ impl<'a> PopupBody<'a> {
 
 /// `area`'s middle `width` columns, `height` rows from `top` (within it).
 fn placed(area: Rect, width: u16, top: u16, height: u16) -> Rect {
-    let w = width.min(area.width.saturating_sub(2));
+    let w = width.min(area.width);
     let h = height.min(area.height);
     Rect {
         x: area.x + (area.width - w) / 2,
@@ -2412,7 +2558,8 @@ fn fit_hints<'a>(hints: &[(&'a str, &'a str)], width: usize) -> Vec<(&'a str, &'
 /// Key hints, "key action · key action": keys bold, actions in the
 /// normal text colour and only the separators dim, so they stay legible on
 /// light themes too (where dim text fades). A hint with no key is just its
-/// words. `pad` adds a space at each end, for a border.
+/// words, and one with no action just its key. `pad` adds a space at each
+/// end, for a border.
 fn hint_line(hints: &[(&str, &str)], pad: bool) -> Line<'static> {
     // On a border, a title takes the border's style (dim, or the accent
     // colour) unless its spans say otherwise.
@@ -2427,9 +2574,13 @@ fn hint_line(hints: &[(&str, &str)], pad: bool) -> Line<'static> {
         }
         if !key.is_empty() {
             spans.push(Span::styled(key.to_string(), text.bold()));
+        }
+        if !key.is_empty() && !action.is_empty() {
             spans.push(Span::raw(" "));
         }
-        spans.push(Span::styled(action.to_string(), text));
+        if !action.is_empty() {
+            spans.push(Span::styled(action.to_string(), text));
+        }
     }
     if pad {
         spans.push(Span::raw(" "));
@@ -2473,9 +2624,12 @@ fn popup_fit_width(screen_width: u16, lines: &[Line], hint: &[(&str, &str)]) -> 
 /// status bar, with the first of `hints` that fits on its bottom border:
 /// every one of a confirmation's hints names all its keys, shorter step by
 /// step. On a short screen it gives up its margin rows and its spare lines
-/// (see `Spare`) as it must. It is placed by what it says before its
-/// feedback, so a refusal or a key too soon grows it downward rather than
-/// moving its question.
+/// (see `Spare`) as it must, then its margin columns and then its padding,
+/// so lines wrap less. Where even that leaves it too tall, it keeps its
+/// question (its first line) and what a key press did, and shows as much
+/// of the rest as fits, ending what it leaves out with "…". It is placed
+/// by what it says before its feedback, so a refusal or a key too soon
+/// grows it downward rather than moving its question.
 fn draw_popup(f: &mut Frame, title: &str, mut body: PopupBody, hints: &[Vec<(&str, &str)>]) {
     // Nothing to set apart at the end.
     while body
@@ -2488,10 +2642,7 @@ fn draw_popup(f: &mut Frame, title: &str, mut body: PopupBody, hints: &[Vec<(&st
     let area = above_status(f.area());
     let longest = hints.first().map_or(&[][..], Vec::as_slice);
     let all: Vec<Line> = body.lines.iter().map(|(l, _)| l.clone()).collect();
-    let width = popup_fit_width(f.area().width, &all, longest);
-    let text_width = usize::from(width.saturating_sub(POPUP_CHROME));
-    let wrapped: Vec<Vec<Line>> = all.iter().map(|l| wrap_line(l, text_width)).collect();
-    let rows: Vec<u16> = wrapped.iter().map(|w| w.len() as u16).collect();
+    let feedback = body.feedback.unwrap_or(all.len()).min(all.len());
     // The spare lines in the order they go: the least needed first, the
     // last of a kind before the others.
     let mut spare: Vec<(Spare, usize)> = body
@@ -2501,25 +2652,51 @@ fn draw_popup(f: &mut Frame, title: &str, mut body: PopupBody, hints: &[Vec<(&st
         .filter_map(|(i, (_, s))| s.map(|s| (s, i)))
         .collect();
     spare.sort_by(|a, b| b.cmp(a));
-    // How many of them go for it to fit in `max` rows, if it can.
-    let to_drop = |max: u16| {
-        let mut height = rows.iter().sum::<u16>() + 2;
+    // Each line's rows, `width` columns wide with `pad` columns of padding
+    // each side.
+    let wrap = |width: u16, pad: u16| -> Vec<Vec<Line<'static>>> {
+        let text_width = usize::from(width.saturating_sub(2 + 2 * pad));
+        all.iter().map(|l| wrap_popup_line(l, text_width)).collect()
+    };
+    // How many spare lines go for `wrapped` to fit in `max` rows, if it
+    // can.
+    let to_drop = |wrapped: &[Vec<Line>], max: u16| {
+        let rows = |i: usize| wrapped[i].len() as u16;
+        let mut height = (0..wrapped.len()).map(rows).sum::<u16>() + 2;
         for (n, &(_, i)) in spare.iter().enumerate() {
             if height <= max {
                 return Some(n);
             }
-            height -= rows[i];
+            height -= rows(i);
         }
         (height <= max).then_some(spare.len())
     };
-    let n = to_drop(area.height.saturating_sub(2))
-        .or_else(|| to_drop(area.height))
-        .unwrap_or(spare.len());
+    let padded = popup_fit_width(f.area().width, &all, longest);
+    let content = all.iter().map(Line::width).max().unwrap_or(0);
+    // Without padding or margin columns.
+    let bare = (content.max(hint_line(longest, false).width()) as u16 + 2)
+        .min(POPUP_MAX)
+        .min(area.width);
+    // Width, padding and rows, roomiest first: with margin rows, without
+    // them, without margin columns, and without padding either.
+    let tries = [
+        (padded, 1, area.height.saturating_sub(2)),
+        (padded, 1, area.height),
+        ((bare + 2).min(POPUP_MAX).min(area.width), 1, area.height),
+        (bare, 0, area.height),
+    ];
+    let (width, pad, wrapped, n) = tries
+        .iter()
+        .find_map(|&(width, pad, max)| {
+            let wrapped = wrap(width, pad);
+            to_drop(&wrapped, max).map(|n| (width, pad, wrapped, n))
+        })
+        .unwrap_or_else(|| (bare, 0, wrap(bare, 0), spare.len()));
     let dropped: Vec<usize> = spare[..n].iter().map(|&(_, i)| i).collect();
     let kept = |i: &usize| !dropped.contains(i);
-    let feedback = body.feedback.unwrap_or(all.len()).min(all.len());
-    let height = (0..all.len()).filter(kept).map(|i| rows[i]).sum::<u16>() + 2;
-    let stable = (0..feedback).filter(kept).map(|i| rows[i]).sum::<u16>() + 2;
+    let rows = |i: usize| wrapped[i].len() as u16;
+    let height = (0..all.len()).filter(kept).map(rows).sum::<u16>() + 2;
+    let stable = (0..feedback).filter(kept).map(rows).sum::<u16>() + 2;
     let top = area.y + area.height.saturating_sub(stable) / 2;
     // Off the panels' borders, where it has the rows to spare.
     let bounds = if height + 2 <= area.height {
@@ -2532,16 +2709,109 @@ fn draw_popup(f: &mut Frame, title: &str, mut body: PopupBody, hints: &[Vec<(&st
         area
     };
     let popup = placed(bounds, width, top, height);
-    let lines: Vec<Line> = wrapped
+    // Each row, with the line it is part of.
+    let rows: Vec<(usize, Line)> = wrapped
         .into_iter()
         .enumerate()
         .filter(|(i, _)| kept(i))
-        .flat_map(|(_, l)| l)
+        .flat_map(|(i, l)| l.into_iter().map(move |l| (i, l)))
         .collect();
+    let text_width = usize::from(popup.width.saturating_sub(2 + 2 * pad));
+    let lines = cut_popup(rows, feedback, popup.height.saturating_sub(2), text_width);
     clear_popup(f, popup);
     let hint = pick_hint(hints, popup.width);
-    let block = popup_block(title, &hint, popup.width).padding(Padding::horizontal(1));
+    let block = popup_block(title, &hint, popup.width).padding(Padding::horizontal(pad));
     f.render_widget(Paragraph::new(lines).block(block), popup);
+}
+
+/// A popup line in rows of at most `width` columns, those after the first
+/// under the text after its mark (`⚠ `, `✗ `, a spinner...) where that
+/// leaves a usable width.
+fn wrap_popup_line(line: &Line, width: usize) -> Vec<Line<'static>> {
+    let text = line.to_string();
+    let indent = match text.split_once(' ') {
+        Some((mark, _))
+            if mark.graphemes(true).count() == 1
+                && !mark.is_ascii()
+                && !mark.chars().any(char::is_alphanumeric)
+                && width >= mark.width() + 1 + 8 =>
+        {
+            mark.width() + 1
+        }
+        _ => 0,
+    };
+    wrap_hanging(line, width, indent)
+}
+
+/// A popup's `rows` (each with the line it is part of) in at most `max`
+/// rows `width` wide: all of them where they fit, else its question (line
+/// 0) and what a key did (lines from `feedback` on) first, then as many of
+/// the others as fit. A row followed by any left out ends with "…".
+fn cut_popup(
+    rows: Vec<(usize, Line<'static>)>,
+    feedback: usize,
+    max: u16,
+    width: usize,
+) -> Vec<Line<'static>> {
+    let max = usize::from(max);
+    if rows.len() <= max {
+        return rows.into_iter().map(|(_, l)| l).collect();
+    }
+    let rank = |line: usize| match line {
+        0 => 0,
+        _ if line >= feedback => 1,
+        _ => 2,
+    };
+    let mut order: Vec<usize> = (0..rows.len()).collect();
+    // Stable: in each rank, the first rows first.
+    order.sort_by_key(|&r| rank(rows[r].0));
+    let mut shown = vec![false; rows.len()];
+    for &r in order.iter().take(max) {
+        shown[r] = true;
+    }
+    let mut out = vec![];
+    for (r, (_, line)) in rows.into_iter().enumerate() {
+        if !shown[r] {
+            continue;
+        }
+        let cut_after = shown.get(r + 1) == Some(&false);
+        out.push(if cut_after {
+            ellipsized(line, width)
+        } else {
+            line
+        });
+    }
+    out
+}
+
+/// `line` ending with "…" within `width` columns, cut as it must be.
+fn ellipsized(line: Line<'static>, width: usize) -> Line<'static> {
+    let text = line.to_string();
+    let mut keep = take_width(text.graphemes(true), width.saturating_sub(1)).len();
+    // A word cut short goes whole, where a word comes before it.
+    if keep < text.len() && !text[keep..].starts_with(' ') {
+        let indent = text.len() - text.trim_start().len();
+        if let Some(space) = text[..keep].rfind(' ').filter(|&i| i > indent) {
+            keep = space;
+        }
+    }
+    // No space left before the "…".
+    let keep = text[..keep].trim_end().len();
+    let mut spans: Vec<Span> = vec![];
+    let mut at = 0;
+    for span in &line.spans {
+        let (from, to) = (at, at + span.content.len());
+        at = to;
+        if from < keep {
+            spans.push(Span::styled(
+                span.content[..to.min(keep) - from].to_string(),
+                span.style,
+            ));
+        }
+    }
+    let style = spans.last().map_or(Style::new(), |s| s.style);
+    spans.push(Span::styled("…", style));
+    Line::from(spans).style(line.style)
 }
 
 /// Clear `area` for a popup, and blank a wide character just left of it
@@ -2585,20 +2855,26 @@ enum Below<'a> {
 }
 
 /// Tab's `matches` laid out whole, two spaces apart, in at most `rows`
-/// rows `width` wide; when they don't all fit, the last row says how
-/// many more there are.
-fn matches_note(matches: &[String], width: u16, rows: u16) -> Paragraph<'static> {
+/// rows `width` wide; when they don't all fit, the last row ends saying
+/// how many more there are, after as many as fit before that.
+fn matches_note(matches: &[String], width: u16, rows: u16) -> Vec<Line<'static>> {
     const GAP: &str = "  ";
     let width = usize::from(width);
     let rows = usize::from(rows);
+    let join = |row: &str, entry: &str| {
+        if row.is_empty() {
+            entry.to_string()
+        } else {
+            format!("{row}{GAP}{entry}")
+        }
+    };
     // Each row and how many entries it holds.
     let mut laid: Vec<(String, usize)> = vec![];
     for m in matches {
         let entry = ellipsize_end(m, width);
         match laid.last_mut() {
-            Some((row, n)) if row.width() + GAP.len() + entry.width() <= width => {
-                row.push_str(GAP);
-                row.push_str(&entry);
+            Some((row, n)) if join(row, &entry).width() <= width => {
+                *row = join(row, &entry);
                 *n += 1;
             }
             _ => laid.push((entry, 1)),
@@ -2606,21 +2882,33 @@ fn matches_note(matches: &[String], width: u16, rows: u16) -> Paragraph<'static>
     }
     if laid.len() > rows {
         laid.truncate(rows.saturating_sub(1));
-        let shown: usize = laid.iter().map(|(_, n)| n).sum();
+        let mut shown: usize = laid.iter().map(|(_, n)| n).sum();
         if rows > 0 {
-            laid.push((format!("… {} more", matches.len() - shown), 0));
+            let more = |shown: usize| format!("… {} more", matches.len() - shown);
+            let mut row = String::new();
+            for m in &matches[shown..] {
+                let with = join(&row, &ellipsize_end(m, width));
+                if join(&with, &more(shown + 1)).width() > width {
+                    break;
+                }
+                row = with;
+                shown += 1;
+            }
+            laid.push((ellipsize_end(&join(&row, &more(shown)), width), 0));
         }
     }
-    Paragraph::new(
-        laid.into_iter()
-            .map(|(row, _)| Line::from(row.dim()))
-            .collect::<Vec<_>>(),
-    )
+    laid.into_iter()
+        .map(|(row, _)| Line::from(row.dim()))
+        .collect()
 }
 
 /// A text input box above the status bar that grows with its content up
-/// to 60% of the screen height, scrolled so the cursor stays visible, with
-/// `below` (an error, or Tab's choices) under the input.
+/// to the screen's height, scrolled so the cursor stays visible, with
+/// `below` (an error, or Tab's choices) under the input. Where it doesn't
+/// all fit, it gives up first the blank line under its label, then rows
+/// of the input past its cursor's, then Tab's choices past their first
+/// row, then the label past its first, always keeping a row each for the
+/// input, what's below and the label, and an error whole.
 fn draw_input(
     f: &mut Frame,
     title: &str,
@@ -2639,27 +2927,57 @@ fn draw_input(
     let cols = usize::from(inner_width.saturating_sub(1));
     let rows = input.rows(cols);
     let text_height = rows.len() as u16;
-    let max_height = (area.height * 3 / 5).max(min_height).min(area.height);
-    // What's below gets the room the label, the borders and the input
-    // leave: up to 3 rows of the input for Tab's choices, and only one for
-    // an error, which always shows (the input scrolls to its cursor).
-    let input_keeps = match below {
-        Some(Below::Error(_)) => 1,
-        _ => text_height.clamp(1, 3),
+    let label_lines = wrap_line(&Line::from(label.to_string()), usize::from(inner_width));
+    let error = matches!(below, Some(Below::Error(_)));
+    let below_lines = match below {
+        Some(Below::Error(e)) => wrap_popup_line(
+            &Line::from(format!("✗ {e}").red()),
+            usize::from(inner_width),
+        ),
+        Some(Below::Matches(m)) => matches_note(m, inner_width, u16::MAX),
+        None => vec![],
     };
-    let below_room = max_height.saturating_sub(4 + input_keeps).max(1);
-    let below = below.map(|b| match b {
-        Below::Error(e) => Paragraph::new(format!("✗ {e}").red()).wrap(Wrap { trim: false }),
-        Below::Matches(m) => matches_note(m, inner_width, below_room),
-    });
-    let below_height = below
-        .as_ref()
-        .map_or(0, |b| b.line_count(inner_width) as u16)
-        .min(below_room);
-    // Borders, and the label with a blank line under it.
-    let height = (text_height + below_height + 4)
+    let (label_full, below_full) = (label_lines.len() as u16, below_lines.len() as u16);
+    // Borders, the label with a blank line under it, the input and what's
+    // below.
+    let height = (label_full + 1 + text_height + below_full + 2)
         .max(min_height)
-        .min(max_height);
+        .min(area.height);
+    // Its rows, shared out as they matter.
+    let mut room = height.saturating_sub(2);
+    let mut take = |want: u16| {
+        let t = want.min(room);
+        room -= t;
+        t
+    };
+    let mut input_rows = take(1);
+    let mut below_rows = take(below_full.min(1));
+    let mut label_rows = take(label_full.min(1));
+    if error {
+        below_rows += take(below_full - below_rows);
+    }
+    label_rows += take(label_full - label_rows);
+    input_rows += take(text_height.min(3).saturating_sub(input_rows));
+    below_rows += take(below_full - below_rows);
+    // The input's own area takes what the others leave.
+    take(text_height.saturating_sub(input_rows));
+    let gap = take(1);
+    // `rows` lines of `lines`, the last ending with "…" if any are left out.
+    let cut = |mut lines: Vec<Line<'static>>, rows: u16| {
+        let rows = usize::from(rows);
+        if lines.len() > rows {
+            lines.truncate(rows);
+            if let Some(last) = lines.pop() {
+                lines.push(ellipsized(last, usize::from(inner_width)));
+            }
+        }
+        lines
+    };
+    let label_lines = cut(label_lines, label_rows);
+    let below_lines = match below {
+        Some(Below::Matches(m)) => matches_note(m, inner_width, below_rows),
+        _ => cut(below_lines, below_rows),
+    };
 
     let area = centered(area, width, height);
     clear_popup(f, area);
@@ -2668,13 +2986,12 @@ fn draw_input(
     f.render_widget(block, area);
 
     let [label_area, input_area, below_area] = Layout::vertical([
-        Constraint::Length(2),
+        Constraint::Length(label_rows + gap),
         Constraint::Min(1),
-        Constraint::Length(below_height),
+        Constraint::Length(below_rows),
     ])
     .areas(inner);
-    // Wrapped into its blank line rather than cut, on a narrow screen.
-    f.render_widget(Paragraph::new(label).wrap(Wrap { trim: true }), label_area);
+    f.render_widget(Paragraph::new(label_lines), label_area);
 
     // The cursor is a block: over the character it's on, or after the
     // line's end.
@@ -2707,9 +3024,7 @@ fn draw_input(
         })
         .collect();
     f.render_widget(Paragraph::new(lines), input_area);
-    if let Some(below) = below {
-        f.render_widget(below, below_area);
-    }
+    f.render_widget(Paragraph::new(below_lines), below_area);
 }
 
 #[cfg(test)]
@@ -2776,8 +3091,10 @@ mod tests {
             (35, 16, 31, true),
             (36, 16, 32, true),
             (43, 16, 39, true),
-            (44, 16, 16, true),
-            (50, 16, 20, true),
+            (44, 16, 40, true),
+            (50, 16, 46, true),
+            (51, 16, 47, true),
+            (52, 16, 24, true),
             (60, 16, 24, true),
             (79, 19, 30, true),
             (80, 22, 32, true),
@@ -3237,11 +3554,11 @@ mod tests {
         let lines = pr_panel(&mut app);
         assert_eq!(lines[0], "▌ repo (3)", "{lines:?}");
         assert_eq!(lines[1], "    #12 Add the thing", "{lines:?}");
-        // A draft has its mark; a worktree on the branch has its own.
-        // At the row's end, a column of gutter after it, so marks line up.
+        // A draft has its mark; a worktree on the branch has its own,
+        // just past the longest title, so marks line up near the titles.
         assert_eq!(
             lines[2],
-            format!("  ✎ #13 WIP{}⎇", " ".repeat(45)),
+            format!("  ✎ #13 WIP{}⎇", " ".repeat(11)),
             "{lines:?}"
         );
         assert_eq!(lines[3], "    !7 Do it", "{lines:?}");
@@ -3331,9 +3648,10 @@ mod tests {
         let rows = pr_panel(&mut app);
         assert_eq!(rows[1], "    !7 Do it", "{rows:?}");
         assert_eq!(rows[2], "    #8 From a fork", "{rows:?}");
+        // Just after the longest title, not at the list's far edge.
         assert_eq!(
             rows[3],
-            format!("▌   #9 Ours{}⎇", " ".repeat(45)),
+            format!("▌   #9 Ours{}⎇", " ".repeat(8)),
             "{rows:?}"
         );
     }
@@ -3542,7 +3860,7 @@ mod tests {
         };
         // The hints would take three of nine lines, or most of them on a
         // narrow screen: the content gets them.
-        for (w, h) in [(200, 12), (44, 12)] {
+        for (w, h) in [(200, 12), (52, 12)] {
             assert!(!hinted(&mut app, w, h), "{w}x{h}");
             let all = render(&mut app, w, h).join("\n");
             assert!(all.contains("… "), "the cut note stays: {all}");
@@ -3656,7 +3974,7 @@ mod tests {
             }
         }
         // Else before a letter.
-        assert_eq!(break_word("abcdefghij.", 10), ["abcdefghi", "j."]);
+        assert_eq!(break_word("abcdefghij..", 10), ["abcdefghi", "j.."]);
         assert_eq!(break_word("abcdefghijklm", 10), ["abcdefghij", "klm"]);
         // With no letter to break before, it fills the line.
         assert_eq!(break_word("a)))))))))))", 10), ["a)))))))))", "))"]);
@@ -3846,9 +4164,9 @@ mod tests {
             .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
         app.rebuild_rows();
         app.pr_list.select(Some(1));
-        // 44 wide, the narrowest details: 10 columns beside the label, too
+        // 52 wide, the narrowest details: 10 columns beside the label, too
         // few for most values; one that fits whole stays beside it.
-        let lines = pr_details_at(&mut app, 44, 30);
+        let lines = pr_details_at(&mut app, 52, 30);
         assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "number    #7"), "{lines:?}");
         let review = lines.iter().position(|l| l == "review").unwrap();
@@ -3858,7 +4176,7 @@ mod tests {
         assert!(lines[url + 1].len() > "  ht…l/7".len(), "{lines:?}");
         // The header's fields too.
         app.pr_list.select(Some(0));
-        let lines = pr_details_at(&mut app, 44, 30);
+        let lines = pr_details_at(&mut app, 52, 30);
         assert_eq!(lines[2], "path", "{lines:?}");
         assert_eq!(lines[3], "  /nonexistent/repo", "{lines:?}");
         assert_eq!(lines[4], "open      1", "{lines:?}");
@@ -3873,9 +4191,9 @@ mod tests {
                 .cloned()
                 .unwrap_or_default()
         };
-        let lines = pr_details_at(&mut app, 44, 30);
+        let lines = pr_details_at(&mut app, 52, 30);
         assert!(ago(&lines).ends_with(" ago"), "{lines:?}");
-        let lines = pr_details_at(&mut app, 54, 30);
+        let lines = pr_details_at(&mut app, 58, 30);
         assert!(
             ago(&lines).starts_with("updated   ") && ago(&lines).ends_with(" ago"),
             "{lines:?}"
@@ -3883,13 +4201,13 @@ mod tests {
         let lines = pr_details(&mut app);
         assert!(ago(&lines).ends_with(')'), "whole where it fits: {lines:?}");
         // A value too long beside the label goes whole under it where it
-        // fits there (54 wide: 16 columns beside, 24 under), rather than
+        // fits there (58 wide: 16 columns beside, 24 under), rather than
         // cut beside it.
         let branch = |lines: &[String]| {
             let at = lines.iter().position(|l| l.starts_with("branch")).unwrap();
             lines[at..at + 2].to_vec()
         };
-        for w in [53, 54, 60] {
+        for w in [57, 58, 60] {
             let lines = pr_details_at(&mut app, w, 30);
             assert_eq!(
                 branch(&lines),
@@ -3899,15 +4217,15 @@ mod tests {
             assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
         }
         // One too long for both is cut beside the label from 16 columns
-        // there (54 wide), else under it.
+        // there (58 wide), else under it.
         let long = "feature/a-much-longer-branch-name";
         if let Some(RepoPrs::Prs { prs, .. }) = app.prs.values_mut().next() {
             prs[0].source = long.into();
         }
-        let lines = pr_details_at(&mut app, 54, 30);
+        let lines = pr_details_at(&mut app, 58, 30);
         // The source is cut: where it goes stays.
         assert_eq!(branch(&lines)[0], "branch    feature/… → main", "{lines:?}");
-        let lines = pr_details_at(&mut app, 53, 30);
+        let lines = pr_details_at(&mut app, 57, 30);
         assert_eq!(branch(&lines)[0], "branch", "{lines:?}");
         assert!(branch(&lines)[1].starts_with("  feature/a-"), "{lines:?}");
     }
@@ -4042,8 +4360,8 @@ mod tests {
             ]),
         );
         app.rebuild_rows();
-        // 44 columns: a 16-column sidebar, 11 for a row.
-        let rows = render(&mut app, 44, 8);
+        // 16 columns: a 16-column sidebar, 11 for a row.
+        let rows = render(&mut app, 16, 8);
         assert!(rows[2].contains("   #14 Fix…  ┃"), "{rows:?}");
         // Too little room for both: the title stays, the local mark goes.
         assert!(rows[3].contains("   #1144 Ad… ┃"), "{rows:?}");
@@ -4275,25 +4593,23 @@ mod tests {
             .iter()
             .map(|n| n.to_string())
             .collect();
-        let p = matches_note(&names, 30, 3);
-        let mut t = Terminal::new(TestBackend::new(30, 3)).unwrap();
-        t.draw(|f| f.render_widget(p, f.area())).unwrap();
-        let buf = t.backend().buffer();
-        let rows: Vec<String> = (0..3)
-            .map(|y| (0..30).map(|x| buf[(x, y)].symbol()).collect::<String>())
-            .collect();
-        assert_eq!(rows[0].trim_end(), "AWD  Address Book Plug-Ins");
-        assert_eq!(rows[1].trim_end(), "Colors  CoreServices", "no leading gap");
-
-        // Short of room: the last row says how many aren't shown.
-        let p = matches_note(&names, 20, 2);
-        let mut t = Terminal::new(TestBackend::new(20, 3)).unwrap();
-        t.draw(|f| f.render_widget(p, f.area())).unwrap();
-        let buf = t.backend().buffer();
-        let row = |y| (0..20).map(|x| buf[(x, y)].symbol()).collect::<String>();
-        assert_eq!(row(0).trim_end(), "AWD");
-        assert_eq!(row(1).trim_end(), "… 3 more");
-        assert_eq!(row(2).trim_end(), "");
+        let text =
+            |lines: Vec<Line>| -> Vec<String> { lines.iter().map(ToString::to_string).collect() };
+        assert_eq!(
+            text(matches_note(&names, 30, 3)),
+            ["AWD  Address Book Plug-Ins", "Colors  CoreServices"],
+            "no leading gap"
+        );
+        // Short of room: the last row says how many aren't shown, after
+        // as many as fit before that.
+        assert_eq!(text(matches_note(&names, 20, 2)), ["AWD", "… 3 more"]);
+        assert_eq!(text(matches_note(&names, 30, 1)), ["AWD  … 3 more"]);
+        assert_eq!(
+            text(matches_note(&names, 40, 1)),
+            ["AWD  Address Book Plug-Ins  … 2 more"]
+        );
+        assert_eq!(text(matches_note(&names, 8, 1)), ["… 4 more"]);
+        assert_eq!(text(matches_note(&names, 30, 0)), Vec::<String>::new());
     }
 
     #[test]
@@ -4991,9 +5307,11 @@ mod tests {
         // keys" would take in y. A name too long for a line is broken
         // after a "-", not mid-word.
         let all = render(&mut app, 30, 24).join("\n");
-        assert!(all.contains("╰ f remove · esc cancel ─"), "{all}");
-        assert!(all.contains("│ a-rather-long-worktree-  │"), "{all}");
-        assert!(all.contains("│ name?"), "{all}");
+        assert!(all.contains("╰ f remove · y why · esc ─"), "{all}");
+        assert!(all.contains("│ a-rather-long-           │"), "{all}");
+        assert!(all.contains("│ worktree-name?"), "{all}");
+        let all = render(&mut app, 24, 24).join("\n");
+        assert!(all.contains("╰ f · y · esc ─"), "{all}");
         assert_eq!(
             fit_hints(&[("a", "bb"), ("c", "dd"), ("e", "ff")], 13).len(),
             2
@@ -5301,12 +5619,28 @@ mod tests {
             "f discard changes & remove · y says why · others cancel"
         );
         assert_eq!(text(&hints[3]), "f remove · y why · others cancel");
-        assert_eq!(text(hints.last().unwrap()), "f remove · y why · esc cancel");
-        // Too narrow for y, it is left out with esc, which says no more
-        // than is true.
+        assert_eq!(
+            text(&hints[hints.len() - 3]),
+            "f remove · y why · esc cancel"
+        );
+        // Narrower, esc and then the keys without their words, esc (cancel
+        // on its own) first.
+        assert_eq!(text(&hints[hints.len() - 2]), "f remove · y why · esc");
+        assert_eq!(text(hints.last().unwrap()), "f · y · esc");
         assert_eq!(
             hint_line(&pick_hint(&hints, 26), false).to_string(),
-            "f remove · esc cancel"
+            "f remove · y why · esc"
+        );
+        // Too narrow for y even so, it is left out with esc, which says no
+        // more than is true.
+        assert_eq!(
+            hint_line(&pick_hint(&hints, 12), false).to_string(),
+            "f · esc"
+        );
+        let stop = confirm_hints(&[("y", &["stop"])]);
+        assert_eq!(
+            hint_line(&pick_hint(&stop, 18), false).to_string(),
+            "y stop · esc"
         );
     }
 
@@ -5400,6 +5734,96 @@ mod tests {
     }
 
     #[test]
+    fn a_word_breaks_without_panicking_on_wide_characters() {
+        // A character wider than the room is a piece of its own.
+        assert_eq!(break_word("日本", 1), ["日", "本"]);
+        assert_eq!(break_word("a🐛", 1), ["a", "🐛"]);
+        assert_eq!(break_word("🐛", 1), ["🐛"]);
+        assert_eq!(break_word("fix-🐛", 1), ["f", "i", "x", "-", "🐛"]);
+        assert_eq!(break_word("機能", 3), ["機", "能"]);
+        assert_eq!(break_word("fix-🐛", 4), ["fix-", "🐛"]);
+        // Every piece but a lone wide character fits, at any room.
+        for word in ["fix-🐛", "機能", "a🐛b", "日本語の名前", "x⚠️y"] {
+            for room in 1..8 {
+                let pieces = break_word(word, room);
+                assert_eq!(pieces.concat(), word, "{word} {room}");
+                for p in &pieces {
+                    assert!(
+                        p.width() <= room || p.graphemes(true).count() == 1,
+                        "{word} {room}: {pieces:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_broken_url_leaves_no_letter_alone_on_its_last_line() {
+        // Greedy, the last `=` would leave "2" alone.
+        let url = "and/going/forever?query=1&b=2";
+        assert_eq!(break_word(url, 28), ["and/going/forever?", "query=1&b=2"]);
+        // Where no earlier break leaves enough, greedy it stays.
+        assert_eq!(break_word("a)))))))))))", 10), ["a)))))))))", "))"]);
+        // A piece moved back never fits beside the one before it, where a
+        // space would show in the word.
+        for room in 4..40 {
+            let pieces = break_word("https://example.com/a/very/long/path?with=query&b=2", room);
+            for pair in pieces.windows(2) {
+                assert!(
+                    pair[0].width() + 1 + pair[1].width() > room,
+                    "{room}: {pieces:?}"
+                );
+            }
+            let last = pieces.last().unwrap().width();
+            assert!(
+                pieces.len() == 1 || last >= room.div_ceil(4).min(3),
+                "{room}: {pieces:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_spaces_never_start_a_row() {
+        let line = Line::from(format!("{}  ", "a".repeat(32)));
+        assert_eq!(wrap_line(&line, 32).len(), 1);
+        let line = Line::from("ab  cd  ");
+        let rows: Vec<String> = wrap_line(&line, 2)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(rows, ["ab", "cd"]);
+        // Leading spaces still indent.
+        assert_eq!(wrap_line(&Line::from("  x"), 5)[0].to_string(), "  x");
+        // As with a hanging indent.
+        assert_eq!(wrap_words("abcd  ", 4), ["abcd"]);
+        let rows = hanging(vec![Span::raw("- ")], "abcdefgh  ", Style::new(), 10);
+        assert_eq!(rows.len(), 1, "{rows:?}");
+    }
+
+    #[test]
+    fn marked_popup_lines_wrap_under_their_text() {
+        let line = Line::from("⚠ Its uncommitted changes (2 files) will be lost for good.");
+        let rows: Vec<String> = wrap_popup_line(&line, 30)
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(
+            rows,
+            [
+                "⚠ Its uncommitted changes (2",
+                "  files) will be lost for",
+                "  good."
+            ]
+        );
+        // Unmarked lines, and marked ones too narrow for an indent, wrap
+        // to the start.
+        let rows = wrap_popup_line(&Line::from("Its folder is already gone."), 12);
+        assert_eq!(rows[1].to_string(), "is already");
+        let rows = wrap_popup_line(&line, 9);
+        assert!(rows[1].to_string().starts_with('u'), "{rows:?}");
+    }
+
+    #[test]
     fn long_words_wrap_where_they_read_best() {
         let line = Line::from(vec![
             "Remove ".into(),
@@ -5454,7 +5878,7 @@ mod tests {
         app.rebuild_rows();
         app.panel = Panel::Prs;
         let header = |app: &mut App| {
-            render(app, 48, 12)[1]
+            render(app, 52, 12)[1]
                 .split('┃')
                 .nth(1)
                 .unwrap()
@@ -5466,5 +5890,237 @@ mod tests {
         let name = |row: &str| row.split('…').next().unwrap().to_string();
         assert!(before.contains('…'), "{before}");
         assert_eq!(name(&before), name(&during), "{before} / {during}");
+    }
+
+    /// An app with worktrees named with an emoji and with CJK characters.
+    fn wide_app() -> App {
+        let wt = |path: &str, is_main| Worktree {
+            path: PathBuf::from(path),
+            branch: Some(path.rsplit('/').next().unwrap().into()),
+            head: String::new(),
+            is_main,
+            locked: false,
+            prunable: false,
+            changed: Some(2),
+            changes: vec![],
+            unkept: false,
+        };
+        App::with_repos(vec![Repo {
+            root: PathBuf::from("/nonexistent/日本語"),
+            worktrees: vec![
+                wt("/nonexistent/日本語", true),
+                wt("/nonexistent/日本語.worktrees/fix-🐛", false),
+                wt("/nonexistent/日本語.worktrees/機能", false),
+            ],
+            error: None,
+        }])
+    }
+
+    #[test]
+    fn popups_with_wide_characters_fit_any_narrow_screen() {
+        let mut app = wide_app();
+        let modes = || {
+            let wts = ["fix-🐛", "機能"]
+                .map(|n| PathBuf::from(format!("/nonexistent/日本語.worktrees/{n}")));
+            let mut modes = vec![];
+            for path in wts {
+                for error in [
+                    None,
+                    Some("Removing it loses work: press f if you mean to.".to_string()),
+                ] {
+                    modes.push(Mode::ConfirmRemove {
+                        path: path.clone(),
+                        error,
+                        removing: false,
+                    });
+                }
+                modes.push(Mode::ConfirmStop { path });
+            }
+            modes.push(Mode::ConfirmUntrack {
+                root: PathBuf::from("/nonexistent/日本語"),
+            });
+            modes.push(Mode::ConfirmQuit);
+            modes.push(Mode::AddRepo {
+                input: TextInput::new("/tmp/日本語/🐛"),
+                error: None,
+                matches: vec!["日本語".into(), "fix-🐛".into(), "機能".into()],
+            });
+            modes.push(Mode::AddRepo {
+                input: TextInput::new("/tmp/日本語"),
+                error: Some("日本語 isn't a git repository 🐛".into()),
+                matches: vec![],
+            });
+            modes.push(Mode::NewWorktree {
+                repo: 0,
+                input: TextInput::new("日本語のテキスト 🐛 fix"),
+                error: None,
+            });
+            modes
+        };
+        for i in 0..modes().len() {
+            for w in 1..=8 {
+                for h in 1..=12 {
+                    app.mode = modes().swap_remove(i);
+                    render(&mut app, w, h);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_popup_too_tall_keeps_its_question_and_feedback_and_marks_the_cut() {
+        let mut app = wide_app();
+        let path = PathBuf::from("/nonexistent/日本語.worktrees/fix-🐛");
+        app.mode = Mode::ConfirmRemove {
+            path: path.clone(),
+            error: Some("Removing it loses work: press f if you mean to.".into()),
+            removing: false,
+        };
+        let rows = render(&mut app, 30, 7);
+        let all = rows.join("\n");
+        assert!(all.contains("fix-🐛?"), "{all}");
+        assert!(all.contains("if you mean to."), "{all}");
+        // What it leaves out is marked, not clipped.
+        assert!(rows.iter().any(|r| r.contains("…")), "{all}");
+        // Roomier, all of it shows, the warning under its text.
+        let all = render(&mut app, 40, 16).join("\n");
+        assert!(all.contains("│ ⚠ Its uncommitted changes (2  "), "{all}");
+        assert!(all.contains("│   files) will be lost for good."), "{all}");
+        // The question comes first in the quit popup too.
+        app.mode = Mode::ConfirmQuit;
+        let rows = render(&mut app, 28, 7);
+        assert!(rows.iter().any(|r| r.contains("Quit?")), "{rows:?}");
+        // The cut rows end with "…", whole words kept.
+        let cut = ellipsized(Line::from("will be lost for good."), 10);
+        assert_eq!(cut.to_string(), "will be…");
+        let cut = ellipsized(Line::from("will"), 10);
+        assert_eq!(cut.to_string(), "will…");
+    }
+
+    #[test]
+    fn tab_choices_show_where_rows_are_free() {
+        let mut app = app_with_session(b"");
+        let matches: Vec<String> = [
+            "api-server",
+            "broken-gh",
+            "my-app",
+            "scratch-notes",
+            "repo-a",
+            "repo-b",
+            "repo-c",
+        ]
+        .iter()
+        .map(|m| m.to_string())
+        .collect();
+        app.mode = Mode::AddRepo {
+            input: TextInput::new(
+                "/private/tmp/some/rather/long/path/to/a/folder/of/repositories/",
+            ),
+            error: None,
+            matches,
+        };
+        for (w, h) in [(80, 14), (60, 14), (40, 12)] {
+            let all = render(&mut app, w, h).join("\n");
+            assert!(all.contains("api-server"), "{w}x{h}: {all}");
+            assert!(all.contains("Path to a git repository:"), "{w}x{h}: {all}");
+            assert!(all.contains("█"), "{w}x{h}: {all}");
+        }
+        // Short of rows, the label's blank line goes first, then rows of
+        // choices, never the label's first row or the cursor's.
+        let rows = render(&mut app, 40, 7);
+        let all = rows.join("\n");
+        assert!(all.contains("Path to a git repository:"), "{all}");
+        assert!(all.contains("/█"), "{all}");
+        assert!(all.contains("more"), "{all}");
+    }
+
+    #[test]
+    fn details_drop_paragraph_gaps_to_fit_rather_than_cut() {
+        let mut app = app_with_session(b"");
+        app.sessions.clear();
+        app.set_prompt(Path::new(WT), "fix it");
+        // Title, gap, five fields, gap, heading, prompt: ten lines.
+        let rows = render(&mut app, 100, 11);
+        let all = rows.join("\n");
+        assert!(all.contains("fix it"), "{all}");
+        assert!(!all.contains("more line"), "{all}");
+        // Taller, the gaps stay.
+        let rows = render(&mut app, 100, 30);
+        let prompt = rows.iter().position(|r| r.contains("Prompt")).unwrap();
+        assert!(
+            rows[prompt - 1].contains("│                   "),
+            "{rows:?}"
+        );
+    }
+
+    #[test]
+    fn three_row_details_pages_always_show_a_line() {
+        let mut app = app_with_session(b"");
+        app.panel = Panel::Prs;
+        let mut pr = pull(1, "Long", "x", false, Forge::GitHub);
+        pr.author = "someone-with-a-long-login-name".into();
+        pr.description = (1..=20)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.prs
+            .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
+        app.rebuild_rows();
+        app.pr_list.select(Some(1));
+        let all: Vec<String> = pr_details_at(&mut app, 64, 200)
+            .into_iter()
+            .filter(|l| {
+                !l.is_empty() && !l.contains("read PRs/MRs") && !l.contains("in the browser")
+            })
+            .collect();
+        for h in [5, 6, 7] {
+            while app.pr_details_scroll() > 0 {
+                app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+            }
+            let mut seen = vec![];
+            for _ in 0..60 {
+                let page = pr_details_at(&mut app, 64, h);
+                let content: Vec<&String> = page
+                    .iter()
+                    .filter(|l| !l.is_empty() && !l.starts_with('…'))
+                    .collect();
+                assert!(!content.is_empty(), "{h}: an empty page {page:?}");
+                seen.extend(content.into_iter().cloned());
+                if !page.iter().any(|l| l.contains("PgDn")) {
+                    break;
+                }
+                app.on_key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+            }
+            for l in &all {
+                assert!(seen.contains(l), "{h}: {l} never shown");
+            }
+        }
+    }
+
+    #[test]
+    fn a_status_message_keeps_the_key_it_asks_for() {
+        assert_eq!(
+            ellipsize_keeping_key("Claude started in some-long-name: press 1", 30),
+            "Claude started in som… press 1"
+        );
+        assert_eq!(
+            ellipsize_keeping_key("n is a Worktrees key: press 1", 20),
+            "n is a Work… press 1"
+        );
+        // Too narrow to keep words before it, it is cut as any.
+        assert_eq!(
+            ellipsize_keeping_key("Removing it loses work: press f if you mean to.", 20),
+            "Removing it loses w…"
+        );
+        assert_eq!(
+            ellipsize_keeping_key("short: press a", 20),
+            "short: press a"
+        );
+        // A message that starts with its key keeps it as any cut does,
+        // with no space before the "…".
+        assert_eq!(
+            ellipsize_keeping_key("Press a to add a repository first", 29),
+            "Press a to add a repository…"
+        );
     }
 }

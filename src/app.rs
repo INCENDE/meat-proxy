@@ -343,7 +343,7 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 }
 
 /// What keys that need a repository say when there's none.
-const NO_REPOS: &str = "Add a repository first: press a";
+const NO_REPOS: &str = "Press a to add a repository first";
 
 /// What a Worktrees key says on the PRs/MRs panel, after the key.
 const WORKTREES_KEY: &str = "is a Worktrees key: press 1";
@@ -7479,9 +7479,9 @@ mod tests {
         let mut app = pane_app();
         add_fake(&mut app, &wt_a());
         app.on_key(key(KeyCode::Char('q')));
-        assert!(screen(&mut app).contains("1 Claude session running."));
+        assert!(screen(&mut app).contains("Quit and stop 1 Claude session?"));
         add_fake(&mut app, Path::new("/nonexistent/repo.worktrees/b"));
-        assert!(screen(&mut app).contains("2 Claude sessions running."));
+        assert!(screen(&mut app).contains("Quit and stop 2 Claude sessions?"));
     }
 
     #[test]

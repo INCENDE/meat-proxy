@@ -66,9 +66,11 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   panel's rows (`Select a PR/MR to open it`, `No Claude session here`) goes
   when the other panel shows.
 - The details pane puts its facts first: on a short screen its key hints
-  (all in `?`) make way for them. On a narrow one a value goes under its
-  label, a hint with a word too wide for its line is left out, and under 10
-  columns inside the pane is left empty.
+  (all in `?`) make way for them, then the blank lines between paragraphs
+  where that lets everything fit; what still doesn't is cut with a note on
+  the last row. On a narrow one a value goes under its label, a hint with a
+  word too wide for its line is left out, and under 10 columns inside the
+  pane is left empty.
 - Key hints (on popups, the status bar and the details pane) show each key
   in bold and its action in plain text, so they stay readable on light as
   well as dark themes.
@@ -125,22 +127,29 @@ cancel: it says why. Git removes a worktree in the background: the popup
 shows a spinner until it's done, and shows git's reason if it refuses. Once
 it's removed, the selection moves to a neighbouring worktree of the same
 repository. A popup sits above the status bar and grows downward when a key
-adds a line, so its question stays put. On a short screen it gives up the
-worktree's path, its blank lines and then that the branch is kept, never the
-question, what would be lost or what a key did; on a narrow one its keys are
-said shorter, and `esc cancel` stands for the other keys where `y` has no
-room.
+adds a line, so its question stays put. Its question comes first. On a
+short screen it gives up the worktree's path, its blank lines and then that
+the branch is kept, never the question, what would be lost or what a key
+did; then its margin and padding, so lines wrap less. Only where even that
+doesn't fit does it cut what comes between its question and what a key did,
+ending the cut with `…`. Lines after a mark (`⚠`, `✗`, `⏸`) wrap under the
+text, not the mark. On a narrow screen its keys are said shorter, `esc
+cancel` stands for the other keys where `y` has no room, and narrower still
+the keys go without their words (`y stop · esc`).
 
 In the prompt and path inputs: the arrows, `Home` / `End` (or `Ctrl-A` /
 `Ctrl-E`) move the cursor and edits happen there, `Ctrl-U` clear, `Ctrl-W` /
 `Alt-Backspace` delete the word before the cursor, `Esc` cancel. In the
 repository path, `Tab` completes a folder name as a shell does; when several
-folders match, they're listed under it. In the prompt, `Shift-Enter` adds a
-newline (in terminals with the kitty keyboard protocol, like Ghostty), as does
-`Alt-Enter` (with Ghostty's `macos-option-as-alt`) or ending the line with `\`
-before pressing Enter. Pasting is safe (pasted newlines stay in the prompt),
-and a cancelled (`Esc` or `Ctrl-C`) or failed prompt is kept as a draft for
-the next `n`. Drafts live in memory only, so quitting with one asks first.
+folders match, they're listed under it (on a short screen as many as fit,
+then how many more). An input grows with what it holds up to the screen's
+height; short of rows, it gives up the blank line under its label first. In
+the prompt, `Shift-Enter` adds a newline (in terminals with the kitty
+keyboard protocol, like Ghostty), as does `Alt-Enter` (with Ghostty's
+`macos-option-as-alt`) or ending the line with `\` before pressing Enter.
+Pasting is safe (pasted newlines stay in the prompt), and a cancelled (`Esc`
+or `Ctrl-C`) or failed prompt is kept as a draft for the next `n`. Drafts
+live in memory only, so quitting with one asks first.
 
 ### The PRs/MRs panel
 
@@ -165,8 +174,8 @@ columns (a terminal under 23 columns wide).
   (never for a PR from a fork, whose branch only shares a name). The panel
   has no Claude pane, so its sidebar is wider: two fifths of the terminal, up
   to 60 columns, and what the details leave past 94 (about 90 columns of
-  text, as longer lines are hard to read). The `⎇` marks line up at the
-  rows' end.
+  text, as longer lines are hard to read). The `⎇` marks line up just after
+  the longest title.
 - **Reading.** PRs/MRs are read in the background when the panel is shown
   and on `r` there, never on a timer, each repository on its own so a slow
   one holds back no other. A first read shows a spinner and `reading…` under
@@ -223,9 +232,11 @@ columns (a terminal under 23 columns wide).
   back first. Once the Worktrees panel shows, such a message goes, or keeps
   only what is left to do (`select it and press ⏎`).
 - **Small screens.** On a short screen the key hints under the details make
-  way for them (they are in `?`). Details under 24 columns are left out and
-  the sidebar takes their columns, so the list stays readable; the Worktrees
-  panel keeps its right side, where Claude's pane says when it is too small.
+  way for them (they are in `?`). Details show only where they keep 24
+  columns and the list beside them 24 too (from 52 columns wide); otherwise
+  the list takes their columns, so it stays readable. The Worktrees panel
+  keeps its right side, where Claude's pane says when it is too small. A
+  status message too long for the bar keeps the key it asks you to press.
 - **Forge text** is shown as plain text: escape sequences and bidi controls
   are dropped, and so is what terminals draw wider or narrower than the app
   counts it, which would shift the rest of the row or leave old text in it:
