@@ -34,7 +34,8 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   `gitlab`; GitHub Enterprise or GitLab hosts without those words show the
   no-remote note). They are read in the background when the panel is shown
   and on `r` there, never on a timer, each repository on its own so a slow
-  one holds back no other; the old list stays until the new one arrives, with
+  one holds back no other; a first read shows a spinner and `loading…` under
+  the header, a later one keeps the old list until the new one arrives, with
   a spinner after its header's count meanwhile, and after `r` the status bar
   says `Reading PRs/MRs…` until all are in (a second `r` meanwhile included),
   then `PRs/MRs read`, with `· 1 failed` when some couldn't be read. A
@@ -51,11 +52,13 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   (`approved`, `CI must pass`, `unresolved threads`...), when it was updated
   (`3 h ago`, then the local time), URL (cut in the middle when long, so its
   end shows) and description) or, on a repository header, its count, its
-  failure line or its note; `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
+  failure line or the note the list has under it; on narrow details a field's
+  value goes under its label. `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
   wheel scroll it, and dim lines at its top and bottom say how many lines are
-  above and below. On a short screen the key hints under it make way for the
-  details (they are in `?`). `Enter` opens the selected PR/MR in
-  the browser, and the keys that act on a worktree or its Claude do nothing
+  above and below; a page down starts with the line the bottom one covered.
+  On a short screen the key hints under it make way for the details (they are
+  in `?`). `Enter` (or `→`) opens the selected PR/MR in the browser (on a
+  header it says to select a PR/MR), and the keys that act on a worktree or its Claude do nothing
   there (`n`, `w`, `d`, `x` and `o` say to press `1`). The rail takes 4 columns
   from the right side, and is left out when that would leave the right side
   under 3 columns (a terminal under 23 columns wide). On the PRs/MRs panel,

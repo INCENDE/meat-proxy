@@ -1339,10 +1339,13 @@ impl App {
 
     /// Open the selected PR/MR in the browser with macOS `open`, the only
     /// action on a PR/MR: checking one out or creating a worktree from it is
-    /// not done. A repo header has nothing to open. `open_url` reports what
-    /// goes wrong.
+    /// not done. A repo header has nothing to open: it says so. `open_url`
+    /// reports what goes wrong.
     fn open_selected_pr(&mut self) {
         let Some(PrRow::Pr(r, p)) = self.selected_pr_row() else {
+            if self.selected_pr_row().is_some() {
+                self.info("Select a PR/MR to open it");
+            }
             return;
         };
         let Some(pr) = self.pr(r, p) else {
@@ -4857,6 +4860,24 @@ mod tests {
         assert_eq!(app.status.text, "Opened #1 in the browser");
         handle_next(&mut app, &rx);
         assert!(!app.status.is_error);
+    }
+
+    #[test]
+    fn enter_on_a_repository_header_says_to_select_a_pr() {
+        let tmp = TempDir::new("opener-header");
+        let (mut app, rx) = opener_app(&tmp);
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Enter));
+        handle_next(&mut app, &rx);
+        app.on_key(key(KeyCode::Char('g')));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(0)));
+        for code in [KeyCode::Enter, KeyCode::Right] {
+            app.on_key(key(code));
+            assert_eq!(app.status.text, "Select a PR/MR to open it");
+        }
+        // Only the PR was opened.
+        let log = std::fs::read_to_string(tmp.path().join("log")).unwrap();
+        assert_eq!(log, "https://x/1\n");
     }
 
     #[test]

@@ -418,6 +418,10 @@ const KEYS: &[(&str, &str)] = &[
         "PgUp PgDn",
         "scroll the Claude pane · on PRs/MRs, the details",
     ),
+    (
+        "⇧Home End",
+        "to their top · end (the wheel scrolls them too)",
+    ),
     ("?  q  ⌃C", "help · quit"),
 ];
 
@@ -793,7 +797,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                     }
                     _ => String::new(),
                 };
-                // "loading…" says it for a first read.
+                // The note's spinner says it for a first read.
                 let reading = if result.is_some() && app.pr_read_pending(r) {
                     format!(" {}", spinner(app))
                 } else {
@@ -810,17 +814,27 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                 ]))
             }
             PrRow::Note(r) => {
-                let failed = matches!(app.prs.get(&app.repos[r].root), Some(RepoPrs::Failed(_)));
-                let style = if failed {
+                let result = app.prs.get(&app.repos[r].root);
+                let style = if matches!(result, Some(RepoPrs::Failed(_))) {
                     Style::new().red()
                 } else {
                     Style::new().dim()
                 };
                 let note = app.pr_note(r).unwrap_or_default();
-                ListItem::new(Line::from(Span::styled(
-                    ellipsize_end(&format!("  {note}"), room),
-                    style,
-                )))
+                if result.is_none() && app.pr_read_pending(r) {
+                    // A first read: its spinner where a PR's draft mark is.
+                    let spin = format!("  {} ", spinner(app));
+                    let room = room.saturating_sub(spin.width());
+                    ListItem::new(Line::from(vec![
+                        Span::styled(spin, Style::new().fg(ACCENT)),
+                        Span::styled(ellipsize_end(&note, room), style),
+                    ]))
+                } else {
+                    ListItem::new(Line::from(Span::styled(
+                        ellipsize_end(&format!("  {note}"), room),
+                        style,
+                    )))
+                }
             }
             PrRow::Pr(r, p) => match app.pr(r, p) {
                 Some(pr) => pr_item(pr, is_local(app, r, pr), room),
@@ -1254,7 +1268,8 @@ fn render_details(f: &mut Frame, block: Block, area: Rect, lines: Vec<Line>, hin
 
 /// `render_details`, scrolled down `scroll` lines when it is `Some` (the
 /// PRs/MRs details, which `PgUp`/`PgDn` scroll: the cut note says so).
-/// Gives how far it scrolls at most (0 when it all fits).
+/// Gives how many lines a page scrolls and how far it scrolls at most (0
+/// when it all fits).
 fn render_details_scrolled(
     f: &mut Frame,
     block: Block,
@@ -1262,7 +1277,7 @@ fn render_details_scrolled(
     lines: Vec<Line>,
     hints: Vec<Line>,
     scroll: Option<u16>,
-) -> u16 {
+) -> (u16, u16) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let wrap = Wrap { trim: false };
@@ -1312,10 +1327,12 @@ fn render_details_scrolled(
         let mut more = text_height - text_area.height + 1;
         f.render_widget(Clear, last);
         // Right under the text it cuts, not after a paragraph's blank line.
+        // Scrolled details keep it on their last row: moved up, it would
+        // leave an empty row under it, and a page would not end at it.
         let (left, right) = (last.x, last.right());
         let blank =
             |f: &mut Frame, y: u16| (left..right).all(|x| f.buffer_mut()[(x, y)].symbol() == " ");
-        while last.y > text_area.y + u16::from(above) && blank(f, last.y - 1) {
+        while scroll.is_none() && last.y > text_area.y && blank(f, last.y - 1) {
             last.y -= 1;
             more += 1;
         }
@@ -1343,7 +1360,10 @@ fn render_details_scrolled(
             ..hints_area
         },
     );
-    max_scroll
+    // Both notes cover a line: a page down starts with the line the bottom
+    // note covered (the top note now covering the one before it), and a
+    // page up ends with the line the top note covered.
+    (room.saturating_sub(2).max(1), max_scroll)
 }
 
 /// The note for `more` lines cut, naming `PgDn` when it scrolls them into
@@ -1402,24 +1422,37 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
                 ellipsize_end(&repo.name(), room).bold().fg(ACCENT),
             ));
             lines.push(Line::default());
-            lines.push(Line::from(vec![
-                label("path"),
-                Span::raw(ellipsize_start(
-                    &tilde(&repo.root),
-                    room.saturating_sub(LABEL),
-                )),
-            ]));
+            lines.extend(field_lines(
+                "path",
+                &tilde(&repo.root),
+                room,
+                ellipsize_start,
+            ));
             let result = app.prs.get(&repo.root);
             match result {
-                Some(RepoPrs::Prs { prs, more, .. }) => {
+                Some(RepoPrs::Prs { prs, more, .. }) if !prs.is_empty() => {
                     let open = if *more {
                         format!("{}+ (the first {} are listed)", prs.len(), prs.len())
                     } else {
                         prs.len().to_string()
                     };
-                    lines.extend(hanging(vec![label("open")], &open, Style::new(), room));
+                    if room.saturating_sub(LABEL) >= MIN_VALUE {
+                        lines.extend(hanging(vec![label("open")], &open, Style::new(), room));
+                    } else {
+                        lines.push(Line::from("open".dim()));
+                        let indent = vec![Span::raw(VALUE_INDENT)];
+                        lines.extend(hanging(indent, &open, Style::new(), room));
+                    }
                 }
-                None | Some(RepoPrs::NoForge) => {
+                // A first read, with the spinner a re-read has.
+                None if app.pr_read_pending(r) => {
+                    lines.push(Line::from(vec![
+                        Span::styled(spinner(app), Style::new().fg(ACCENT)),
+                        Span::raw(" loading…").dim(),
+                    ]));
+                }
+                // The words the list has under the header.
+                None | Some(RepoPrs::NoForge | RepoPrs::Prs { .. }) => {
                     lines.extend(repo_note(result).map(|note| Line::from(note.dim())));
                 }
                 Some(RepoPrs::Failed(line)) => {
@@ -1435,42 +1468,41 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
                     Span::raw(" reading…").dim(),
                 ]));
             }
-            hints.push(hint_line(&[("r", "read PRs/MRs again")], false));
+            // "again" once a read is in.
+            let read = if result.is_some() {
+                "read PRs/MRs again"
+            } else {
+                "read PRs/MRs"
+            };
+            hints.extend(hint_lines("r", read, room));
         }
         Some(PrRow::Pr(r, p)) => {
             if let Some(pr) = app.pr(r, p) {
                 pr_lines(pr, SystemTime::now(), room, &mut lines);
-                hints.push(hint_line(&[("⏎", "open in the browser")], false));
-                hints.push(hint_line(&[("r", "read PRs/MRs again")], false));
+                hints.extend(hint_lines("⏎", "open in the browser", room));
+                hints.extend(hint_lines("r", "read PRs/MRs again", room));
             }
         }
     }
-    let max = render_details_scrolled(f, block, area, lines, hints, Some(app.pr_details_scroll()));
-    app.pr_details_view = (block_page(area), max);
-}
-
-/// How many lines a page of the details scrolls: its inner height less
-/// one, so a line of the last page stays in view.
-fn block_page(area: Rect) -> u16 {
-    area.height.saturating_sub(3).max(1)
+    app.pr_details_view =
+        render_details_scrolled(f, block, area, lines, hints, Some(app.pr_details_scroll()));
 }
 
 /// A PR/MR's details within `room` columns: its title and description,
-/// wrapped, and its fields, one line each (a long URL or branch is cut:
-/// wrapped, it would leave its label alone on a line). `now` dates
-/// `updated`.
+/// wrapped, and its fields, one line each, or two on narrow details (a
+/// long URL or branch is cut: wrapped, it would leave its label alone on a
+/// line). `now` dates `updated`.
 fn pr_lines(pr: &PullRequest, now: SystemTime, room: usize, lines: &mut Vec<Line<'static>>) {
     lines.push(Line::from(pr.shown_title().to_string().bold().fg(ACCENT)));
     lines.push(Line::default());
-    let value_room = room.saturating_sub(LABEL);
     let mut field = |name, value: String| {
         // A URL's end names the PR/MR: it is cut in the middle.
-        let value = if name == "url" {
-            ellipsize_middle(&value, value_room)
+        let cut = if name == "url" {
+            ellipsize_middle
         } else {
-            ellipsize_end(&value, value_room)
+            ellipsize_end
         };
-        lines.push(Line::from(vec![label(name), Span::raw(value)]));
+        lines.extend(field_lines(name, &value, room, cut));
     };
     field("number", format!("{}{}", pr.forge.sign(), pr.number));
     // Only open ones are listed: a draft is the state worth telling.
@@ -1510,6 +1542,34 @@ fn pr_lines(pr: &PullRequest, now: SystemTime, room: usize, lines: &mut Vec<Line
     }
 }
 
+/// The fewest columns a value of the PRs/MRs details gets beside its
+/// label; with fewer, it goes under the label.
+const MIN_VALUE: usize = 8;
+
+/// How far a value under its label is indented.
+const VALUE_INDENT: &str = "  ";
+
+/// A field of the PRs/MRs details within `room` columns: `name`'s label
+/// and `value`, kept to its line by `cut`. Where the label column would
+/// leave the value under `MIN_VALUE` columns, the value goes on a line of
+/// its own under the label.
+fn field_lines(
+    name: &'static str,
+    value: &str,
+    room: usize,
+    cut: fn(&str, usize) -> String,
+) -> Vec<Line<'static>> {
+    let beside = room.saturating_sub(LABEL);
+    if beside >= MIN_VALUE {
+        return vec![Line::from(vec![label(name), Span::raw(cut(value, beside))])];
+    }
+    let under = room.saturating_sub(VALUE_INDENT.width());
+    vec![
+        Line::from(name.dim()),
+        Line::from(vec![Span::raw(VALUE_INDENT), Span::raw(cut(value, under))]),
+    ]
+}
+
 /// Where the text of a markdown list item starts (after `- `, `* `, `+ `
 /// or `1. `, and any indent before them), so its wrapped lines go under it.
 fn list_marker(line: &str) -> Option<usize> {
@@ -1536,21 +1596,10 @@ fn hanging(first: Vec<Span<'static>>, text: &str, style: Style, room: usize) -> 
         return vec![line];
     }
     // A word wider than the room (a URL) is broken across lines, as the
-    // details would, but each piece goes under the text too. Each piece
-    // but the last fills a line, so the spaces put between them never show.
+    // details would, but each piece goes under the text too.
     let text = text
         .split(' ')
-        .map(|word| {
-            let mut pieces = vec![];
-            let mut left = word;
-            while left.width() > rest {
-                let piece = take_width(left.graphemes(true), rest);
-                left = &left[piece.len()..];
-                pieces.push(piece);
-            }
-            pieces.push(left.to_string());
-            pieces.join(" ")
-        })
+        .map(|word| break_word(word, rest).join(" "))
         .collect::<Vec<_>>()
         .join(" ");
     let mut lines = vec![];
@@ -1564,6 +1613,45 @@ fn hanging(first: Vec<Span<'static>>, text: &str, style: Style, room: usize) -> 
         lines.push(Line::from(spans));
     }
     lines
+}
+
+/// `word` in pieces of at most `room` columns. A break goes where a URL
+/// reads best, just after the last `/`, `.`, `-`, `_`, `?`, `&`, `=` or `#`
+/// in the piece's second half that a letter or digit follows; else where
+/// the room ends, moved back to before a letter or digit if it can be, so
+/// a line doesn't start with `).`.
+fn break_word(word: &str, room: usize) -> Vec<String> {
+    let starts_word = |g: &str| g.chars().next().is_some_and(char::is_alphanumeric);
+    let separator = |g: &str| matches!(g, "/" | "." | "-" | "_" | "?" | "&" | "=" | "#");
+    let mut pieces = vec![];
+    let mut left = word;
+    while left.width() > room {
+        let graphemes: Vec<(usize, &str)> = left.grapheme_indices(true).collect();
+        // How many graphemes fit (at least one, so it moves on).
+        let mut width = 0;
+        let fit = graphemes
+            .iter()
+            .take_while(|(_, g)| {
+                width += g.width();
+                width <= room
+            })
+            .count()
+            .max(1);
+        let starts = |k: usize| starts_word(graphemes[k].1);
+        // Pieces of at least half the room never fit two to a line, so the
+        // spaces put between them never show.
+        let half = fit.div_ceil(2);
+        let at = (half..=fit)
+            .rev()
+            .find(|&k| starts(k) && separator(graphemes[k - 1].1))
+            .or_else(|| (half..=fit).rev().find(|&k| starts(k)))
+            .unwrap_or(fit);
+        let (piece, rest) = left.split_at(graphemes[at].0);
+        pieces.push(piece.to_string());
+        left = rest;
+    }
+    pieces.push(left.to_string());
+    pieces
 }
 
 /// When a PR/MR was updated, as of `now`: how long ago, then the local
@@ -1828,6 +1916,14 @@ fn hint_line(hints: &[(&str, &str)], pad: bool) -> Line<'static> {
         spans.push(Span::raw(" "));
     }
     Line::from(spans)
+}
+
+/// A key hint, as `hint_line` draws one, wrapped to `room` columns with
+/// its action's lines under the action's start.
+fn hint_lines(key: &str, action: &str, room: usize) -> Vec<Line<'static>> {
+    let line = hint_line(&[(key, action)], false);
+    let (first, text) = line.spans.split_at(line.spans.len() - 1);
+    hanging(first.to_vec(), action, text[0].style, room)
 }
 
 /// A popup's borders plus one column of padding on each side.
@@ -2296,12 +2392,17 @@ mod tests {
     /// The right side's lines at width 150 and height 24, its borders cut
     /// off and trailing blanks trimmed.
     fn pr_details(app: &mut App) -> Vec<String> {
+        pr_details_at(app, 150, 24)
+    }
+
+    /// `pr_details` at width `w` and height `h`.
+    fn pr_details_at(app: &mut App, w: u16, h: u16) -> Vec<String> {
         app.panel = Panel::Prs;
-        let right = layout(rect(150, 24), Panel::Prs).right.unwrap();
-        render(app, 150, 24)
+        let right = layout(rect(w, h), Panel::Prs).right.unwrap();
+        render(app, w, h)
             .iter()
             .skip(1)
-            .take(22)
+            .take(usize::from(right.height).saturating_sub(2))
             .map(|r| {
                 let line: String = r
                     .chars()
@@ -2485,6 +2586,72 @@ mod tests {
     }
 
     #[test]
+    fn paging_the_details_shows_every_line_and_the_note_stays_on_the_last_row() {
+        let is_note = |l: &String| l.starts_with("… ");
+        let is_hint = |l: &String| l.contains("read PRs/MRs") || l.contains("in the browser");
+        // With the hints under the details (150x24) and without (100x12).
+        for (w, h) in [(150, 24), (100, 12), (100, 11)] {
+            let mut app = app_with_session(b"");
+            let mut pr = pull(1, "Long", "x", false, Forge::GitHub);
+            pr.review = Some("approved".into());
+            pr.description = (1..=40)
+                .map(|i| format!("line {i}"))
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            app.prs
+                .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
+            app.rebuild_rows();
+            app.pr_list.select(Some(1));
+            let all: Vec<String> = pr_details_at(&mut app, w, 200)
+                .into_iter()
+                .filter(|l| !l.is_empty() && !is_hint(l))
+                .collect();
+            assert!(all.contains(&"url       https://example.com/1".to_string()));
+            let seen_on = |app: &mut App| {
+                let rows = pr_details_at(app, w, h);
+                // The bottom note is on the last row of the text: under
+                // it at most the blank line and the hints.
+                if let Some(at) = rows.iter().rposition(|l| is_note(l) && l.contains("more")) {
+                    let under = &rows[at + 1..];
+                    assert!(
+                        under.is_empty() || (under[0].is_empty() && is_hint(&under[1])),
+                        "{w}x{h}: {rows:?}"
+                    );
+                }
+                rows.into_iter()
+                    .filter(|l| !l.is_empty() && !is_note(l) && !is_hint(l))
+                    .collect::<Vec<_>>()
+            };
+            for (key, start) in [
+                (KeyCode::PageDown, KeyCode::Home),
+                (KeyCode::PageUp, KeyCode::End),
+            ] {
+                app.on_key(KeyEvent::new(start, KeyModifiers::SHIFT));
+                let mut seen: Vec<String> = seen_on(&mut app);
+                loop {
+                    let before = app.pr_details_scroll();
+                    app.on_key(KeyEvent::new(key, KeyModifiers::NONE));
+                    if app.pr_details_scroll() == before {
+                        break;
+                    }
+                    let page = seen_on(&mut app);
+                    let ends = [0, app.pr_details_view.1].contains(&app.pr_details_scroll());
+                    // Pages meet: none shows a line of the one before,
+                    // but the first or last page, which stops at the end.
+                    assert!(
+                        ends || page.iter().all(|l| !seen.contains(l)),
+                        "{w}x{h} {key:?}: {page:?} after {seen:?}"
+                    );
+                    seen.extend(page);
+                }
+                for l in &all {
+                    assert!(seen.contains(l), "{w}x{h} {key:?}: {l} never shown");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn short_details_keep_their_lines_for_the_content_not_the_hints() {
         let mut app = app_with_session(b"");
         app.panel = Panel::Prs;
@@ -2538,8 +2705,38 @@ mod tests {
                 Style::new(),
                 20
             )),
-            ["✗ at", "  (https://api.githu", "  b.com/graphql)."]
+            ["✗ at (https://api.", "  github.com/", "  graphql)."]
         );
+        // A line doesn't start with the punctuation after a word that just
+        // misses the room: the break goes after its last `/`.
+        assert_eq!(
+            text(hanging(
+                vec![Span::raw("✗ ")],
+                "Bad credentials (https://api.github.com/graphql). Try gh",
+                Style::new(),
+                34
+            )),
+            [
+                "✗ Bad credentials",
+                "  (https://api.github.com/",
+                "  graphql). Try gh"
+            ]
+        );
+        // At any width, no line is too wide or starts with a piece's `.`,
+        // `)` or `/`.
+        let line = "HTTP 401: Bad credentials (https://api.github.com/graphql). Try it";
+        for room in 10..60 {
+            for l in text(hanging(vec![Span::raw("✗ ")], line, Style::new(), room)) {
+                assert!(l.width() <= room, "{room}: {l}");
+                let text: String = l.chars().skip(2).collect();
+                assert!(!text.starts_with(['.', ')', '/']), "{room}: {l}");
+            }
+        }
+        // Else before a letter.
+        assert_eq!(break_word("abcdefghij.", 10), ["abcdefghi", "j."]);
+        assert_eq!(break_word("abcdefghijklm", 10), ["abcdefghij", "klm"]);
+        // With no letter to break before, it fills the line.
+        assert_eq!(break_word("a)))))))))))", 10), ["a)))))))))", "))"]);
         assert_eq!(
             text(hanging(
                 vec![label("open")],
@@ -2669,6 +2866,80 @@ mod tests {
     }
 
     #[test]
+    fn a_first_read_has_a_spinner_and_its_hint_says_read_not_again() {
+        let mut app = app_with_session(b"");
+        app.rebuild_rows();
+        app.pr_list.select(Some(0));
+        // Unread and not being read: the plain note.
+        assert_eq!(pr_panel(&mut app)[1], "    loading…");
+        let lines = pr_details(&mut app);
+        assert!(lines.iter().any(|l| l == "loading…"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "r read PRs/MRs"), "{lines:?}");
+        app.mark_pr_read_pending(Path::new("/nonexistent/repo"));
+        // Its spinner where a PR's draft mark is, in the accent colour.
+        let row = &pr_panel(&mut app)[1];
+        let spin: String = row.chars().skip(4).take(1).collect();
+        assert!(SPINNER.contains(&spin.as_str()), "{row}");
+        assert!(
+            row.starts_with("    ") && row.ends_with(" loading…"),
+            "{row}"
+        );
+        let mut t = Terminal::new(TestBackend::new(150, 24)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer();
+        let cell = (0..150)
+            .map(|x| &buf[(x, 2)])
+            .find(|c| SPINNER.contains(&c.symbol()))
+            .unwrap();
+        assert_eq!(cell.fg, ACCENT);
+        let lines = pr_details(&mut app);
+        let loading = lines.iter().find(|l| l.ends_with(" loading…")).unwrap();
+        assert!(SPINNER.iter().any(|s| loading.starts_with(s)), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "r read PRs/MRs"), "{lines:?}");
+        // Once read, "again".
+        app.prs
+            .insert(PathBuf::from("/nonexistent/repo"), listed(vec![]));
+        let lines = pr_details(&mut app);
+        assert!(
+            lines.iter().any(|l| l == "r read PRs/MRs again"),
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn narrow_details_put_a_value_under_its_label() {
+        let mut app = app_with_session(b"");
+        let mut pr = pull(7, "Do it", "feature/branch-1", false, Forge::GitHub);
+        pr.review = Some("approved".into());
+        app.prs
+            .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
+        app.rebuild_rows();
+        app.pr_list.select(Some(1));
+        // 40 wide: 6 columns beside the label, too few.
+        let lines = pr_details_at(&mut app, 40, 30);
+        let state = lines.iter().position(|l| l == "state").unwrap();
+        assert_eq!(lines[state + 1], "  open", "{lines:?}");
+        let review = lines.iter().position(|l| l == "review").unwrap();
+        assert_eq!(lines[review + 1], "  approved", "{lines:?}");
+        let url = lines.iter().position(|l| l == "url").unwrap();
+        assert!(lines[url + 1].ends_with("/7"), "{lines:?}");
+        assert!(lines[url + 1].len() > "  ht…l/7".len(), "{lines:?}");
+        // The header's fields too.
+        app.pr_list.select(Some(0));
+        let lines = pr_details_at(&mut app, 40, 30);
+        assert_eq!(lines[2], "path", "{lines:?}");
+        assert_eq!(lines[3], "  …existent/repo", "{lines:?}");
+        assert_eq!(lines[4], "open", "{lines:?}");
+        assert_eq!(lines[5], "  1", "{lines:?}");
+        // A wrapped key hint goes under its action.
+        assert_eq!(lines[7..9], ["r read PRs/MRs", "  again"], "{lines:?}");
+        // Wide enough, beside it as before.
+        app.pr_list.select(Some(1));
+        let lines = pr_details(&mut app);
+        assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
+    }
+
+    #[test]
     fn a_pr_offers_enter_to_open_it_and_a_header_does_not() {
         let mut app = app_with_session(b"");
         app.prs.insert(
@@ -2726,6 +2997,11 @@ mod tests {
         app.prs.insert(root.clone(), RepoPrs::NoForge);
         let lines = pr_details(&mut app);
         assert_eq!(lines[3], "no GitHub/GitLab remote", "{lines:?}");
+
+        // No open ones: the list's words, not `open 0`.
+        app.prs.insert(root.clone(), listed(vec![]));
+        let lines = pr_details(&mut app);
+        assert_eq!(lines[3], "no open PRs", "{lines:?}");
 
         // A failure line far wider than the right side is shown whole,
         // wrapped.
@@ -3403,6 +3679,11 @@ mod tests {
         );
         assert!(full.contains("In the Claude pane"), "{full}");
         assert!(full.lines().any(|l| l.starts_with("⌃\\")), "{full}");
+        // How else the pane and the PRs/MRs details scroll.
+        assert!(
+            full.contains("⇧Home End   to their top · end (the wheel scrolls them too)"),
+            "{full}"
+        );
     }
 
     #[test]
