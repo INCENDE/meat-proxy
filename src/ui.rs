@@ -1,6 +1,6 @@
 //! Rendering.
 
-use crate::app::{App, Focus, Mode, Row, count};
+use crate::app::{App, Focus, Mode, Panel, PrRow, Row, count};
 use crate::config::tilde;
 use crate::input::TextInput;
 use crate::pane::{Activity, Outcome, PaneSession, State};
@@ -9,8 +9,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, Padding, Paragraph,
-    Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
+    Block, BorderType, Borders, Clear, HighlightSpacing, List, ListItem, ListState, Padding,
+    Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use std::path::Path;
 use std::time::Instant;
@@ -29,9 +29,20 @@ fn spinner(app: &App) -> &'static str {
     SPINNER[app.spinner_frame() % SPINNER.len()]
 }
 
+/// The rail's width: a border, two cells for the marker and the icon, a
+/// border.
+const RAIL_WIDTH: u16 = 4;
+
+/// The panels' rail icons, top to bottom, in `Panel::ALL` order: one
+/// width-1 standard Unicode glyph each.
+const RAIL_ICONS: [&str; 2] = ["≡", "⇄"];
+
 /// The screen's regions. The sidebar is always there; the right side
-/// whenever there's room for a border and a cell.
+/// whenever there's room for a border and a cell, and the rail whenever
+/// it fits as well.
 pub struct Areas {
+    /// Left of the sidebar; its columns come out of the right side.
+    pub rail: Option<Rect>,
     pub sidebar: Rect,
     pub right: Option<Rect>,
     pub status: Rect,
@@ -45,9 +56,21 @@ pub fn layout(area: Rect) -> Areas {
     } else {
         (w / 4).clamp(16, 20).min(w)
     };
-    let [sidebar, right] =
-        Layout::horizontal([Constraint::Length(sidebar_w), Constraint::Min(0)]).areas(main);
+    // The rail shows only if the right side keeps its border and a cell
+    // after giving it up.
+    let rail_w = if w - sidebar_w >= RAIL_WIDTH + 3 {
+        RAIL_WIDTH
+    } else {
+        0
+    };
+    let [rail, sidebar, right] = Layout::horizontal([
+        Constraint::Length(rail_w),
+        Constraint::Length(sidebar_w),
+        Constraint::Min(0),
+    ])
+    .areas(main);
     Areas {
+        rail: (rail_w > 0).then_some(rail),
         sidebar,
         right: (right.width >= 3).then_some(right),
         status,
@@ -67,9 +90,17 @@ pub fn fits(r: &Rect) -> bool {
 
 pub fn draw(f: &mut Frame, app: &mut App) {
     let areas = layout(f.area());
-    draw_sidebar(f, app, areas.sidebar);
+    if let Some(rail) = areas.rail {
+        draw_rail(f, app.panel, rail);
+    }
+    match app.panel {
+        Panel::Worktrees => draw_sidebar(f, app, areas.sidebar),
+        Panel::Prs => draw_prs(f, app, areas.sidebar),
+    }
     if let Some(right) = areas.right {
-        if app.shown_session().is_some() {
+        if app.panel == Panel::Prs {
+            draw_pr_details(f, app, right);
+        } else if app.shown_session().is_some() {
             draw_session(f, app, right);
         } else {
             draw_details(f, app, right);
@@ -337,6 +368,7 @@ fn push_too_soon(lines: &mut Vec<Line>, app: &App) {
 /// where Enter starts Claude. Keys that go with "·"-separated actions are
 /// two spaces apart; alternatives for one action, one.
 const KEYS: &[(&str, &str)] = &[
+    ("1  2", "show Worktrees · PRs/MRs (or click the rail)"),
     ("j k  ↑ ↓", "move · g G first / last"),
     ("J K  ⇥ ⇧⇥", "next / previous repository"),
     ("⏎  l  →", "focus Claude, or start it {opens}"),
@@ -376,6 +408,7 @@ const PANE_KEYS: &[(&str, &str)] = &[
 /// What the sidebar's icons and the confirmations mean. The shapes differ,
 /// so none of it rests on colour.
 const LEGEND: &[(&str, &str)] = &[
+    ("≡  ⇄", "rail: Worktrees · PRs/MRs (▌ = shown)"),
     ("● ○  ◆ ◇", "changes · clean (◆ ◇: main worktree)"),
     ("⊘  ✗", "folder missing · error"),
     ("⠹  !  ◌", "working · needs you · stopping"),
@@ -608,8 +641,27 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
         })
         .collect();
 
-    let focused = app.focus == Focus::Sidebar;
-    let block = panel(focused).title(" Worktrees ".bold());
+    draw_list(
+        f,
+        area,
+        " Worktrees ",
+        items,
+        &mut app.list,
+        app.focus == Focus::Sidebar,
+    );
+}
+
+/// A sidebar panel's frame and rows: the shared look of the Worktrees and
+/// PRs/MRs panels. Without rows it says there are no repositories.
+fn draw_list(
+    f: &mut Frame,
+    area: Rect,
+    title: &'static str,
+    items: Vec<ListItem>,
+    state: &mut ListState,
+    focused: bool,
+) {
+    let block = panel(focused).title(title.bold());
 
     if items.is_empty() {
         let p = Paragraph::new(vec![
@@ -635,6 +687,7 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     };
     let symbol = Line::from(vec![Span::styled(SELECTED, mark), Span::raw(" ")]);
     // Always: rows keep their place whether or not one is selected.
+    let len = items.len();
     let list = List::new(items)
         .block(block)
         .highlight_style(Style::new().add_modifier(highlight))
@@ -644,11 +697,64 @@ fn draw_sidebar(f: &mut Frame, app: &mut App, area: Rect) {
     // after the window grows it would stay scrolled with room to spare
     // below: show as many rows as fit.
     let visible = usize::from(area.height.saturating_sub(2));
-    let most = app.rows.len().saturating_sub(visible);
-    if app.list.offset() > most {
-        *app.list.offset_mut() = most;
+    let most = len.saturating_sub(visible);
+    if state.offset() > most {
+        *state.offset_mut() = most;
     }
-    f.render_stateful_widget(list, area, &mut app.list);
+    f.render_stateful_widget(list, area, state);
+}
+
+/// The rail: one icon per panel, the active one marked by `▌` beside it
+/// and drawn reversed and bold, so it is told apart without colour.
+fn draw_rail(f: &mut Frame, active: Panel, area: Rect) {
+    let block = Block::new()
+        .borders(Borders::ALL)
+        .border_type(BorderType::Rounded)
+        .border_style(Style::new().dim());
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let lines: Vec<Line> = Panel::ALL
+        .iter()
+        .zip(RAIL_ICONS)
+        .map(|(&panel, icon)| {
+            if panel == active {
+                Line::from(vec![
+                    Span::styled(SELECTED, Style::new().bold()),
+                    Span::styled(
+                        icon,
+                        Style::new().add_modifier(Modifier::REVERSED | Modifier::BOLD),
+                    ),
+                ])
+            } else {
+                Line::from(vec![Span::raw(" "), Span::styled(icon, Style::new().dim())])
+            }
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines), inner);
+}
+
+/// The PRs/MRs panel: one header per tracked repository.
+fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
+    // As the Worktrees panel's rows have it.
+    let room = usize::from(area.width).saturating_sub(2 + SELECTED.width() + 1 + 1);
+    let items: Vec<ListItem> = app
+        .pr_rows
+        .iter()
+        .map(|row| match *row {
+            PrRow::Repo(r) => ListItem::new(Line::from(Span::styled(
+                ellipsize_end(&app.repos[r].name(), room),
+                Style::new().fg(ACCENT).bold(),
+            ))),
+        })
+        .collect();
+    draw_list(
+        f,
+        area,
+        " PRs/MRs ",
+        items,
+        &mut app.pr_list,
+        app.focus == Focus::Sidebar,
+    );
 }
 
 /// A main panel's frame. The focused one, which gets the keys, is drawn
@@ -1046,6 +1152,28 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
             ..hints_area
         },
     );
+}
+
+/// The right side while the PRs/MRs panel is shown: for now the selected
+/// repository's path.
+fn draw_pr_details(f: &mut Frame, app: &App, area: Rect) {
+    let block = panel(false)
+        .title(" Details ".bold())
+        .padding(Padding::horizontal(1));
+    let room = usize::from(block.inner(area).width);
+    let mut lines: Vec<Line> = vec![];
+    if let Some(PrRow::Repo(r)) = app.selected_pr_row() {
+        let repo = &app.repos[r];
+        lines.push(Line::from(
+            ellipsize_end(&repo.name(), room).bold().fg(ACCENT),
+        ));
+        lines.push(Line::default());
+        lines.push(Line::from(Span::raw(ellipsize_start(
+            &tilde(&repo.root),
+            room,
+        ))));
+    }
+    f.render_widget(Paragraph::new(lines).block(block), area);
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
@@ -1448,21 +1576,111 @@ mod tests {
 
     #[test]
     fn layout_widths() {
-        for (w, side) in [
-            (12, 12),
-            (30, 16),
-            (50, 16),
-            (60, 16),
-            (79, 19),
-            (80, 22),
-            (120, 24),
-            (200, 30),
+        // Width, the sidebar's width, and whether the rail is there: it is
+        // when the right side keeps 3 columns after giving up its 4.
+        for (w, side, rail) in [
+            (12, 12, false),
+            (22, 16, false),
+            (23, 16, true),
+            (30, 16, true),
+            (50, 16, true),
+            (60, 16, true),
+            (79, 19, true),
+            (80, 22, true),
+            (120, 24, true),
+            (200, 30, true),
         ] {
             let a = layout(rect(w, 20));
             assert_eq!(a.sidebar.width, side, "width {w}");
             assert_eq!(a.right.is_none(), w == 12, "width {w}");
             assert_eq!(a.status.height, 1);
+            let rail_w = if rail { RAIL_WIDTH } else { 0 };
+            assert_eq!(a.rail.map(|r| (r.x, r.width)), rail.then_some((0, 4)));
+            assert_eq!(a.sidebar.x, rail_w, "width {w}");
+            if let Some(right) = a.right {
+                assert_eq!(right.x, rail_w + side, "width {w}");
+                assert_eq!(right.width, w - rail_w - side, "width {w}");
+                assert!(right.width >= 3, "width {w}");
+            }
         }
+    }
+
+    #[test]
+    fn the_rail_marks_the_active_panel_without_colour() {
+        let mut app = app_with_session(b"");
+        // The rail's rows as plain text, so the marker can't be a colour.
+        let rail = |app: &mut App, w| -> Vec<String> {
+            render(app, w, 12)
+                .iter()
+                .take(4)
+                .map(|row| row.chars().take(4).collect())
+                .collect()
+        };
+        assert_eq!(rail(&mut app, 100), ["╭──╮", "│▌≡│", "│ ⇄│", "│  │"]);
+        assert_eq!(rail(&mut app, 23), ["╭──╮", "│▌≡│", "│ ⇄│", "│  │"]);
+        // Both icons are one cell wide, so each row is as wide as the rail.
+        assert!(RAIL_ICONS.iter().all(|i| i.width() == 1));
+
+        app.panel = Panel::Prs;
+        assert_eq!(rail(&mut app, 100), ["╭──╮", "│ ≡│", "│▌⇄│", "│  │"]);
+
+        // The active icon is also reversed and bold.
+        let mut t = Terminal::new(TestBackend::new(100, 12)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer();
+        assert!(
+            buf[(2, 2)]
+                .modifier
+                .contains(Modifier::REVERSED | Modifier::BOLD)
+        );
+        assert!(!buf[(2, 1)].modifier.contains(Modifier::REVERSED));
+    }
+
+    #[test]
+    fn no_rail_where_the_right_side_would_be_left_with_too_little() {
+        let mut app = app_with_session(b"");
+        for w in [12, 22] {
+            let rows = render(&mut app, w, 12);
+            assert!(rows[0].starts_with("┏ Worktrees"), "{w}: {:?}", rows[0]);
+            assert!(!rows.iter().any(|r| r.contains('≡')), "{w}");
+        }
+    }
+
+    #[test]
+    fn the_prs_panel_lists_each_repository_and_names_the_selected_path() {
+        let mut app = app_with_session(b"hello");
+        app.repos.push(Repo {
+            root: PathBuf::from("/nonexistent/other"),
+            worktrees: vec![],
+            error: None,
+        });
+        app.rebuild_rows();
+        app.panel = Panel::Prs;
+        app.pr_list.select(Some(1));
+        let rows = render(&mut app, 100, 12);
+        let side = layout(rect(100, 12)).sidebar;
+        let sidebar: Vec<String> = rows
+            .iter()
+            .map(|r| r.chars().skip(4).take(usize::from(side.width)).collect())
+            .collect();
+        assert!(sidebar[0].starts_with("┏ PRs/MRs"), "{sidebar:?}");
+        assert!(sidebar[1].contains("repo"), "{sidebar:?}");
+        assert!(sidebar[2].starts_with("┃▌ other"), "{sidebar:?}");
+        let all = rows.join("\n");
+        assert!(all.contains("Details"), "{all}");
+        assert!(all.contains("/nonexistent/other"), "{all}");
+        assert!(!all.contains("hello"), "the session is hidden: {all}");
+        assert!(!all.contains("a-rather-long"), "no worktrees: {all}");
+    }
+
+    #[test]
+    fn the_prs_panel_without_repositories_says_so() {
+        let mut app = App::with_repos(vec![]);
+        app.panel = Panel::Prs;
+        let all = render(&mut app, 100, 12).join("\n");
+        assert!(all.contains("PRs/MRs"), "{all}");
+        assert!(all.contains("No repositories"), "{all}");
+        assert!(all.contains(" a add one"), "{all}");
     }
 
     #[test]
@@ -1532,8 +1750,8 @@ mod tests {
     #[test]
     fn render_narrow_keeps_sidebar() {
         let mut app = app_with_session(b"hello");
-        let rows = render(&mut app, 30, 12);
-        assert!(rows[0].starts_with("┏ Worktrees"), "{:?}", rows[0]);
+        let rows = render(&mut app, 40, 12);
+        assert!(rows[0].contains("┏ Worktrees"), "{:?}", rows[0]);
         let all = rows.join("\n");
         assert!(all.contains("Too small"), "{all}");
         assert!(!all.contains("hello"));
@@ -1770,11 +1988,11 @@ mod tests {
     fn focused_panel_is_drawn_thick() {
         let mut app = app_with_session(b"");
         let rows = render(&mut app, 100, 20);
-        assert!(rows[0].starts_with("┏ Worktrees"), "{}", rows[0]);
+        assert!(rows[0].contains("┏ Worktrees"), "{}", rows[0]);
         assert!(rows[0].contains("╭ a-rather"), "{}", rows[0]);
         app.set_focus(Focus::Pane);
         let rows = render(&mut app, 100, 20);
-        assert!(rows[0].starts_with("╭ Worktrees"), "{}", rows[0]);
+        assert!(rows[0].contains("╭ Worktrees"), "{}", rows[0]);
         assert!(rows[0].contains("┏ a-rather"), "{}", rows[0]);
     }
 
@@ -1876,9 +2094,11 @@ mod tests {
             app.list.select(Some(sel));
             let rows = render(&mut app, w, 12);
             let side = |y: usize| {
+                let sidebar = layout(rect(w, 12)).sidebar;
                 rows[y]
                     .chars()
-                    .take(usize::from(layout(rect(w, 12)).sidebar.width))
+                    .skip(usize::from(sidebar.x))
+                    .take(usize::from(sidebar.width))
                     .collect::<String>()
             };
             // Every row's text starts after the symbol's two columns.
@@ -1902,7 +2122,7 @@ mod tests {
     fn pane_title_keeps_its_spaces_when_cut() {
         let mut app = app_with_session(b"");
         let rows = render(&mut app, 40, 12);
-        assert!(rows[0].contains("╭ a-rather-long-w… ─"), "{}", rows[0]);
+        assert!(rows[0].contains("╭ a-rather-lo… ─"), "{}", rows[0]);
     }
 
     #[test]

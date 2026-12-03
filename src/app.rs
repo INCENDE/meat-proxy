@@ -81,6 +81,24 @@ pub enum Row {
     Worktree(usize, usize),
 }
 
+/// A line in the PRs/MRs panel.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PrRow {
+    Repo(usize),
+}
+
+/// What the sidebar shows, picked on the rail.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Panel {
+    Worktrees,
+    Prs,
+}
+
+impl Panel {
+    /// In rail order, top to bottom.
+    pub const ALL: [Panel; 2] = [Panel::Worktrees, Panel::Prs];
+}
+
 pub enum Mode {
     Normal,
     /// `error` holds why the last submit was refused.
@@ -315,6 +333,11 @@ pub struct App {
     pub repos: Vec<Repo>,
     pub rows: Vec<Row>,
     pub list: ListState,
+    /// The panel the sidebar shows. The other keeps its selection.
+    pub panel: Panel,
+    /// The PRs/MRs panel's rows and selection.
+    pub pr_rows: Vec<PrRow>,
+    pub pr_list: ListState,
     pub mode: Mode,
     pub status: Status,
     pub busy: Option<String>,
@@ -338,6 +361,9 @@ pub struct App {
     pub pane_rect: Option<Rect>,
     /// Where the sidebar is on screen, for clicks; set by main.
     pub sidebar_rect: Option<Rect>,
+    /// Where the rail is on screen when it has room, for clicks; set by
+    /// main.
+    pub rail_rect: Option<Rect>,
     /// Text selected in the pane with the mouse.
     pub selection: Option<Selection>,
     /// How far down the help is scrolled, in rows.
@@ -446,6 +472,9 @@ impl App {
             repos,
             rows: vec![],
             list: ListState::default(),
+            panel: Panel::Worktrees,
+            pr_rows: vec![],
+            pr_list: ListState::default(),
             mode: Mode::Normal,
             status: Status {
                 text: String::new(),
@@ -463,6 +492,7 @@ impl App {
             pane_size: None,
             pane_rect: None,
             sidebar_rect: None,
+            rail_rect: None,
             selection: None,
             mouse_held: None,
             help_scroll: 0,
@@ -494,6 +524,7 @@ impl App {
         };
         app.rebuild_rows();
         app.list.select((!app.rows.is_empty()).then_some(0));
+        app.pr_list.select((!app.pr_rows.is_empty()).then_some(0));
         app
     }
 
@@ -534,7 +565,7 @@ impl App {
         self.status.about = Some(path.to_path_buf());
     }
 
-    fn rebuild_rows(&mut self) {
+    pub(crate) fn rebuild_rows(&mut self) {
         self.rows.clear();
         for (ri, repo) in self.repos.iter().enumerate() {
             self.rows.push(Row::Repo(ri));
@@ -546,6 +577,12 @@ impl App {
             && i >= self.rows.len()
         {
             self.list.select(self.rows.len().checked_sub(1));
+        }
+        self.pr_rows = (0..self.repos.len()).map(PrRow::Repo).collect();
+        if let Some(i) = self.pr_list.selected()
+            && i >= self.pr_rows.len()
+        {
+            self.pr_list.select(self.pr_rows.len().checked_sub(1));
         }
     }
 
@@ -893,11 +930,19 @@ impl App {
             .map_or_else(|| repo.root.clone(), |w| w.path.clone())
     }
 
+    /// The session the right side shows: none on the PRs/MRs panel, which
+    /// has no pane.
     pub fn shown_session(&self) -> Option<&PaneSession> {
+        if self.panel == Panel::Prs {
+            return None;
+        }
         self.sessions.get(&self.selected_target().ok().flatten()?)
     }
 
     pub fn shown_session_mut(&mut self) -> Option<&mut PaneSession> {
+        if self.panel == Panel::Prs {
+            return None;
+        }
         let path = self.selected_target().ok().flatten()?;
         self.sessions.get_mut(&path)
     }
@@ -972,6 +1017,28 @@ impl App {
         self.list.selected().and_then(|i| self.rows.get(i).copied())
     }
 
+    pub fn selected_pr_row(&self) -> Option<PrRow> {
+        self.pr_list
+            .selected()
+            .and_then(|i| self.pr_rows.get(i).copied())
+    }
+
+    /// Show `panel` in the sidebar. The pane's selection and the text
+    /// selected in it belong to the Worktrees panel's session. Switching
+    /// to the PRs/MRs panel, which hides the session, moves focus to the
+    /// sidebar first, so Claude is told it lost focus; `ensure_focus_valid`
+    /// runs too late for that.
+    fn set_panel(&mut self, panel: Panel) {
+        if self.panel == panel {
+            return;
+        }
+        if panel == Panel::Prs {
+            self.set_focus(Focus::Sidebar);
+        }
+        self.panel = panel;
+        self.selection = None;
+    }
+
     fn selected_repo(&self) -> Option<usize> {
         match self.selected_row()? {
             Row::Repo(r) | Row::Worktree(r, _) => Some(r),
@@ -1031,14 +1098,32 @@ impl App {
             })
     }
 
+    /// Move the shown panel's selection by `delta` rows, wrapping around.
     fn move_selection(&mut self, delta: isize) {
-        if self.rows.is_empty() {
+        let (len, list) = self.shown_list();
+        if len == 0 {
             return;
         }
-        let len = self.rows.len() as isize;
-        let cur = self.list.selected().unwrap_or(0) as isize;
-        self.list
-            .select(Some((cur + delta).rem_euclid(len) as usize));
+        let cur = list.selected().unwrap_or(0) as isize;
+        list.select(Some((cur + delta).rem_euclid(len as isize) as usize));
+    }
+
+    /// The shown panel's row count and selection.
+    fn shown_list(&mut self) -> (usize, &mut ListState) {
+        match self.panel {
+            Panel::Worktrees => (self.rows.len(), &mut self.list),
+            Panel::Prs => (self.pr_rows.len(), &mut self.pr_list),
+        }
+    }
+
+    /// Select the first (`false`) or last (`true`) row of the shown panel.
+    fn select_end(&mut self, last: bool) {
+        let (len, list) = self.shown_list();
+        list.select(if last {
+            len.checked_sub(1)
+        } else {
+            (len > 0).then_some(0)
+        });
     }
 
     /// Move to the next (`delta` 1) or previous (-1) worktree row,
@@ -1056,21 +1141,25 @@ impl App {
 
     /// Jump to the next/previous repository header.
     fn jump_repo(&mut self, forward: bool) {
-        let cur = self.list.selected().unwrap_or(0);
-        let headers: Vec<usize> = self
-            .rows
-            .iter()
-            .enumerate()
-            .filter(|(_, r)| matches!(r, Row::Repo(_)))
-            .map(|(i, _)| i)
-            .collect();
+        let headers: Vec<usize> = match self.panel {
+            Panel::Worktrees => (self.rows.iter().enumerate())
+                .filter(|(_, r)| matches!(r, Row::Repo(_)))
+                .map(|(i, _)| i)
+                .collect(),
+            Panel::Prs => (self.pr_rows.iter().enumerate())
+                .filter(|(_, r)| matches!(r, PrRow::Repo(_)))
+                .map(|(i, _)| i)
+                .collect(),
+        };
+        let (_, list) = self.shown_list();
+        let cur = list.selected().unwrap_or(0);
         let next = if forward {
             headers.iter().find(|&&i| i > cur).or(headers.first())
         } else {
             headers.iter().rev().find(|&&i| i < cur).or(headers.last())
         };
         if let Some(&i) = next {
-            self.list.select(Some(i));
+            list.select(Some(i));
         }
     }
 
@@ -1507,7 +1596,9 @@ impl App {
         };
         let over_pane = self.pane_rect.is_some_and(|r| r.contains(at));
         let over_sidebar = self.sidebar_rect.is_some_and(|r| r.contains(at));
+        let over_rail = self.rail_rect.is_some_and(|r| r.contains(at));
         match m.kind {
+            MouseEventKind::Down(MouseButton::Left) if over_rail => self.click_rail(m.row),
             MouseEventKind::ScrollUp if over_pane => self.scroll_shown(3),
             MouseEventKind::ScrollDown if over_pane => self.scroll_shown(-3),
             MouseEventKind::Down(MouseButton::Left) if over_pane => {
@@ -1676,6 +1767,20 @@ impl App {
         self.info(format!("Copied {}", count(chars, "character")));
     }
 
+    /// Show the panel whose rail icon is at row `y`. The icons stack from
+    /// under the rail's top border.
+    fn click_rail(&mut self, y: u16) {
+        let Some(r) = self.rail_rect else {
+            return;
+        };
+        let panel = y
+            .checked_sub(r.y.saturating_add(1))
+            .and_then(|line| Panel::ALL.get(usize::from(line)));
+        if let Some(&panel) = panel {
+            self.set_panel(panel);
+        }
+    }
+
     /// Select the sidebar row under the mouse, and give the sidebar the
     /// keys.
     fn click_sidebar(&mut self, y: u16) {
@@ -1689,10 +1794,13 @@ impl App {
         else {
             return;
         };
-        let index = self.list.offset() + usize::from(line);
-        if index < self.rows.len() {
+        let (len, list) = self.shown_list();
+        let index = list.offset() + usize::from(line);
+        if index < len {
+            // Focus first: the session that had it is told it lost it,
+            // not the one the new selection shows.
             self.set_focus(Focus::Sidebar);
-            self.list.select(Some(index));
+            self.shown_list().1.select(Some(index));
         }
     }
 
@@ -2511,7 +2619,16 @@ impl App {
             self.save();
         }
         self.select_path_as(&root, true);
+        self.select_pr_repo(&root);
         Ok(())
+    }
+
+    /// Select `root`'s header in the PRs/MRs panel.
+    fn select_pr_repo(&mut self, root: &Path) {
+        if let Some(i) = self.find_repo(root) {
+            self.pr_list
+                .select(self.pr_rows.iter().position(|r| *r == PrRow::Repo(i)));
+        }
     }
 
     fn save(&mut self) {
@@ -2526,8 +2643,11 @@ impl App {
         if self.status.is_error {
             self.info("");
         }
+        let prs = self.panel == Panel::Prs;
         if self.focus_key.matches(&key) {
-            if self.shown_session().is_some() {
+            if prs {
+                // The PRs/MRs panel has no pane to focus.
+            } else if self.shown_session().is_some() {
                 self.set_focus(Focus::Pane);
             } else if self.repos.is_empty() {
                 self.info(NO_REPOS);
@@ -2542,13 +2662,30 @@ impl App {
             }
             return Action::None;
         }
-        if self.scroll_key(&key, true) {
+        // The scrolling keys belong to the Claude session, which the PRs/MRs
+        // panel hides: they scroll nothing and move nothing.
+        if self.scroll_key(&key, true) || (prs && is_scroll_key(&key)) {
             return Action::None;
         }
         let alt = alt_command(&key);
-        let by_worktree = alt.is_some();
+        // ⌥J and ⌥K skip repository rows to reach worktrees, which only
+        // the Worktrees panel has.
+        let by_worktree = alt.is_some() && !prs;
         let key = alt.unwrap_or(key);
+        // Only keys that mean something for the PR/MR list act there.
+        if prs
+            && matches!(
+                key.code,
+                KeyCode::Char('w' | 'n' | 'h' | 'o' | 'l' | 'x' | 'd')
+                    | KeyCode::Enter
+                    | KeyCode::Right
+            )
+        {
+            return Action::None;
+        }
         match key.code {
+            KeyCode::Char('1') => self.set_panel(Panel::Worktrees),
+            KeyCode::Char('2') => self.set_panel(Panel::Prs),
             KeyCode::Char('q') => return self.quit_request(),
             // ⌥J ⌥K go from worktree to worktree: a repository row would
             // leave the pane showing the same session, as if nothing moved.
@@ -2558,10 +2695,8 @@ impl App {
             KeyCode::Char('k') | KeyCode::Up => self.move_selection(-1),
             KeyCode::Char('J') | KeyCode::Tab => self.jump_repo(true),
             KeyCode::Char('K') | KeyCode::BackTab => self.jump_repo(false),
-            KeyCode::Char('g') | KeyCode::Home => {
-                self.list.select((!self.rows.is_empty()).then_some(0))
-            }
-            KeyCode::Char('G') | KeyCode::End => self.list.select(self.rows.len().checked_sub(1)),
+            KeyCode::Char('g') | KeyCode::Home => self.select_end(false),
+            KeyCode::Char('G') | KeyCode::End => self.select_end(true),
             KeyCode::Char('?') => {
                 self.help_scroll = 0;
                 self.mode = Mode::Help;
@@ -2651,6 +2786,16 @@ impl App {
             _ => {}
         }
         Action::None
+    }
+}
+
+/// ⇧PgUp ⇧PgDn ⇧Home ⇧End and plain PgUp PgDn: what `scroll_key` takes in
+/// the sidebar.
+fn is_scroll_key(key: &KeyEvent) -> bool {
+    match key.code {
+        KeyCode::PageUp | KeyCode::PageDown => true,
+        KeyCode::Home | KeyCode::End => key.modifiers.contains(KeyModifiers::SHIFT),
+        _ => false,
     }
 }
 
@@ -4182,6 +4327,226 @@ mod tests {
         app.sidebar_rect = Some(ratatui::layout::Rect::new(0, 0, 30, 1));
         app.handle(mouse(MouseEventKind::Down(left), 5, 0)).unwrap();
         assert_eq!(app.list.selected(), Some(0), "no room for rows");
+    }
+
+    #[test]
+    fn a_sidebar_click_from_the_pane_tells_the_focused_claude() {
+        let (mut app, _id, rx) = focused_app();
+        app.shown_session().unwrap().lock().process(b"\x1b[?1004h");
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(0, 0, 30, 20));
+        app.handle(mouse(MouseEventKind::Down(MouseButton::Left), 5, 1))
+            .unwrap();
+        assert_eq!(app.focus, Focus::Sidebar);
+        assert_eq!(app.list.selected(), Some(0));
+        assert_eq!(sent(&rx), b"\x1b[O");
+    }
+
+    /// `pane_app` with a second repository, a session in worktree `a`
+    /// (selected), and the PRs/MRs panel shown. PRs/MRs rows: 0 `repo`,
+    /// 1 `other`, 2 `third`.
+    fn prs_app() -> (App, Receiver<Vec<u8>>) {
+        let mut app = pane_app();
+        for name in ["other", "third"] {
+            app.repos.push(Repo {
+                root: PathBuf::from(format!("/nonexistent/{name}")),
+                worktrees: vec![],
+                error: None,
+            });
+        }
+        app.rebuild_rows();
+        let (_, rx) = add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('2')));
+        (app, rx)
+    }
+
+    #[test]
+    fn two_shows_the_prs_panel_and_one_brings_back_worktrees() {
+        let mut app = pane_app();
+        let (_, _rx) = add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        assert_eq!(app.panel, Panel::Worktrees);
+        assert!(app.shown_session().is_some());
+
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(app.panel, Panel::Prs);
+        assert!(app.shown_session().is_none(), "the panel has no pane");
+        assert_eq!(app.pr_rows, [PrRow::Repo(0)]);
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(0)));
+
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.panel, Panel::Worktrees);
+        assert!(app.shown_session().is_some());
+    }
+
+    /// Coverage: held before the rail (`1` did nothing).
+    #[test]
+    fn one_brings_back_worktrees_with_its_selection_unchanged() {
+        let mut app = pane_app();
+        let (_, _rx) = add_fake(&mut app, &wt_a());
+        app.list.select(Some(2));
+        app.on_key(key(KeyCode::Char('2')));
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.list.selected(), Some(2));
+    }
+
+    #[test]
+    fn the_prs_panel_moves_its_own_selection() {
+        let (mut app, _rx) = prs_app();
+        let at = |app: &App| app.pr_list.selected();
+        assert_eq!(at(&app), Some(0));
+        app.on_key(key(KeyCode::Char('j')));
+        assert_eq!(at(&app), Some(1));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(at(&app), Some(2));
+        app.on_key(key(KeyCode::Down));
+        assert_eq!(at(&app), Some(0), "wraps");
+        app.on_key(key(KeyCode::Char('k')));
+        assert_eq!(at(&app), Some(2));
+        app.on_key(key(KeyCode::Char('g')));
+        assert_eq!(at(&app), Some(0));
+        app.on_key(key(KeyCode::End));
+        assert_eq!(at(&app), Some(2));
+        app.on_key(key(KeyCode::Home));
+        assert_eq!(at(&app), Some(0));
+        app.on_key(key(KeyCode::Char('J')));
+        assert_eq!(at(&app), Some(1));
+        app.on_key(key(KeyCode::Tab));
+        assert_eq!(at(&app), Some(2));
+        app.on_key(key(KeyCode::BackTab));
+        assert_eq!(at(&app), Some(1));
+        app.on_key(key(KeyCode::Char('K')));
+        assert_eq!(at(&app), Some(0));
+        // An ⌥ chord acts as its plain key, not as ⌥J's skip to worktrees.
+        app.on_key(alt('j'));
+        assert_eq!(at(&app), Some(1));
+        assert_eq!(app.list.selected(), Some(2), "the worktrees stay put");
+    }
+
+    #[test]
+    fn the_prs_panel_ignores_keys_for_worktrees_and_the_hidden_session() {
+        let (mut app, rx) = prs_app();
+        app.focus_key = FocusKey::DEFAULT;
+        let window = app.open_in_window;
+        let focus_key = KeyEvent::new(KeyCode::Char('\\'), KeyModifiers::CONTROL);
+        let keys = [
+            key(KeyCode::Char('w')),
+            key(KeyCode::Char('n')),
+            key(KeyCode::Char('d')),
+            key(KeyCode::Char('x')),
+            key(KeyCode::Char('o')),
+            key(KeyCode::Char('h')),
+            key(KeyCode::Char('l')),
+            key(KeyCode::Enter),
+            key(KeyCode::Right),
+            focus_key,
+            key(KeyCode::PageUp),
+            key(KeyCode::PageDown),
+            KeyEvent::new(KeyCode::Home, KeyModifiers::SHIFT),
+            KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT),
+            alt('n'),
+            alt('x'),
+            alt('d'),
+        ];
+        app.on_key(key(KeyCode::Char('j')));
+        for k in keys {
+            assert!(matches!(app.on_key(k), Action::None), "{k:?}");
+            assert!(matches!(app.mode, Mode::Normal), "{k:?}");
+            assert_eq!(app.panel, Panel::Prs, "{k:?}");
+            assert_eq!(app.pr_list.selected(), Some(1), "{k:?}");
+            assert_eq!(app.list.selected(), Some(2), "{k:?}");
+            assert_eq!(app.focus, Focus::Sidebar, "{k:?}");
+            assert_eq!(app.open_in_window, window, "{k:?}");
+        }
+        assert!(sent(&rx).is_empty(), "nothing reaches the session");
+        assert_eq!(app.sessions.len(), 1);
+    }
+
+    #[test]
+    fn the_prs_panel_keeps_help_quit_add_and_refresh() {
+        let (mut app, _rx) = prs_app();
+        app.reload = true;
+        app.events = mpsc::channel().0;
+        assert_ne!(app.status.text, "Refreshing…");
+        app.on_key(key(KeyCode::Char('r')));
+        assert_eq!(app.status.text, "Refreshing…");
+        app.on_key(key(KeyCode::Char('?')));
+        assert!(matches!(app.mode, Mode::Help));
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('a')));
+        assert!(matches!(app.mode, Mode::AddRepo { .. }));
+        app.on_key(key(KeyCode::Esc));
+        app.on_key(key(KeyCode::Char('q')));
+        assert!(matches!(app.mode, Mode::ConfirmQuit), "a session runs");
+        app.on_key(key(KeyCode::Esc));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.panel, Panel::Prs);
+    }
+
+    #[test]
+    fn a_new_repository_is_selected_in_the_prs_panel() {
+        let tmp = TempDir::new("addprs");
+        let root = repo_with_worktrees(tmp.path(), &[]);
+        let (mut app, _rx) = prs_app();
+        app.on_key(key(KeyCode::Char('a')));
+        app.on_paste(root.to_str().unwrap());
+        app.on_key(key(KeyCode::Enter));
+        assert!(matches!(app.mode, Mode::Normal));
+        assert_eq!(app.panel, Panel::Prs);
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(3)));
+    }
+
+    #[test]
+    fn a_rail_click_switches_the_panel_and_takes_the_keys_from_the_pane() {
+        let (mut app, id, rx) = focused_app();
+        app.rail_rect = Some(ratatui::layout::Rect::new(0, 0, 4, 20));
+        app.pane_rect = Some(ratatui::layout::Rect::new(50, 1, 40, 10));
+        let left = MouseButton::Left;
+        let click = |app: &mut App, y| {
+            app.handle(mouse(MouseEventKind::Down(left), 1, y)).unwrap();
+        };
+
+        // The border and the space under the icons are no icons.
+        click(&mut app, 0);
+        click(&mut app, 3);
+        click(&mut app, 19);
+        assert_eq!(app.panel, Panel::Worktrees);
+        assert_eq!(app.focus, Focus::Pane);
+
+        // The first icon, with the panel already shown, changes nothing.
+        click(&mut app, 1);
+        assert_eq!(app.panel, Panel::Worktrees);
+        assert_eq!(app.focus, Focus::Pane);
+
+        app.shown_session().unwrap().lock().process(b"\x1b[?1004h");
+        click(&mut app, 2);
+        assert_eq!(sent(&rx), b"\x1b[O", "Claude is told it lost focus");
+        assert_eq!(app.panel, Panel::Prs);
+        assert_eq!(app.focus, Focus::Sidebar, "no pane to type into");
+        assert!(app.shown_session().is_none());
+        app.on_key(key(KeyCode::Char('z')));
+        assert!(sent(&rx).is_empty());
+
+        click(&mut app, 1);
+        assert_eq!(app.panel, Panel::Worktrees);
+        assert_eq!(app.list.selected(), Some(2));
+        assert_eq!(app.shown_session().map(|s| s.id), Some(id));
+    }
+
+    #[test]
+    fn clicks_on_the_prs_panel_select_headers_only() {
+        let (mut app, _rx) = prs_app();
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(4, 0, 30, 20));
+        let left = MouseButton::Left;
+        app.handle(mouse(MouseEventKind::Down(left), 8, 3)).unwrap();
+        assert_eq!(app.pr_list.selected(), Some(2));
+        assert_eq!(app.list.selected(), Some(2), "the other panel's untouched");
+        app.handle(mouse(MouseEventKind::Down(left), 8, 10))
+            .unwrap();
+        assert_eq!(app.pr_list.selected(), Some(2), "below the last row");
+        // The wheel over the sidebar does nothing here, as there.
+        app.handle(mouse(MouseEventKind::ScrollUp, 8, 3)).unwrap();
+        assert_eq!(app.pr_list.selected(), Some(2));
     }
 
     #[test]

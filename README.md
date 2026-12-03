@@ -4,19 +4,29 @@ A small terminal UI (built for [Ghostty](https://ghostty.org) on macOS) for a
 worktree-based workflow with the [Claude Code](https://claude.com/claude-code) CLI.
 
 ```
-╭ Worktrees ─────────╮┏ add-dark-mode +2 · Dark mode toggle ━━━━━━━━ ⠹ working ┓
-│  my-app (3)        │┃ ✻ Adding a dark mode toggle…                           ┃
-│  ◉ main            │┃                                                        ┃
-│▌ ⠹ add-dark-mo… +2 │┃   Edit src/settings.tsx                                ┃
-│  ○ fix-login-redi… │┃                                                        ┃
-│  api-server (1)    │┃ > _                                                    ┃
-│  ! main +1         │┃                                                        ┃
-│                    │┃                                                        ┃
-╰────────────────────╯┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
-                                                                        ⌥? help
+╭──╮╭ Worktrees ─────────╮┏ add-dark-mode +2 · Dark mode toggle ━━ ⠹ working ┓
+│▌≡││  my-app (3)        │┃ ✻ Adding a dark mode toggle…                     ┃
+│ ⇄││  ◉ main            │┃                                                  ┃
+│  ││▌ ⠹ add-dark-mo… +2 │┃   Edit src/settings.tsx                          ┃
+│  ││  ○ fix-login-redi… │┃                                                  ┃
+│  ││  api-server (1)    │┃ > _                                              ┃
+│  ││  ! main +1         │┃                                                  ┃
+│  ││                    │┃                                                  ┃
+╰──╯╰────────────────────╯┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+                                                                  ⌥? help
 ```
 
 - **Sidebar grouped by git repository**, listing every worktree of each repo.
+- **A rail of panels** left of the sidebar: one icon per panel, `≡` for
+  Worktrees (the panel above) and `⇄` for PRs/MRs, the shown one marked with
+  `▌` and drawn reversed, so it doesn't rest on colour. `1` and `2` in the
+  sidebar, or a click on an icon, switch the panel; the Worktrees panel
+  behaves as ever while it's shown, and its selection is kept while the other
+  is. The PRs/MRs panel lists a header per tracked repository and has no
+  Claude pane: the right side shows the selected repository's path, and the
+  keys that act on a worktree or its Claude do nothing there. The rail takes 4
+  columns from the right side and is left out when that would leave it under 3
+  columns (a terminal under 23 columns wide).
 - **New worktree from a prompt** (`n`, or `⌥N` from anywhere, even while
   typing to Claude): type what you want Claude to do. A short kebab-case name is generated from the prompt (via `claude -p --model haiku`,
   with a local fallback), a branch + worktree of that name is created off the
@@ -79,6 +89,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 
 | Key                    | Action                                                   |
 | ---------------------- | -------------------------------------------------------- |
+| `1`/`2`                | show the Worktrees / PRs/MRs panel (a click on its rail icon does the same) |
 | `j`/`k`, ↑/↓           | move; the right side follows (Claude session, or details) |
 | `J`/`K`, `Tab`/`S-Tab` | next / previous repository                               |
 | `g`/`G`, Home/End      | first / last row                                         |
@@ -94,6 +105,13 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `PgUp`/`PgDn`          | scroll the shown Claude session back / forward (see [Scrolling](#scrolling)) |
 | `?`                    | help: the keys, the icons and how confirmations work; any key closes it, and an `⌥` command closes it and runs. On a short screen it scrolls: `↑`/`↓`, `j`/`k`, `PgUp`/`PgDn`, `g`/`G` and the wheel move it, and other keys close it |
 | `q`, `Ctrl-C`          | quit (asks first while Claude sessions run or a worktree is being created); in a popup or prompt `Ctrl-C` backs out, as `Esc` does |
+
+On the PRs/MRs panel only the keys that mean something for its list act:
+`j`/`k`, `J`/`K`, `g`/`G`, the arrows, `Tab`/`S-Tab`, `Home`/`End`, `1`/`2`,
+`r` (git is re-read), `a`, `?` and `q`, and a `⌥` chord pressed there acts as
+its plain key. `w`, `n`, `d`, `x`, `o`, `h`, `l`, `Enter`, `→`, the focus key
+and the scrolling keys do nothing, as they would act on a worktree or on the
+Claude session the panel hides.
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
 quit) name their keys on the popup's bottom border: `y` (or `f`, to discard
@@ -233,7 +251,9 @@ through tmux. Set `MEAT_PROXY_NOTIFY=off` to turn them off.
 - The selection stays highlighted until you click again, or type or paste
   into Claude.
 - **Click in the pane** to focus it.
-- **Click a sidebar row** to select it.
+- **Click a sidebar row** to select it, on either panel.
+- **Click a rail icon** to show that panel; from the pane, a click on the
+  PRs/MRs icon moves the keyboard to the sidebar, as that panel has no pane.
 - **Turn the wheel** over the pane to scroll (see [Scrolling](#scrolling)).
 
 Claude Code's fullscreen renderer (`/tui fullscreen`, or `"tui":

@@ -125,6 +125,8 @@ a real repository in a temp dir.
 - Switching to the PRs/MRs panel requests a read. A repo with no result yet
   shows a "loading…" line under its header. Adding a repository (`a`) while
   the panel is shown requests a read too, so its header does not stay loading.
+- Adding a repository (`a`) while the panel is shown selects its header there,
+  as it selects its row in the Worktrees list.
 - A repo added or removed while a read runs: results are matched by repo path
   and a path no longer tracked is ignored.
 
@@ -246,9 +248,11 @@ vars with the reader step, Enter with the browser step.
   cleaner as `plain` is tested today.
 - App: tests build an `App` with background reads off (as git reloads are off)
   and feed it key events and the new `AppEvent`, covering the switch, the
-  principle's keys, a stale result dropped, a queued second read, an unknown
-  path ignored, focus leaving the pane on a rail click, and Enter calling the
-  fake opener.
+  principle's keys (including that plain `PgUp` and the focus key reach no
+  session), `1` bringing back the Worktrees panel with its selection
+  unchanged, a stale result dropped, a queued second read, an unknown path
+  ignored, focus leaving the pane on a rail click, and Enter calling the fake
+  opener.
 - UI: `TestBackend` tests of the rail (shown at 23 columns and up, hidden
   below, active marker present in a monochrome render), the panel's header
   states and rows, and the details. `layout_widths` gains the rail columns.

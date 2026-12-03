@@ -14,7 +14,7 @@ mod testutil;
 mod ui;
 
 use anyhow::Result;
-use app::App;
+use app::{App, Panel};
 use event::AppEvent;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -98,7 +98,8 @@ fn main() -> Result<()> {
              Tracks the git repository you launch it from plus any paths given.\n\
              Repos are remembered in ~/.config/meat-proxy/repos.\n\n\
              Claude runs in the right pane, one session per worktree. Ctrl-\\ moves\n\
-             the keyboard between the sidebar and Claude; ? lists the keys and icons.\n\n\
+             the keyboard between the sidebar and Claude; ? lists the keys and icons.\n\
+             The rail left of the sidebar picks its panel: 1 Worktrees, 2 PRs/MRs.\n\n\
              Env:\n  \
              MEAT_PROXY_LAUNCH=ghostty     Enter opens a Ghostty window instead of the pane\n  \
              MEAT_PROXY_FOCUS_KEY=KEY      sidebar/pane switch: ctrl-\\ (default), ctrl-], ctrl-^,\n                                \
@@ -178,8 +179,14 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
         // Size the sessions before drawing, so no frame shows a stale size.
         // Too small a pane leaves them at their last size.
         let area: Rect = terminal.size()?.into();
-        app.pane_rect = ui::pane_inner(area).filter(ui::fits);
-        app.sidebar_rect = Some(ui::layout(area).sidebar);
+        // The PRs/MRs panel has no pane: keys and clicks reach no session
+        // and sessions keep their size.
+        app.pane_rect = ui::pane_inner(area)
+            .filter(ui::fits)
+            .filter(|_| app.panel == Panel::Worktrees);
+        let areas = ui::layout(area);
+        app.sidebar_rect = Some(areas.sidebar);
+        app.rail_rect = areas.rail;
         app.pane_size = app.pane_rect.map(|r| (r.height, r.width));
         if let Some((rows, cols)) = app.pane_size {
             for s in app.sessions.values_mut() {
