@@ -52,10 +52,18 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   (`approved`, `CI must pass`, `unresolved threads`...), when it was updated
   (`3 h ago`, then the local time), URL (cut in the middle when long, so its
   end shows) and description) or, on a repository header, its count, its
-  failure line or the note the list has under it; on narrow details a field's
-  value goes under its label. `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
+  failure line or the note the list has under it; on narrow details (where
+  a value would get under 16 columns beside its label) a field's value goes
+  under its label. `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
   wheel scroll it, and dim lines at its top and bottom say how many lines are
   above and below; a page down starts with the line the bottom one covered.
+  Another PR/MR's details start at their top, as do the scrolled one's when
+  you come back to it. The wheel over the list moves the selection 3 rows at
+  a time, stopping at either end. A jump to a repository's header (`2`,
+  `J`/`K`, `g`/`G`, adding the repository, a read) scrolls the list so that
+  as many of its PRs/MRs as fit show under it. The status bar names `1
+  Worktrees`, the way back, beside `? help` (a long message takes its room
+  first).
   On a short screen the key hints under it make way for the details (they are
   in `?`). `Enter` (or `→`) opens the selected PR/MR in the browser (on a
   header it says to select a PR/MR), and the keys that act on a worktree or its Claude do nothing
@@ -153,7 +161,8 @@ PR/MR in the browser; the status bar says so) and the scrolling keys (they
 scroll the details), and a `⌥` chord pressed there acts as its plain key.
 `w`, `n`, `d`, `x`, `o`, `h`, `l` and the focus key do nothing, as they would
 act on a worktree or on the Claude session the panel hides (`w`, `n`, `d`,
-`x` and `o` say in the status bar to press `1`).
+`x` and `o` say in the status bar to press `1`, which goes once the
+Worktrees panel shows).
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
 quit) name their keys on the popup's bottom border: `y` (or `f`, to discard
@@ -297,6 +306,8 @@ through tmux. Set `MEAT_PROXY_NOTIFY=off` to turn them off.
 - **Click a rail icon** to show that panel; from the pane, a click on the
   PRs/MRs icon moves the keyboard to the sidebar, as that panel has no pane.
 - **Turn the wheel** over the pane to scroll (see [Scrolling](#scrolling)).
+  On the PRs/MRs panel the wheel over the list moves its selection, and over
+  the details scrolls them; over the Worktrees list it does nothing.
 
 Claude Code's fullscreen renderer (`/tui fullscreen`, or `"tui":
 "fullscreen"` in Claude's settings) reads the mouse itself. While it does,

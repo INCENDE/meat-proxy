@@ -17,3 +17,11 @@ unicode-width = "0.2.3"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# crossterm 0.29 takes 1 from a mouse report's row and column unchecked, so
+# a malformed report with a 0 in it (`ESC [ < 0 ; 5 ; 0 M`) panics its
+# parser in a debug build, which stops the input thread and freezes the
+# app. Without the check it wraps, as in a release build, to a cell far off
+# the screen, and the app ignores the report.
+[profile.dev.package.crossterm]
+overflow-checks = false

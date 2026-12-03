@@ -407,6 +407,7 @@ const KEYS: &[(&str, &str)] = &[
     ("J K  ⇥ ⇧⇥", "next / previous repository"),
     ("⏎  l  →", "focus Claude, or start it {opens}"),
     ("⏎  →", "on PRs/MRs: open in the browser"),
+    ("wheel", "on PRs/MRs: move in the list"),
     ("{key}", "switch focus: sidebar ⇄ pane"),
     ("n", "new worktree from a prompt"),
     ("o", "open Claude in a new Ghostty window"),
@@ -1544,7 +1545,7 @@ fn pr_lines(pr: &PullRequest, now: SystemTime, room: usize, lines: &mut Vec<Line
 
 /// The fewest columns a value of the PRs/MRs details gets beside its
 /// label; with fewer, it goes under the label.
-const MIN_VALUE: usize = 8;
+const MIN_VALUE: usize = 16;
 
 /// How far a value under its label is indented.
 const VALUE_INDENT: &str = "  ";
@@ -1743,16 +1744,24 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     left.push_span(Span::styled(ellipsize_end(&text, room), style));
 
     // Only offered where it opens help: popups and inputs take `?`
-    // themselves. It makes way for messages that need the room.
+    // themselves. The PRs/MRs panel names its way back too, as nothing
+    // else there names the rail's keys. They make way for messages that
+    // need the room, the way back first.
     let hint: &[(&str, &str)] = if app.focus == Focus::Pane {
         &[("⌥?", "help")]
+    } else if app.panel == Panel::Prs {
+        &[("1", "Worktrees"), ("?", "help")]
     } else {
         &[("?", "help")]
     };
-    let right = hint_line(hint, true);
-    let room_for_hint = left.width() + right.width() <= usize::from(area.width);
+    let right = [hint, &hint[hint.len() - 1..]]
+        .into_iter()
+        .map(|hint| hint_line(hint, true))
+        .find(|right| left.width() + right.width() <= usize::from(area.width));
     f.render_widget(left, area);
-    if room_for_hint && matches!(app.mode, Mode::Normal) {
+    if let Some(right) = right
+        && matches!(app.mode, Mode::Normal)
+    {
         f.render_widget(right.right_aligned(), area);
     }
 }
@@ -2933,8 +2942,18 @@ mod tests {
         assert_eq!(lines[5], "  1", "{lines:?}");
         // A wrapped key hint goes under its action.
         assert_eq!(lines[7..9], ["r read PRs/MRs", "  again"], "{lines:?}");
-        // Wide enough, beside it as before.
+        // Under the label too where beside it a value would be cut to a
+        // few letters (42 wide: 8 columns beside the label).
         app.pr_list.select(Some(1));
+        let lines = pr_details_at(&mut app, 42, 30);
+        let updated = lines.iter().position(|l| l == "updated").unwrap();
+        assert!(lines[updated + 1].contains(" ago"), "{lines:?}");
+        // Wide enough, beside it as before: from 16 columns beside the
+        // label (54 wide).
+        let lines = pr_details_at(&mut app, 54, 30);
+        assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
+        let lines = pr_details_at(&mut app, 53, 30);
+        assert!(lines.iter().any(|l| l == "state"), "{lines:?}");
         let lines = pr_details(&mut app);
         assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
     }
@@ -3684,6 +3703,10 @@ mod tests {
             full.contains("⇧Home End   to their top · end (the wheel scrolls them too)"),
             "{full}"
         );
+        assert!(
+            full.contains("wheel       on PRs/MRs: move in the list"),
+            "{full}"
+        );
     }
 
     #[test]
@@ -3934,6 +3957,27 @@ mod tests {
         let rows = render(&mut app, 100, 20);
         assert!(rows[0].contains(" ■ exited "), "{}", rows[0]);
         assert!(render(&mut app, 40, 12)[0].contains(" ■ ╮"));
+    }
+
+    #[test]
+    fn the_prs_panel_status_bar_names_the_way_back() {
+        let mut app = app_with_session(b"");
+        app.panel = Panel::Prs;
+        let status = |app: &mut App, w| render(app, w, 20)[19].trim_end().to_string();
+        assert!(status(&mut app, 100).ends_with(" 1 Worktrees · ? help"));
+        // A message that needs the room takes the way back first, then
+        // help, as on the Worktrees panel.
+        app.info("x".repeat(80));
+        let line = status(&mut app, 100);
+        assert!(
+            line.ends_with("  ? help") && !line.contains("Worktrees"),
+            "{line}"
+        );
+        app.info("x".repeat(95));
+        assert!(status(&mut app, 100).ends_with("xxx"));
+        app.info("");
+        app.panel = Panel::Worktrees;
+        assert!(status(&mut app, 100).ends_with("  ? help"));
     }
 
     #[test]

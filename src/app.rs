@@ -339,6 +339,10 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// What keys that need a repository say when there's none.
 const NO_REPOS: &str = "Add a repository first: press a";
 
+/// What a Worktrees key says on the PRs/MRs panel, after the key: gone
+/// once the Worktrees panel is shown.
+const PRESS_1: &str = "acts on the Worktrees panel: press 1";
+
 /// The status while `r` on the PRs/MRs panel reads them, kept up for as
 /// long as they're read, a round asked for meanwhile included; "PRs/MRs
 /// read" replaces it when the last repository is in.
@@ -469,7 +473,8 @@ pub struct App {
     pub details_rect: Option<Rect>,
     /// How far the PRs/MRs details are scrolled, and the row (as
     /// `pr_selection` names it) they were scrolled on: another row's start
-    /// at the top.
+    /// at the top, and the scroll is dropped once the selection leaves the
+    /// row, so coming back to it starts at the top too.
     pr_scroll: (u16, Option<(PathBuf, Option<u64>)>),
     /// The PRs/MRs details' page and how far they scroll at most; set by
     /// the UI as it draws them.
@@ -884,6 +889,7 @@ impl App {
         self.pr_pending
             .retain(|root| self.repos.iter().any(|r| &r.root == root));
         self.rebuild_pr_rows(selected);
+        self.reveal_pr_header();
         if self.pr_reading() {
             return;
         }
@@ -1378,7 +1384,12 @@ impl App {
         }
         self.panel = panel;
         self.selection = None;
+        // A hint to press `1` has been followed.
+        if panel == Panel::Worktrees && self.status.text.ends_with(PRESS_1) {
+            self.info("");
+        }
         if panel == Panel::Prs {
+            self.reveal_pr_header();
             self.request_pr_read();
         }
     }
@@ -1455,6 +1466,53 @@ impl App {
         self.shown_list().1.select(next);
     }
 
+    /// Move the PRs/MRs selection `delta` rows that can hold it (down when
+    /// positive), stopping at either end rather than wrapping: the wheel
+    /// over the list. The list follows the selection.
+    fn wheel_pr_selection(&mut self, delta: isize) {
+        let Some(mut at) = self.pr_list.selected() else {
+            return;
+        };
+        let selectable = |i: &usize| self.pr_rows.get(*i).is_some_and(|r| r.selectable());
+        for _ in 0..delta.unsigned_abs() {
+            let next = if delta > 0 {
+                (at + 1..self.pr_rows.len()).find(selectable)
+            } else {
+                (0..at).rev().find(selectable)
+            };
+            match next {
+                Some(i) => at = i,
+                None => break,
+            }
+        }
+        self.pr_list.select(Some(at));
+    }
+
+    /// Scroll the PRs/MRs list so that a selected header shows as many of
+    /// its rows (its PRs/MRs or its note) under it as fit, after a jump to
+    /// it: `2`, `J`/`K`, `g`/`G`, an added repo, a read. Moving row by row
+    /// (or with the wheel) scrolls only as far as the selection.
+    fn reveal_pr_header(&mut self) {
+        let Some(i) = self.pr_list.selected().filter(|_| self.panel == Panel::Prs) else {
+            return;
+        };
+        let Some(&PrRow::Repo(r)) = self.pr_rows.get(i) else {
+            return;
+        };
+        let visible = self
+            .sidebar_rect
+            .map_or(0, |a| usize::from(a.height.saturating_sub(2)));
+        let rows = self.pr_rows[i + 1..]
+            .iter()
+            .take_while(|row| matches!(row, PrRow::Note(x) | PrRow::Pr(x, _) if *x == r))
+            .count();
+        let end = i + 1 + rows;
+        let offset = self.pr_list.offset();
+        if i < offset || (visible > 0 && end > offset + visible) {
+            *self.pr_list.offset_mut() = end.saturating_sub(visible).min(i);
+        }
+    }
+
     /// The shown panel's row `i` can hold the selection.
     fn selectable(&self, i: usize) -> bool {
         self.panel == Panel::Worktrees || self.pr_rows.get(i).is_some_and(|r| r.selectable())
@@ -1477,6 +1535,7 @@ impl App {
             (len > 0).then_some(0)
         };
         self.shown_list().1.select(i);
+        self.reveal_pr_header();
     }
 
     /// Move to the next (`delta` 1) or previous (-1) worktree row,
@@ -1514,6 +1573,7 @@ impl App {
         if let Some(&i) = next {
             list.select(Some(i));
         }
+        self.reveal_pr_header();
     }
 
     /// Enter on `path`: focus its running session, or start one (in the
@@ -1595,7 +1655,12 @@ impl App {
             }
             AppEvent::InputError(e) => anyhow::bail!("terminal input failed: {e}"),
         };
-        Ok(self.apply(action))
+        let quit = self.apply(action);
+        // The PRs/MRs details' scroll goes with the row it was made on.
+        if self.pr_scroll.1.is_some() && self.pr_scroll.1 != self.pr_selection() {
+            self.pr_scroll = (0, None);
+        }
+        Ok(quit)
     }
 
     /// Carry out an action. True to quit.
@@ -1973,6 +2038,14 @@ impl App {
             MouseEventKind::ScrollDown if over_pane => self.scroll_shown(-3),
             MouseEventKind::ScrollUp if over_details => self.scroll_pr_details(-3),
             MouseEventKind::ScrollDown if over_details => self.scroll_pr_details(3),
+            // The Worktrees list keeps the wheel to itself (it does
+            // nothing there); PR/MR lists are long.
+            MouseEventKind::ScrollUp if over_sidebar && self.panel == Panel::Prs => {
+                self.wheel_pr_selection(-3)
+            }
+            MouseEventKind::ScrollDown if over_sidebar && self.panel == Panel::Prs => {
+                self.wheel_pr_selection(3)
+            }
             MouseEventKind::Down(MouseButton::Left) if over_pane => {
                 self.selection = None;
                 if let Some((session, pos)) = self.pane_position(m.column, m.row) {
@@ -3014,6 +3087,7 @@ impl App {
         if let Some(i) = self.find_repo(root) {
             self.pr_list
                 .select(self.pr_rows.iter().position(|r| *r == PrRow::Repo(i)));
+            self.reveal_pr_header();
         }
     }
 
@@ -3073,7 +3147,7 @@ impl App {
         if prs {
             match key.code {
                 KeyCode::Char(c @ ('w' | 'n' | 'x' | 'd' | 'o')) => {
-                    self.info(format!("{c} acts on the Worktrees panel: press 1"));
+                    self.info(format!("{c} {PRESS_1}"));
                     return Action::None;
                 }
                 KeyCode::Char('h' | 'l') => return Action::None,
@@ -5162,9 +5236,151 @@ mod tests {
             Some(PrRow::Repo(1)),
             "below the last row"
         );
-        // The wheel over the sidebar does nothing here, as there.
-        app.handle(mouse(MouseEventKind::ScrollUp, 8, 5)).unwrap();
-        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(1)));
+    }
+
+    #[test]
+    fn coming_back_to_a_scrolled_pr_starts_its_details_at_the_top() {
+        let (mut app, _rx) = prs_app();
+        read_all(
+            &mut app,
+            vec![(
+                "/nonexistent/repo",
+                listed(vec![pull(1, "x"), pull(2, "y")]),
+            )],
+        );
+        app.pr_list.select(Some(1));
+        // As drawn: a page of 5 lines, 20 more to scroll.
+        app.pr_details_view = (5, 20);
+        let press = |app: &mut App, code| {
+            app.handle(AppEvent::Term(Event::Key(key(code)))).unwrap();
+        };
+        press(&mut app, KeyCode::PageDown);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(app.pr_details_scroll(), 10);
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(app.pr_details_scroll(), 0);
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(app.pr_details_scroll(), 0, "back on #1, at its top");
+        // A re-read that keeps the selection on its PR keeps the scroll.
+        press(&mut app, KeyCode::PageDown);
+        app.handle(AppEvent::Prs(PrsRead {
+            root: PathBuf::from("/nonexistent/repo"),
+            result: listed(vec![pull(3, "z"), pull(1, "x"), pull(2, "y")]),
+        }))
+        .unwrap();
+        assert_eq!(app.pr_details_scroll(), 5);
+    }
+
+    #[test]
+    fn the_press_1_hint_goes_once_the_worktrees_panel_shows() {
+        let (mut app, _rx) = prs_app();
+        app.on_key(key(KeyCode::Char('n')));
+        assert_eq!(app.status.text, "n acts on the Worktrees panel: press 1");
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.status.text, "");
+        // Another message stays.
+        app.on_key(key(KeyCode::Char('2')));
+        app.info("Added echo");
+        app.on_key(key(KeyCode::Char('1')));
+        assert_eq!(app.status.text, "Added echo");
+    }
+
+    #[test]
+    fn a_jump_to_a_header_brings_its_prs_into_view() {
+        let (mut app, _rx) = prs_app();
+        // Six rows show.
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(4, 0, 30, 8));
+        let many = |n: u64| listed((1..=n).map(|i| pull(i, "x")).collect());
+        read_all(
+            &mut app,
+            vec![
+                ("/nonexistent/repo", many(8)),
+                ("/nonexistent/other", RepoPrs::NoForge),
+                ("/nonexistent/third", many(3)),
+            ],
+        );
+        // Rows: repo 0 and its PRs 1-8, other 9 and its note 10, third 11
+        // and its PRs 12-14.
+        let shown = |app: &App| app.pr_list.offset()..app.pr_list.offset() + 6;
+        app.pr_list.select(Some(0));
+        app.on_key(key(KeyCode::Char('J')));
+        app.on_key(key(KeyCode::Char('J')));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(2)));
+        assert_eq!(shown(&app), 9..15, "third and all three PRs");
+        // Back up to a header with more than fit: it goes to the top.
+        app.on_key(key(KeyCode::Char('K')));
+        app.on_key(key(KeyCode::Char('K')));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(0)));
+        assert_eq!(shown(&app), 0..6);
+        // Row by row, the list scrolls only as far as the selection.
+        // (Ten of them, past other's note.)
+        for _ in 0..10 {
+            app.on_key(key(KeyCode::Char('j')));
+        }
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(2)));
+        assert_eq!(app.pr_list.offset(), 0, "untouched until drawn");
+
+        // The repo selected on the Worktrees panel, shown by `2`.
+        app.on_key(key(KeyCode::Char('1')));
+        *app.pr_list.offset_mut() = 0;
+        app.on_key(key(KeyCode::Char('2')));
+        assert_eq!(shown(&app), 9..15);
+        // And on a read that fills a header's list.
+        *app.pr_list.offset_mut() = 6;
+        read_all(&mut app, vec![("/nonexistent/third", many(4))]);
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(2)));
+        assert_eq!(shown(&app), 10..16);
+    }
+
+    #[test]
+    fn the_wheel_over_the_prs_list_moves_its_selection_and_stops_at_the_ends() {
+        let (mut app, _rx) = prs_app();
+        app.sidebar_rect = Some(ratatui::layout::Rect::new(4, 0, 30, 6));
+        read_all(
+            &mut app,
+            vec![
+                (
+                    "/nonexistent/repo",
+                    listed((1..=5).map(|n| pull(n, "x")).collect()),
+                ),
+                ("/nonexistent/other", RepoPrs::NoForge),
+                ("/nonexistent/third", listed(vec![pull(9, "y")])),
+            ],
+        );
+        // Rows: repo 0, its PRs 1-5, other 6 and its note 7, third 8, its
+        // PR 9. Four of them show.
+        app.pr_list.select(Some(0));
+        let wheel = |app: &mut App, kind| {
+            app.handle(mouse(kind, 8, 3)).unwrap();
+            app.pr_list.selected()
+        };
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollDown), Some(3));
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollDown), Some(6));
+        // Past the note, which is its header's.
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollDown), Some(9));
+        assert_eq!(
+            wheel(&mut app, MouseEventKind::ScrollDown),
+            Some(9),
+            "no wrap"
+        );
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollUp), Some(5));
+        assert_eq!(wheel(&mut app, MouseEventKind::ScrollUp), Some(2));
+        assert_eq!(
+            wheel(&mut app, MouseEventKind::ScrollUp),
+            Some(0),
+            "no wrap"
+        );
+        // Over the details it scrolls them, not the list.
+        app.details_rect = Some(ratatui::layout::Rect::new(34, 0, 40, 6));
+        app.handle(mouse(MouseEventKind::ScrollDown, 40, 3))
+            .unwrap();
+        assert_eq!(app.pr_list.selected(), Some(0));
+
+        // The Worktrees list keeps the wheel to itself, as before.
+        app.on_key(key(KeyCode::Char('1')));
+        let before = app.list.selected();
+        app.handle(mouse(MouseEventKind::ScrollDown, 8, 3)).unwrap();
+        assert_eq!(app.list.selected(), before);
     }
 
     #[test]
