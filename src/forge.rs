@@ -18,10 +18,15 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
 /// At most this many open PRs/MRs are listed per repository, with no author
-/// or reviewer filter; a repository with more shows its first 50. Both CLIs
-/// default to 30; 50 is a round number a little above that, chosen
-/// arbitrarily, to keep a busy repository's list from being cut short.
-const LIMIT: &str = "50";
+/// or reviewer filter; a repository with more shows its first 50 and says
+/// there are more. Both CLIs default to 30; 50 is a round number a little
+/// above that, chosen arbitrarily, to keep a busy repository's list from
+/// being cut short.
+pub const LIMIT: usize = 50;
+
+/// What the list command asks for: one more than is shown, so a list that
+/// was cut is told apart from one of exactly `LIMIT`.
+const ASK: &str = "51";
 
 /// Which service hosts a repository, and so which CLI reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -56,6 +61,14 @@ impl Forge {
         }
     }
 
+    /// What it calls its requests, for the lines about them.
+    pub fn noun(self) -> &'static str {
+        match self {
+            Forge::GitHub => "PRs",
+            Forge::GitLab => "MRs",
+        }
+    }
+
     /// The CLI's name, as the lines about it say it.
     fn cli(self) -> &'static str {
         match self {
@@ -75,23 +88,64 @@ pub struct PullRequest {
     pub author: String,
     /// The source (head) branch.
     pub source: String,
+    /// Set when the source branch is in another repository (a fork): its
+    /// owner on GitHub; empty on GitLab, whose list doesn't name it.
+    pub fork: Option<String>,
     /// The target (base) branch.
     pub target: String,
-    /// As the forge says it, e.g. `OPEN` or `opened`.
-    pub state: String,
-    /// The review decision (GitHub) or merge status (GitLab), if it has one.
+    /// The review decision (GitHub) or merge status (GitLab) in plain
+    /// words, if it has one worth showing.
     pub review: Option<String>,
-    /// As the forge says it: an ISO timestamp.
+    /// As the forge says it: an RFC 3339 timestamp in UTC.
     pub updated: String,
     pub url: String,
+    /// Plain text: escape sequences and control characters dropped, tabs
+    /// expanded.
     pub description: String,
     pub forge: Forge,
+}
+
+impl PullRequest {
+    /// The title without the draft marker the forge puts in front of a
+    /// draft's (`Draft:`, `[Draft]`, `(Draft)`, `WIP:`, `[WIP]`), as the
+    /// draft mark already says it. Any other title is as it is.
+    pub fn shown_title(&self) -> &str {
+        if !self.draft {
+            return &self.title;
+        }
+        for marker in ["draft:", "[draft]", "(draft)", "wip:", "[wip]"] {
+            if let Some(head) = self.title.get(..marker.len())
+                && head.eq_ignore_ascii_case(marker)
+            {
+                let rest = self.title[marker.len()..].trim_start();
+                if !rest.is_empty() {
+                    return rest;
+                }
+            }
+        }
+        &self.title
+    }
+
+    /// Where the source branch is: `owner:branch` for a GitHub fork, as
+    /// GitHub writes it, `branch (fork)` for a GitLab one.
+    pub fn source_shown(&self) -> String {
+        match self.fork.as_deref() {
+            None => self.source.clone(),
+            Some("") => format!("{} (fork)", self.source),
+            Some(owner) => format!("{owner}:{}", self.source),
+        }
+    }
 }
 
 /// What reading one repository gave.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RepoPrs {
-    Prs(Vec<PullRequest>),
+    /// Its open PRs/MRs, at most `LIMIT`; `more` when it has others.
+    Prs {
+        forge: Forge,
+        prs: Vec<PullRequest>,
+        more: bool,
+    },
     /// No GitHub/GitLab remote: a note, not an error.
     NoForge,
     /// Why it couldn't be read, as one plain-language line.
@@ -143,7 +197,11 @@ pub fn read(repo_root: &Path, forge: Forge, binary: &Path, deadline: Duration) -
         return RepoPrs::Failed(failure_line(cli, &output));
     }
     match parse(forge, &output.stdout) {
-        Some(prs) => RepoPrs::Prs(prs),
+        Some(mut prs) => {
+            let more = prs.len() > LIMIT;
+            prs.truncate(LIMIT);
+            RepoPrs::Prs { forge, prs, more }
+        }
         None => RepoPrs::Failed(format!("could not read {cli} output")),
     }
 }
@@ -156,11 +214,11 @@ fn list_command(forge: Forge, binary: &Path) -> Command {
             "pr",
             "list",
             "--json",
-            "number,title,isDraft,author,headRefName,baseRefName,state,reviewDecision,updatedAt,url,body",
+            "number,title,isDraft,author,headRefName,isCrossRepository,headRepositoryOwner,baseRefName,reviewDecision,updatedAt,url,body",
             "-L",
-            LIMIT,
+            ASK,
         ]),
-        Forge::GitLab => command.args(["mr", "list", "-F", "json", "-P", LIMIT]),
+        Forge::GitLab => command.args(["mr", "list", "-F", "json", "-P", ASK]),
     };
     command
 }
@@ -222,17 +280,110 @@ fn run(
     }
 }
 
-/// The one line for a call that exited non-zero: its stderr cleaned, else
-/// its exit code.
+/// The one line for a call that exited non-zero: the message of the JSON
+/// error `glab -F json` prints, else its stderr cleaned, else its exit
+/// code. The CLI's own failure mark in front (glab's `ERROR`, gh's `X`)
+/// goes: the UI marks a failure itself.
 fn failure_line(cli: &str, output: &Output) -> String {
-    let line = git::one_line(&String::from_utf8_lossy(&output.stderr));
+    let message = serde_json::from_slice::<GlabError>(&output.stdout)
+        .map(|e| e.error.message)
+        .unwrap_or_else(|_| String::from_utf8_lossy(&output.stderr).into_owned());
+    let line = git::one_line(&message);
+    let line = without_failure_mark(&line);
     if !line.is_empty() {
-        return line;
+        return line.to_string();
     }
     match output.status.code() {
         Some(code) => format!("{cli} exited with code {code} and said nothing more"),
         None => format!("{cli} was stopped by a signal"),
     }
+}
+
+/// `glab`'s error with `-F json`, on stdout.
+#[derive(Deserialize)]
+struct GlabError {
+    error: GlabErrorMessage,
+}
+
+#[derive(Deserialize)]
+struct GlabErrorMessage {
+    message: String,
+}
+
+/// `line` without a CLI's failure mark in front: `ERROR`, `error:` (any
+/// case) or gh's `X ` before a capital.
+fn without_failure_mark(line: &str) -> &str {
+    let rest = line
+        .get(..6)
+        .filter(|head| head.eq_ignore_ascii_case("error:"))
+        .map(|_| &line[6..])
+        .or_else(|| {
+            line.get(..5)
+                .filter(|head| *head == "ERROR")
+                .map(|_| &line[5..])
+                .filter(|rest| rest.starts_with(char::is_whitespace))
+        })
+        .or_else(|| {
+            line.strip_prefix("X ")
+                .filter(|rest| rest.starts_with(|c: char| c.is_uppercase()))
+        });
+    rest.map_or(line, str::trim_start)
+}
+
+/// Seconds since the Unix epoch of an RFC 3339 timestamp, as both CLIs
+/// write `updated`: `2026-12-02T16:08:15Z`, with optional fractional
+/// seconds and a `Z` or `±hh:mm` offset. `None` for anything else.
+pub fn epoch_seconds(stamp: &str) -> Option<i64> {
+    let b = stamp.as_bytes();
+    let num = |from: usize, len: usize| -> Option<i64> {
+        let digits = stamp.get(from..from + len)?;
+        digits
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| digits.parse().ok())?
+    };
+    if b.len() < 20 || b[4] != b'-' || b[7] != b'-' || !matches!(b[10], b'T' | b't' | b' ') {
+        return None;
+    }
+    if b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let (year, month, day) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (hour, minute, second) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 {
+        return None;
+    }
+    let mut rest = &stamp[19..];
+    if let Some(frac) = rest.strip_prefix('.') {
+        let digits = frac.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        rest = &frac[digits..];
+    }
+    let offset = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = match rest.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            if rest.len() != 6 || rest.as_bytes()[3] != b':' {
+                return None;
+            }
+            sign * (num(stamp.len() - 5, 2)? * 3600 + num(stamp.len() - 2, 2)? * 60)
+        }
+    };
+    // Days from the civil date (Howard Hinnant's algorithm).
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hour * 3600 + minute * 60 + second - offset)
 }
 
 /// Everything `pipe` yields, read on its own thread and sent once it ends.
@@ -277,8 +428,10 @@ struct GhPr {
     is_draft: bool,
     author: Option<GhAuthor>,
     head_ref_name: String,
+    #[serde(default)]
+    is_cross_repository: bool,
+    head_repository_owner: Option<GhAuthor>,
     base_ref_name: String,
-    state: String,
     /// Empty when no review decision applies.
     review_decision: Option<String>,
     updated_at: String,
@@ -299,12 +452,16 @@ impl GhPr {
             draft: self.is_draft,
             author: self.author.map(|a| a.login).unwrap_or_default(),
             source: self.head_ref_name,
+            fork: self.is_cross_repository.then(|| {
+                self.head_repository_owner
+                    .map(|o| o.login)
+                    .unwrap_or_default()
+            }),
             target: self.base_ref_name,
-            state: self.state,
-            review: self.review_decision.filter(|r| !r.is_empty()),
+            review: self.review_decision.as_deref().and_then(review_words),
             updated: self.updated_at,
             url: self.url,
-            description: self.body.unwrap_or_default(),
+            description: plain_text(&self.body.unwrap_or_default()),
             forge: Forge::GitHub,
         }
     }
@@ -320,7 +477,8 @@ struct GlabMr {
     author: Option<GlabAuthor>,
     source_branch: String,
     target_branch: String,
-    state: String,
+    source_project_id: Option<u64>,
+    target_project_id: Option<u64>,
     detailed_merge_status: Option<String>,
     updated_at: String,
     web_url: String,
@@ -340,15 +498,55 @@ impl GlabMr {
             draft: self.draft,
             author: self.author.map(|a| a.username).unwrap_or_default(),
             source: self.source_branch,
+            fork: (self.source_project_id != self.target_project_id).then(String::new),
             target: self.target_branch,
-            state: self.state,
-            review: self.detailed_merge_status.filter(|r| !r.is_empty()),
+            review: self.detailed_merge_status.as_deref().and_then(merge_words),
             updated: self.updated_at,
             url: self.web_url,
-            description: self.description.unwrap_or_default(),
+            description: plain_text(&self.description.unwrap_or_default()),
             forge: Forge::GitLab,
         }
     }
+}
+
+/// GitHub's review decision in plain words; `None` when empty.
+fn review_words(decision: &str) -> Option<String> {
+    Some(match decision {
+        "" => return None,
+        "APPROVED" => "approved".into(),
+        "REVIEW_REQUIRED" => "review required".into(),
+        "CHANGES_REQUESTED" => "changes requested".into(),
+        other => other.to_lowercase().replace('_', " "),
+    })
+}
+
+/// GitLab's detailed merge status in plain words: what stands between the
+/// MR and merging, or that nothing does. `None` when empty or when it says
+/// nothing of use: a draft (the draft mark says it), or GitLab still
+/// working it out.
+fn merge_words(status: &str) -> Option<String> {
+    Some(match status {
+        "" | "draft_status" | "unchecked" | "checking" | "preparing" | "approvals_syncing" => {
+            return None;
+        }
+        "mergeable" => "mergeable".into(),
+        "not_approved" => "not approved".into(),
+        "requested_changes" => "changes requested".into(),
+        "ci_must_pass" => "CI must pass".into(),
+        "ci_still_running" => "CI running".into(),
+        "discussions_not_resolved" => "unresolved threads".into(),
+        "conflict" => "conflicts".into(),
+        "need_rebase" => "needs a rebase".into(),
+        "merge_request_blocked" => "blocked by another MR".into(),
+        "status_checks_must_pass" => "status checks must pass".into(),
+        other => other.replace('_', " "),
+    })
+}
+
+/// A description as plain text: tabs as four spaces, so indented text
+/// keeps its indent, then escape sequences and control characters dropped.
+fn plain_text(text: &str) -> String {
+    git::plain(&text.replace('\t', "    "))
 }
 
 #[cfg(test)]
@@ -359,14 +557,20 @@ mod tests {
 
     const GH_JSON: &str = r#"[
       {"author":{"id":"X","is_bot":false,"login":"ana","name":"Ana"},
-       "baseRefName":"main","body":"Adds a thing.\n\nMore.","headRefName":"ana-thing",
+       "baseRefName":"main","body":"Adds a thing.\n\n\tMore.\u001b[31m","headRefName":"ana-thing",
+       "isCrossRepository":false,"headRepositoryOwner":{"id":"Y","login":"o"},
        "isDraft":false,"number":12,"reviewDecision":"APPROVED","state":"OPEN",
        "title":"Add the thing","updatedAt":"2026-12-02T14:43:59Z",
        "url":"https://github.com/o/r/pull/12"},
       {"author":{"login":"bo"},"baseRefName":"main","body":null,"headRefName":"wip",
        "isDraft":true,"number":13,"reviewDecision":"","state":"OPEN",
        "title":"WIP","updatedAt":"2026-12-03T01:00:00Z",
-       "url":"https://github.com/o/r/pull/13"}
+       "url":"https://github.com/o/r/pull/13"},
+      {"author":{"login":"cy"},"baseRefName":"main","body":"","headRefName":"main",
+       "isCrossRepository":true,"headRepositoryOwner":{"login":"cy"},
+       "isDraft":false,"number":14,"reviewDecision":"CHANGES_REQUESTED","state":"OPEN",
+       "title":"From a fork","updatedAt":"2026-12-03T01:00:00Z",
+       "url":"https://github.com/o/r/pull/14"}
     ]"#;
 
     const GLAB_JSON: &str = r#"[
@@ -374,16 +578,18 @@ mod tests {
        "state":"opened","updated_at":"2026-12-02T16:08:15.829Z",
        "author":{"id":3,"username":"cy","name":"Cy"},"description":"Body",
        "draft":true,"detailed_merge_status":"not_approved",
+       "source_project_id":5,"target_project_id":5,
        "web_url":"https://gitlab.example/g/p/-/merge_requests/7"},
       {"iid":8,"target_branch":"main","source_branch":"b","title":"T","state":"opened",
        "updated_at":"2026-12-02T16:08:15.829Z","author":null,"description":null,
+       "source_project_id":6,"target_project_id":5,
        "detailed_merge_status":"","web_url":"https://gitlab.example/g/p/-/merge_requests/8"}
     ]"#;
 
     #[test]
     fn github_json_becomes_pull_requests() {
         let prs = parse(Forge::GitHub, GH_JSON.as_bytes()).unwrap();
-        assert_eq!(prs.len(), 2);
+        assert_eq!(prs.len(), 3);
         assert_eq!(
             prs[0],
             PullRequest {
@@ -392,12 +598,13 @@ mod tests {
                 draft: false,
                 author: "ana".into(),
                 source: "ana-thing".into(),
+                fork: None,
                 target: "main".into(),
-                state: "OPEN".into(),
-                review: Some("APPROVED".into()),
+                review: Some("approved".into()),
                 updated: "2026-12-02T14:43:59Z".into(),
                 url: "https://github.com/o/r/pull/12".into(),
-                description: "Adds a thing.\n\nMore.".into(),
+                // The tab expanded, the escape sequence dropped.
+                description: "Adds a thing.\n\n    More.".into(),
                 forge: Forge::GitHub,
             }
         );
@@ -405,6 +612,10 @@ mod tests {
         assert!(prs[1].draft);
         assert_eq!(prs[1].review, None);
         assert_eq!(prs[1].description, "");
+        // From a fork: its owner is kept, and its branch is shown with it.
+        assert_eq!(prs[2].fork.as_deref(), Some("cy"));
+        assert_eq!(prs[2].source_shown(), "cy:main");
+        assert_eq!(prs[2].review.as_deref(), Some("changes requested"));
     }
 
     #[test]
@@ -418,19 +629,101 @@ mod tests {
                 draft: true,
                 author: "cy".into(),
                 source: "feat".into(),
+                fork: None,
                 target: "main".into(),
-                state: "opened".into(),
-                review: Some("not_approved".into()),
+                review: Some("not approved".into()),
                 updated: "2026-12-02T16:08:15.829Z".into(),
                 url: "https://gitlab.example/g/p/-/merge_requests/7".into(),
                 description: "Body".into(),
                 forge: Forge::GitLab,
             }
         );
-        // No author, a null description, an empty merge status.
+        // No author, a null description, an empty merge status, a fork.
         assert_eq!(mrs[1].author, "");
         assert_eq!(mrs[1].description, "");
         assert_eq!(mrs[1].review, None);
+        assert_eq!(mrs[1].fork.as_deref(), Some(""));
+        assert_eq!(mrs[1].source_shown(), "b (fork)");
+    }
+
+    #[test]
+    fn review_and_merge_states_are_plain_words() {
+        assert_eq!(
+            review_words("REVIEW_REQUIRED").as_deref(),
+            Some("review required")
+        );
+        assert_eq!(
+            review_words("SOMETHING_NEW").as_deref(),
+            Some("something new")
+        );
+        assert_eq!(review_words(""), None);
+        for (status, words) in [
+            ("mergeable", Some("mergeable")),
+            ("ci_must_pass", Some("CI must pass")),
+            ("discussions_not_resolved", Some("unresolved threads")),
+            ("conflict", Some("conflicts")),
+            ("some_new_status", Some("some new status")),
+            // Said by the draft mark, or not worked out yet.
+            ("draft_status", None),
+            ("unchecked", None),
+            ("checking", None),
+            ("", None),
+        ] {
+            assert_eq!(merge_words(status).as_deref(), words, "{status}");
+        }
+    }
+
+    #[test]
+    fn a_drafts_title_drops_the_forges_draft_marker() {
+        let mut pr = parse(Forge::GitLab, GLAB_JSON.as_bytes())
+            .unwrap()
+            .remove(0);
+        for (title, shown) in [
+            ("Draft: feat: add logs", "feat: add logs"),
+            ("draft:feat", "feat"),
+            ("[Draft] Fix it", "Fix it"),
+            ("(Draft) Fix it", "Fix it"),
+            ("WIP: Fix it", "Fix it"),
+            ("[WIP] Fix it", "Fix it"),
+            ("Drafting the plan", "Drafting the plan"),
+            // Nothing after it: the title stays whole.
+            ("Draft:", "Draft:"),
+            ("日本語", "日本語"),
+        ] {
+            pr.title = title.into();
+            assert_eq!(pr.shown_title(), shown, "{title}");
+        }
+        // Only a draft's.
+        pr.draft = false;
+        pr.title = "WIP: Fix it".into();
+        assert_eq!(pr.shown_title(), "WIP: Fix it");
+    }
+
+    #[test]
+    fn timestamps_become_epoch_seconds() {
+        assert_eq!(epoch_seconds("1970-01-01T00:00:00Z"), Some(0));
+        assert_eq!(epoch_seconds("2026-12-02T14:43:59Z"), Some(1_796_222_639));
+        assert_eq!(
+            epoch_seconds("2026-12-02T16:08:15.829Z"),
+            Some(1_796_227_695)
+        );
+        assert_eq!(
+            epoch_seconds("2026-12-02T21:38:15+05:30"),
+            Some(1_796_227_695)
+        );
+        assert_eq!(
+            epoch_seconds("2000-03-01T00:00:00-01:00"),
+            Some(951_872_400)
+        );
+        for bad in [
+            "",
+            "yesterday",
+            "2026-12-02",
+            "2026-13-02T00:00:00Z",
+            "2026-12-02T00:00:00",
+        ] {
+            assert_eq!(epoch_seconds(bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -483,26 +776,51 @@ mod tests {
             tmp.path(),
             "gh",
             &format!(
-                "[ \"$*\" = \"pr list --json number,title,isDraft,author,headRefName,baseRefName,state,reviewDecision,updatedAt,url,body -L 50\" ] || exit 9\ncat <<'EOF'\n{GH_JSON}\nEOF"
+                "[ \"$*\" = \"pr list --json number,title,isDraft,author,headRefName,isCrossRepository,headRepositoryOwner,baseRefName,reviewDecision,updatedAt,url,body -L 51\" ] || exit 9\ncat <<'EOF'\n{GH_JSON}\nEOF"
             ),
         );
-        let RepoPrs::Prs(prs) = read(tmp.path(), Forge::GitHub, &gh, LONG) else {
+        let RepoPrs::Prs { forge, prs, more } = read(tmp.path(), Forge::GitHub, &gh, LONG) else {
             panic!("not read");
         };
-        assert_eq!(prs.len(), 2);
+        assert_eq!((forge, prs.len(), more), (Forge::GitHub, 3, false));
         assert_eq!(prs[0].number, 12);
 
         let glab = fake_script(
             tmp.path(),
             "glab",
             &format!(
-                "[ \"$*\" = \"mr list -F json -P 50\" ] || exit 9\ncat <<'EOF'\n{GLAB_JSON}\nEOF"
+                "[ \"$*\" = \"mr list -F json -P 51\" ] || exit 9\ncat <<'EOF'\n{GLAB_JSON}\nEOF"
             ),
         );
-        let RepoPrs::Prs(mrs) = read(tmp.path(), Forge::GitLab, &glab, LONG) else {
+        let RepoPrs::Prs { forge, prs, .. } = read(tmp.path(), Forge::GitLab, &glab, LONG) else {
             panic!("not read");
         };
-        assert_eq!(mrs[0].number, 7);
+        assert_eq!((forge, prs[0].number), (Forge::GitLab, 7));
+    }
+
+    #[test]
+    fn a_list_past_the_limit_is_cut_and_says_there_are_more() {
+        let tmp = TempDir::new("forge-more");
+        let entry = |n: usize| {
+            format!(
+                r#"{{"number":{n},"title":"T","headRefName":"b","baseRefName":"main","updatedAt":"","url":""}}"#
+            )
+        };
+        for (count, shown, more) in [(LIMIT, LIMIT, false), (LIMIT + 1, LIMIT, true)] {
+            let list: Vec<String> = (1..=count).map(entry).collect();
+            let gh = fake_script(
+                tmp.path(),
+                "gh",
+                &format!("cat <<'EOF'\n[{}]\nEOF", list.join(",")),
+            );
+            let RepoPrs::Prs {
+                prs, more: said, ..
+            } = read(tmp.path(), Forge::GitHub, &gh, LONG)
+            else {
+                panic!("not read");
+            };
+            assert_eq!((prs.len(), said), (shown, more), "{count}");
+        }
     }
 
     #[test]
@@ -511,8 +829,17 @@ mod tests {
         let gh = fake_script(tmp.path(), "gh", "pwd > \"$PWD/ran-here\"\necho '[]'");
         let repo = tmp.path().join("work");
         std::fs::create_dir(&repo).unwrap();
-        assert_eq!(read(&repo, Forge::GitHub, &gh, LONG), RepoPrs::Prs(vec![]));
+        assert_eq!(read(&repo, Forge::GitHub, &gh, LONG), none(Forge::GitHub));
         assert!(repo.join("ran-here").exists());
+    }
+
+    /// An empty list read from `forge`.
+    fn none(forge: Forge) -> RepoPrs {
+        RepoPrs::Prs {
+            forge,
+            prs: vec![],
+            more: false,
+        }
     }
 
     #[test]
@@ -526,7 +853,7 @@ mod tests {
         assert_eq!(
             read(tmp.path(), Forge::GitHub, &gh, LONG),
             RepoPrs::Failed(
-                "To get started with GitHub CLI, please run:  gh auth login Or set GH_TOKEN."
+                "To get started with GitHub CLI, please run: gh auth login. Or set GH_TOKEN."
                     .into()
             )
         );
@@ -535,6 +862,45 @@ mod tests {
             read(tmp.path(), Forge::GitLab, &glab, LONG),
             RepoPrs::Failed("glab exited with code 3 and said nothing more".into())
         );
+    }
+
+    #[test]
+    fn a_clis_own_failure_mark_is_dropped() {
+        let tmp = TempDir::new("forge-mark");
+        // gh's mark, and glab's boxed `ERROR` with its JSON error on stdout,
+        // which is preferred.
+        let gh = fake_script(
+            tmp.path(),
+            "gh",
+            "echo 'X No default remote repository has been set.' >&2\nexit 1",
+        );
+        assert_eq!(
+            read(tmp.path(), Forge::GitHub, &gh, LONG),
+            RepoPrs::Failed("No default remote repository has been set.".into())
+        );
+        let glab = fake_script(
+            tmp.path(),
+            "glab",
+            "printf '%s\\n' '{\"error\":{\"message\":\"none of the git remotes point to a known GitLab host.\\n\\nConfigured remotes: x\"}}'\nprintf '   \\n   ERROR  \\n   \\n  none of the git remotes\\n' >&2\nexit 1",
+        );
+        assert_eq!(
+            read(tmp.path(), Forge::GitLab, &glab, LONG),
+            RepoPrs::Failed(
+                "none of the git remotes point to a known GitLab host. Configured remotes: x"
+                    .into()
+            )
+        );
+        for (line, shown) in [
+            ("ERROR  none of them", "none of them"),
+            ("error: bad thing", "bad thing"),
+            ("Error: bad thing", "bad thing"),
+            ("X Failed", "Failed"),
+            ("X marks the spot", "X marks the spot"),
+            ("ERRORS were found", "ERRORS were found"),
+            ("plain", "plain"),
+        ] {
+            assert_eq!(without_failure_mark(line), shown, "{line}");
+        }
     }
 
     #[test]
@@ -585,7 +951,7 @@ mod tests {
         );
         assert_eq!(
             read(tmp.path(), Forge::GitHub, &gh, LONG),
-            RepoPrs::Prs(vec![])
+            none(Forge::GitHub)
         );
     }
 
@@ -613,10 +979,10 @@ mod tests {
         let never = fake_script(tmp.path(), "never", "echo ran >&2\nexit 1");
 
         let github = repo_with_origin(tmp.path(), "a", Some("https://github.com/o/r.git"));
-        assert_eq!(read_repo(&github, &gh, &never, LONG), RepoPrs::Prs(vec![]));
+        assert_eq!(read_repo(&github, &gh, &never, LONG), none(Forge::GitHub));
 
         let gitlab = repo_with_origin(tmp.path(), "b", Some("git@my.gitlab.example:g/p.git"));
-        let RepoPrs::Prs(mrs) = read_repo(&gitlab, &never, &glab, LONG) else {
+        let RepoPrs::Prs { prs: mrs, .. } = read_repo(&gitlab, &never, &glab, LONG) else {
             panic!("not read");
         };
         assert_eq!(mrs.len(), 2);

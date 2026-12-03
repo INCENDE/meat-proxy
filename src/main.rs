@@ -101,7 +101,7 @@ fn main() -> Result<()> {
              Claude runs in the right pane, one session per worktree. Ctrl-\\ moves\n\
              the keyboard between the sidebar and Claude; ? lists the keys and icons.\n\
              The rail left of the sidebar picks its panel: 1 Worktrees, 2 PRs/MRs;\n\
-             Enter on a PR/MR opens it in the browser.\n\n\
+             Enter on a PR/MR opens it in the browser, PgUp/PgDn scroll its details.\n\n\
              Env:\n  \
              MEAT_PROXY_LAUNCH=ghostty     Enter opens a Ghostty window instead of the pane\n  \
              MEAT_PROXY_FOCUS_KEY=KEY      sidebar/pane switch: ctrl-\\ (default), ctrl-], ctrl-^,\n                                \
@@ -190,9 +190,10 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
         app.pane_rect = ui::pane_inner(area)
             .filter(ui::fits)
             .filter(|_| app.panel == Panel::Worktrees);
-        let areas = ui::layout(area);
+        let areas = ui::layout(area, app.panel);
         app.sidebar_rect = Some(areas.sidebar);
         app.rail_rect = areas.rail;
+        app.details_rect = areas.right.filter(|_| app.panel == Panel::Prs);
         if app.panel == Panel::Worktrees {
             app.pane_size = app.pane_rect.map(|r| (r.height, r.width));
         }

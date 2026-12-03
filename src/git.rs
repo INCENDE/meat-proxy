@@ -153,28 +153,37 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
 
 /// A tool's stderr as one line for the status bar or a popup: escape
 /// sequences and progress ("Preparing worktree …", "HEAD is now at …")
-/// removed, a leading `fatal: ` dropped, the remaining lines joined by
-/// spaces. Empty when the tool said nothing more. It lives here for every
-/// caller (`git`, the forge reader, the browser opener), so the cleaning rule
-/// has one home.
+/// removed, a leading `fatal: ` dropped, runs of blanks made one space,
+/// and the remaining lines joined as sentences: by a space after one that
+/// ends in punctuation, else by `. `. Empty when the tool said nothing
+/// more. It lives here for every caller (`git`, the forge reader, the
+/// browser opener), so the cleaning rule has one home.
 pub fn one_line(stderr: &str) -> String {
-    plain(stderr)
-        .lines()
-        .map(str::trim)
-        .filter(|l| {
-            !l.is_empty()
-                && !l.starts_with("Preparing worktree")
-                && !l.starts_with("HEAD is now at")
-        })
-        .map(|l| l.strip_prefix("fatal: ").unwrap_or(l))
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::new();
+    for line in plain(stderr).lines() {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty()
+            || line.starts_with("Preparing worktree")
+            || line.starts_with("HEAD is now at")
+        {
+            continue;
+        }
+        let line = line.strip_prefix("fatal: ").unwrap_or(&line);
+        if !out.is_empty() {
+            if !out.ends_with(['.', ':', ';', ',', '!', '?']) {
+                out.push('.');
+            }
+            out.push(' ');
+        }
+        out.push_str(line);
+    }
+    out
 }
 
 /// `text` without terminal escape sequences (a hook's colours) or other
 /// control characters; tabs become spaces and a line redrawn after a
 /// carriage return (a progress line) keeps only its last drawing.
-fn plain(text: &str) -> String {
+pub fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     // After a carriage return, the next text drawn redraws the line: only
@@ -527,7 +536,13 @@ mod tests {
             one_line(
                 "Preparing worktree (x)\n\x1b[31mfatal: bad\x1b[0m\n\nsecond\nHEAD is now at abc\n"
             ),
-            "bad second"
+            "bad. second"
+        );
+        // Blanks squeezed; a line is a sentence, unless it ends in
+        // punctuation already.
+        assert_eq!(
+            one_line("HTTP 401: Bad (x)\nTry with:  gh  auth login\nOr set it.\nDone"),
+            "HTTP 401: Bad (x). Try with: gh auth login. Or set it. Done"
         );
         assert_eq!(one_line("HEAD is now at abc\n"), "");
     }

@@ -2,7 +2,7 @@
 
 use crate::app::{App, Focus, Mode, Panel, PrRow, Row, count, repo_note};
 use crate::config::tilde;
-use crate::forge::{PullRequest, RepoPrs};
+use crate::forge::{self, Forge, PullRequest, RepoPrs};
 use crate::input::TextInput;
 use crate::pane::{Activity, Outcome, PaneSession, State};
 use ratatui::Frame;
@@ -14,7 +14,7 @@ use ratatui::widgets::{
     Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState, Wrap,
 };
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 use tui_term::widget::{Cursor, PseudoTerminal};
 use unicode_segmentation::UnicodeSegmentation;
 use unicode_width::UnicodeWidthStr;
@@ -42,9 +42,17 @@ fn rail_icon(panel: Panel) -> &'static str {
     }
 }
 
+/// The right side is left out below this width, and the sidebar takes its
+/// columns: a narrower one shows too little to be read (a details line
+/// cut to a few letters, words split across lines).
+const MIN_RIGHT: u16 = 16;
+
+/// The widest the sidebar gets on the PRs/MRs panel.
+const MAX_PRS_SIDEBAR: u16 = 60;
+
 /// The screen's regions. The sidebar is always there; the right side
-/// whenever there's room for a border and a cell, and the rail whenever
-/// it fits as well.
+/// whenever it keeps `MIN_RIGHT` columns, and the rail whenever the right
+/// side would keep 3 after giving it up.
 pub struct Areas {
     /// Left of the sidebar; its columns come out of the right side, so the
     /// sidebar's width is what it is without a rail.
@@ -54,13 +62,22 @@ pub struct Areas {
     pub status: Rect,
 }
 
-pub fn layout(area: Rect) -> Areas {
+/// The regions for `panel`. The Worktrees sidebar is a fifth of the width
+/// (22 to 30 columns), or a quarter on a narrow screen (16 to 20), and
+/// leaves the rest to Claude. The PRs/MRs panel has no Claude pane and its
+/// rows are titles, so its sidebar is two fifths of the width, up to
+/// `MAX_PRS_SIDEBAR`, and never narrower than the Worktrees one.
+pub fn layout(area: Rect, panel: Panel) -> Areas {
     let [main, status] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(area);
     let w = main.width;
-    let sidebar_w = if w >= 80 {
+    let worktrees_w = if w >= 80 {
         (w / 5).clamp(22, 30)
     } else {
         (w / 4).clamp(16, 20).min(w)
+    };
+    let sidebar_w = match panel {
+        Panel::Worktrees => worktrees_w,
+        Panel::Prs => (w / 5 * 2).clamp(worktrees_w, MAX_PRS_SIDEBAR.max(worktrees_w)),
     };
     // The rail shows only if the right side keeps its border and a cell
     // after giving it up.
@@ -68,6 +85,12 @@ pub fn layout(area: Rect) -> Areas {
         RAIL_WIDTH
     } else {
         0
+    };
+    // Too narrow a right side goes to the sidebar.
+    let sidebar_w = if w - rail_w - sidebar_w < MIN_RIGHT {
+        w - rail_w
+    } else {
+        sidebar_w
     };
     let [rail, sidebar, right] = Layout::horizontal([
         Constraint::Length(rail_w),
@@ -78,14 +101,17 @@ pub fn layout(area: Rect) -> Areas {
     Areas {
         rail: (rail_w > 0).then_some(rail),
         sidebar,
-        right: (right.width >= 3).then_some(right),
+        right: (right.width > 0).then_some(right),
         status,
     }
 }
 
-/// The terminal area inside the right side's border.
+/// The terminal area inside the right side's border, where the Worktrees
+/// panel shows Claude.
 pub fn pane_inner(area: Rect) -> Option<Rect> {
-    layout(area).right.map(|r| Block::bordered().inner(r))
+    layout(area, Panel::Worktrees)
+        .right
+        .map(|r| Block::bordered().inner(r))
 }
 
 /// Big enough to run Claude in; smaller panes show a note instead and
@@ -95,7 +121,7 @@ pub fn fits(r: &Rect) -> bool {
 }
 
 pub fn draw(f: &mut Frame, app: &mut App) {
-    let areas = layout(f.area());
+    let areas = layout(f.area(), app.panel);
     if let Some(rail) = areas.rail {
         draw_rail(f, app.panel, rail);
     }
@@ -386,7 +412,10 @@ const KEYS: &[(&str, &str)] = &[
     ("x", "stop / close Claude here"),
     ("d", "remove worktree · untrack repository"),
     ("a  r", "add a repository · refresh"),
-    ("PgUp PgDn", "scroll the Claude pane"),
+    (
+        "PgUp PgDn",
+        "scroll the Claude pane · on PRs/MRs, the details",
+    ),
     ("?  q  ⌃C", "help · quit"),
 ];
 
@@ -742,7 +771,8 @@ fn draw_rail(f: &mut Frame, active: Panel, area: Rect) {
 }
 
 /// The PRs/MRs panel: a header per tracked repository, its note when it
-/// has one, then its PRs/MRs.
+/// has one, then its PRs/MRs. A header whose read is running while an
+/// earlier list is shown has a spinner after its count.
 fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     // As the Worktrees panel's rows have it.
     let room = usize::from(area.width).saturating_sub(2 + SELECTED.width() + 1 + 1);
@@ -752,18 +782,29 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
         .map(|row| match *row {
             PrRow::Repo(r) => {
                 let repo = &app.repos[r];
-                // A count only where there is a list to count.
-                let suffix = match app.prs.get(&repo.root) {
-                    Some(RepoPrs::Prs(prs)) => format!(" ({})", prs.len()),
+                let result = app.prs.get(&repo.root);
+                // A count only where there is a list to count: an empty
+                // one's note says it.
+                let suffix = match result {
+                    Some(RepoPrs::Prs { prs, more, .. }) if !prs.is_empty() => {
+                        format!(" ({}{})", prs.len(), if *more { "+" } else { "" })
+                    }
                     _ => String::new(),
                 };
-                let name_room = room.saturating_sub(suffix.width());
+                // "loading…" says it for a first read.
+                let reading = if result.is_some() && app.pr_read_pending(r) {
+                    format!(" {}", spinner(app))
+                } else {
+                    String::new()
+                };
+                let name_room = room.saturating_sub(suffix.width() + reading.width());
                 let mut lines = vec![Line::from(vec![
                     Span::styled(
                         ellipsize_end(&repo.name(), name_room),
                         Style::new().fg(ACCENT).bold(),
                     ),
                     Span::styled(suffix, Style::new().dim()),
+                    Span::styled(reading, Style::new().fg(ACCENT)),
                 ])];
                 if let Some(note) = app.pr_note(r) {
                     let style = if matches!(app.prs.get(&repo.root), Some(RepoPrs::Failed(_))) {
@@ -779,13 +820,7 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                 ListItem::new(lines)
             }
             PrRow::Pr(r, p) => match app.pr(r, p) {
-                Some(pr) => {
-                    let local = app.repos[r]
-                        .worktrees
-                        .iter()
-                        .any(|w| w.branch.as_deref() == Some(pr.source.as_str()));
-                    pr_item(pr, local, room)
-                }
+                Some(pr) => pr_item(pr, is_local(app, r, pr), room),
                 None => ListItem::new(Line::default()),
             },
         })
@@ -806,9 +841,19 @@ const DRAFT: &str = "✎";
 /// A local worktree has the PR/MR's source branch.
 const LOCAL: &str = "⎇";
 
+/// A worktree of repo `r` is on `pr`'s source branch. A fork's branch is
+/// never one: it only shares the name (typically `main`).
+fn is_local(app: &App, r: usize, pr: &PullRequest) -> bool {
+    pr.fork.is_none()
+        && app.repos[r]
+            .worktrees
+            .iter()
+            .any(|w| w.branch.as_deref() == Some(pr.source.as_str()))
+}
+
 /// A PR/MR's row within `room` columns: the draft mark (or a gap of the
 /// same width, so numbers line up), `#number` (GitHub) or `!iid` (GitLab),
-/// the title, and the local mark.
+/// the title (without a draft's `Draft:`), and the local mark.
 fn pr_item(pr: &PullRequest, local: bool, room: usize) -> ListItem<'static> {
     let number = format!("{}{} ", pr.forge.sign(), pr.number);
     let mark = if local {
@@ -826,7 +871,7 @@ fn pr_item(pr: &PullRequest, local: bool, room: usize) -> ListItem<'static> {
     ListItem::new(Line::from(vec![
         Span::raw(format!("{draft} ")),
         Span::styled(number, Style::new().dim()),
-        Span::styled(ellipsize_end(&pr.title, title_room), title_style),
+        Span::styled(ellipsize_end(pr.shown_title(), title_room), title_style),
         Span::styled(mark, Style::new().fg(ACCENT)),
     ]))
 }
@@ -1187,6 +1232,20 @@ fn draw_details(f: &mut Frame, app: &mut App, area: Rect) {
 /// Draw a Details panel: `lines` wrapped (cut with a note when they don't fit),
 /// `hints` kept in view under them.
 fn render_details(f: &mut Frame, block: Block, area: Rect, lines: Vec<Line>, hints: Vec<Line>) {
+    render_details_scrolled(f, block, area, lines, hints, None);
+}
+
+/// `render_details`, scrolled down `scroll` lines when it is `Some` (the
+/// PRs/MRs details, which `PgUp`/`PgDn` scroll: the cut note says so).
+/// Gives how far it scrolls at most (0 when it all fits).
+fn render_details_scrolled(
+    f: &mut Frame,
+    block: Block,
+    area: Rect,
+    lines: Vec<Line>,
+    hints: Vec<Line>,
+    scroll: Option<u16>,
+) -> u16 {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let wrap = Wrap { trim: false };
@@ -1198,10 +1257,14 @@ fn render_details(f: &mut Frame, block: Block, area: Rect, lines: Vec<Line>, hin
         n => n + 1,
     };
     let text = Paragraph::new(lines).wrap(wrap);
-    let text_height = text.line_count(width) as u16;
+    let full_height = text.line_count(width) as u16;
     // A long prompt is cut, with a note saying so, rather than pushing the
     // keys out of view.
     let room = inner.height.saturating_sub(hints_height);
+    let max_scroll = full_height.saturating_sub(room);
+    let scrolled = scroll.unwrap_or(0).min(max_scroll);
+    let text = text.scroll((scrolled, 0));
+    let text_height = full_height - scrolled;
     let cut = text_height > room;
     let [text_area, hints_area] = Layout::vertical([
         Constraint::Length(text_height.min(room)),
@@ -1226,7 +1289,7 @@ fn render_details(f: &mut Frame, block: Block, area: Rect, lines: Vec<Line>, hin
             more += 1;
         }
         f.render_widget(
-            Paragraph::new(format!("… {}", count(usize::from(more), "more line")).dim()),
+            Paragraph::new(cut_note(more, scroll.is_some(), last.width).dim()),
             last,
         );
     }
@@ -1238,11 +1301,33 @@ fn render_details(f: &mut Frame, block: Block, area: Rect, lines: Vec<Line>, hin
             ..hints_area
         },
     );
+    max_scroll
+}
+
+/// The note for `more` lines cut, naming `PgDn` when it scrolls them into
+/// view, in its longest form that fits `width` columns whole.
+fn cut_note(more: u16, scrolls: bool, width: u16) -> String {
+    let lines = count(usize::from(more), "more line");
+    let mut forms = vec![];
+    if scrolls {
+        forms.push(format!("… {lines}, PgDn"));
+    }
+    forms.extend([
+        format!("… {lines}"),
+        format!("… {more} more"),
+        format!("… {more}"),
+    ]);
+    forms
+        .into_iter()
+        .find(|note| note.width() <= usize::from(width))
+        .unwrap_or_else(|| "…".into())
 }
 
 /// The right side while the PRs/MRs panel is shown: the selected PR/MR's
-/// details, or the selected repository's state on its header.
-fn draw_pr_details(f: &mut Frame, app: &App, area: Rect) {
+/// details, or the selected repository's state on its header. It scrolls
+/// with `PgUp`/`PgDn` (`App::pr_details_scroll`); how far it can is noted
+/// in `App::pr_details_view` for the keys.
+fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
     let block = panel(false)
         .title(" Details ".bold())
         .padding(Padding::horizontal(1));
@@ -1250,6 +1335,9 @@ fn draw_pr_details(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = vec![];
     let mut hints: Vec<Line> = vec![];
     match app.selected_pr_row() {
+        None if app.repos.is_empty() => {
+            lines.push(Line::from("Add a repository to list its PRs/MRs."));
+        }
         None => {}
         Some(PrRow::Repo(r)) => {
             let repo = &app.repos[r];
@@ -1266,10 +1354,14 @@ fn draw_pr_details(f: &mut Frame, app: &App, area: Rect) {
             ]));
             let result = app.prs.get(&repo.root);
             match result {
-                Some(RepoPrs::Prs(prs)) => lines.push(Line::from(vec![
-                    label("open"),
-                    Span::raw(prs.len().to_string()),
-                ])),
+                Some(RepoPrs::Prs { prs, more, .. }) => {
+                    let open = if *more {
+                        format!("{}+ (the first {} are listed)", prs.len(), prs.len())
+                    } else {
+                        prs.len().to_string()
+                    };
+                    lines.push(Line::from(vec![label("open"), Span::raw(open)]));
+                }
                 None | Some(RepoPrs::NoForge) => {
                     lines.extend(repo_note(result).map(|note| Line::from(note.dim())));
                 }
@@ -1278,44 +1370,135 @@ fn draw_pr_details(f: &mut Frame, app: &App, area: Rect) {
                     lines.push(Line::from(format!("✗ {line}").red()));
                 }
             }
+            if app.pr_read_pending(r) && result.is_some() {
+                lines.push(Line::default());
+                lines.push(Line::from(vec![
+                    Span::styled(spinner(app), Style::new().fg(ACCENT)),
+                    Span::raw(" reading…").dim(),
+                ]));
+            }
             hints.push(hint_line(&[("r", "read PRs/MRs again")], false));
         }
         Some(PrRow::Pr(r, p)) => {
-            let Some(pr) = app.pr(r, p) else {
-                render_details(f, block, area, lines, hints);
-                return;
-            };
-            lines.push(Line::from(pr.title.clone().bold().fg(ACCENT)));
-            lines.push(Line::default());
-            let state = if pr.draft {
-                format!("{}, draft", pr.state)
-            } else {
-                pr.state.clone()
-            };
-            let mut field = |name, value: String| {
-                lines.push(Line::from(vec![label(name), Span::raw(value)]));
-            };
-            field("number", format!("{}{}", pr.forge.sign(), pr.number));
-            field("state", state);
-            field("author", pr.author.clone());
-            field("branch", format!("{} → {}", pr.source, pr.target));
-            if let Some(review) = &pr.review {
-                field("review", review.clone());
+            if let Some(pr) = app.pr(r, p) {
+                pr_lines(pr, SystemTime::now(), room, &mut lines);
+                hints.push(hint_line(&[("⏎", "open in the browser")], false));
+                hints.push(hint_line(&[("r", "read PRs/MRs again")], false));
             }
-            field("updated", pr.updated.clone());
-            field("url", pr.url.clone());
-            lines.push(Line::default());
-            lines.push(Line::from("Description".bold()));
-            if pr.description.trim().is_empty() {
-                lines.push(Line::from("(no description)".dim()));
-            } else {
-                lines.extend(pr.description.lines().map(|l| Line::from(l.to_string())));
-            }
-            hints.push(hint_line(&[("⏎", "open in the browser")], false));
-            hints.push(hint_line(&[("r", "read PRs/MRs again")], false));
         }
     }
-    render_details(f, block, area, lines, hints);
+    let max = render_details_scrolled(f, block, area, lines, hints, Some(app.pr_details_scroll()));
+    app.pr_details_view = (block_page(area), max);
+}
+
+/// How many lines a page of the details scrolls: its inner height less
+/// one, so a line of the last page stays in view.
+fn block_page(area: Rect) -> u16 {
+    area.height.saturating_sub(3).max(1)
+}
+
+/// A PR/MR's details within `room` columns: its title and description,
+/// wrapped, and its fields, one line each (a long URL or branch is cut:
+/// wrapped, it would leave its label alone on a line). `now` dates
+/// `updated`.
+fn pr_lines(pr: &PullRequest, now: SystemTime, room: usize, lines: &mut Vec<Line<'static>>) {
+    lines.push(Line::from(pr.shown_title().to_string().bold().fg(ACCENT)));
+    lines.push(Line::default());
+    let value_room = room.saturating_sub(LABEL);
+    let mut field = |name, value: String| {
+        lines.push(Line::from(vec![
+            label(name),
+            Span::raw(ellipsize_end(&value, value_room)),
+        ]));
+    };
+    field("number", format!("{}{}", pr.forge.sign(), pr.number));
+    // Only open ones are listed: a draft is the state worth telling.
+    field("state", if pr.draft { "draft" } else { "open" }.into());
+    field("author", pr.author.clone());
+    field("branch", format!("{} → {}", pr.source_shown(), pr.target));
+    if let Some(review) = &pr.review {
+        // GitHub's review decision; GitLab's merge status, which covers
+        // more than reviews (CI, threads, conflicts).
+        let name = match pr.forge {
+            Forge::GitHub => "review",
+            Forge::GitLab => "merge",
+        };
+        field(name, review.clone());
+    }
+    field("updated", updated_text(&pr.updated, now));
+    field("url", pr.url.clone());
+    lines.push(Line::default());
+    lines.push(Line::from("Description".bold()));
+    if pr.description.trim().is_empty() {
+        lines.push(Line::from("(no description)".dim()));
+    } else {
+        lines.extend(pr.description.lines().map(|l| Line::from(l.to_string())));
+    }
+}
+
+/// When a PR/MR was updated, as of `now`: how long ago, then the local
+/// date and time, e.g. `3 h ago (2026-12-03 00:08)`. A timestamp that
+/// doesn't parse is shown as the forge gave it.
+fn updated_text(stamp: &str, now: SystemTime) -> String {
+    let Some(then) = forge::epoch_seconds(stamp) else {
+        return stamp.to_string();
+    };
+    let now = now
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let ago = age(now - then);
+    match local_time(then) {
+        Some(local) => format!("{ago} ({local})"),
+        None => ago,
+    }
+}
+
+/// `seconds` as a rough age: `just now`, `5 min ago`, `3 h ago`,
+/// `2 days ago`, `4 months ago`, `2 years ago`. A time ahead (a clock
+/// off) is `just now`.
+fn age(seconds: i64) -> String {
+    const MIN: i64 = 60;
+    const HOUR: i64 = 60 * MIN;
+    const DAY: i64 = 24 * HOUR;
+    let n = |unit: i64| usize::try_from(seconds / unit).unwrap_or(0);
+    if seconds < MIN {
+        "just now".into()
+    } else if seconds < HOUR {
+        format!("{} min ago", n(MIN))
+    } else if seconds < DAY {
+        format!("{} h ago", n(HOUR))
+    } else if seconds < 30 * DAY {
+        format!("{} ago", count(n(DAY), "day"))
+    } else if seconds < 365 * DAY {
+        format!("{} ago", count(n(30 * DAY), "month"))
+    } else {
+        format!("{} ago", count(n(365 * DAY), "year"))
+    }
+}
+
+/// `seconds` since the epoch as the local `YYYY-MM-DD HH:MM`.
+#[cfg(unix)]
+fn local_time(seconds: i64) -> Option<String> {
+    let t = libc::time_t::try_from(seconds).ok()?;
+    // SAFETY: `tm` is plain data that `localtime_r` fills; both pointers
+    // are valid for the call, and the reentrant form shares no state.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return None;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}",
+        tm.tm_year + 1900,
+        tm.tm_mon + 1,
+        tm.tm_mday,
+        tm.tm_hour,
+        tm.tm_min
+    ))
+}
+
+#[cfg(not(unix))]
+fn local_time(_seconds: i64) -> Option<String> {
+    None
 }
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
@@ -1711,6 +1894,7 @@ mod tests {
     use crate::pane::PaneSession;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::path::PathBuf;
 
     fn rect(w: u16, h: u16) -> Rect {
@@ -1719,31 +1903,39 @@ mod tests {
 
     #[test]
     fn layout_widths() {
-        // Width, the sidebar's width, and whether the rail is there: it is
-        // when the right side keeps 3 columns after giving up its 4.
-        for (w, side, rail) in [
-            (12, 12, false),
-            (22, 16, false),
-            (23, 16, true),
-            (30, 16, true),
-            (50, 16, true),
-            (60, 16, true),
-            (79, 19, true),
-            (80, 22, true),
-            (120, 24, true),
-            (200, 30, true),
+        // Width, the sidebar's width on Worktrees and on PRs/MRs, and
+        // whether the rail is there: it is when the right side keeps 3
+        // columns after giving up its 4. A right side under 16 columns goes
+        // to the sidebar.
+        for (w, side, prs_side, rail) in [
+            (12, 12, 12, false),
+            (22, 22, 22, false),
+            (23, 19, 19, true),
+            (29, 25, 25, true),
+            (30, 26, 26, true),
+            (35, 31, 31, true),
+            (36, 16, 16, true),
+            (50, 16, 20, true),
+            (60, 16, 24, true),
+            (79, 19, 30, true),
+            (80, 22, 32, true),
+            (120, 24, 48, true),
+            (150, 30, 60, true),
+            (200, 30, 60, true),
         ] {
-            let a = layout(rect(w, 20));
-            assert_eq!(a.sidebar.width, side, "width {w}");
-            assert_eq!(a.right.is_none(), w == 12, "width {w}");
-            assert_eq!(a.status.height, 1);
-            let rail_w = if rail { RAIL_WIDTH } else { 0 };
-            assert_eq!(a.rail.map(|r| (r.x, r.width)), rail.then_some((0, 4)));
-            assert_eq!(a.sidebar.x, rail_w, "width {w}");
-            if let Some(right) = a.right {
-                assert_eq!(right.x, rail_w + side, "width {w}");
-                assert_eq!(right.width, w - rail_w - side, "width {w}");
-                assert!(right.width >= 3, "width {w}");
+            for (panel, side) in [(Panel::Worktrees, side), (Panel::Prs, prs_side)] {
+                let a = layout(rect(w, 20), panel);
+                assert_eq!(a.sidebar.width, side, "width {w} {panel:?}");
+                assert_eq!(a.status.height, 1);
+                let rail_w = if rail { RAIL_WIDTH } else { 0 };
+                assert_eq!(a.rail.map(|r| (r.x, r.width)), rail.then_some((0, 4)));
+                assert_eq!(a.sidebar.x, rail_w, "width {w}");
+                assert_eq!(a.right.is_none(), rail_w + side == w, "width {w}");
+                if let Some(right) = a.right {
+                    assert_eq!(right.x, rail_w + side, "width {w}");
+                    assert_eq!(right.width, w - rail_w - side, "width {w}");
+                    assert!(right.width >= MIN_RIGHT, "width {w}");
+                }
             }
         }
     }
@@ -1801,7 +1993,7 @@ mod tests {
         app.panel = Panel::Prs;
         app.pr_list.select(Some(1));
         let rows = render(&mut app, 100, 12);
-        let side = layout(rect(100, 12)).sidebar;
+        let side = layout(rect(100, 12), Panel::Prs).sidebar;
         let sidebar: Vec<String> = rows
             .iter()
             .map(|r| r.chars().skip(4).take(usize::from(side.width)).collect())
@@ -1816,6 +2008,15 @@ mod tests {
         assert!(!all.contains("a-rather-long"), "no worktrees: {all}");
     }
 
+    /// A GitHub list of `prs`.
+    fn listed(prs: Vec<PullRequest>) -> RepoPrs {
+        RepoPrs::Prs {
+            forge: Forge::GitHub,
+            prs,
+            more: false,
+        }
+    }
+
     /// A PR/MR with the fields a row shows.
     fn pull(number: u64, title: &str, source: &str, draft: bool, forge: Forge) -> PullRequest {
         PullRequest {
@@ -1825,7 +2026,7 @@ mod tests {
             author: "ana".into(),
             source: source.into(),
             target: "main".into(),
-            state: "OPEN".into(),
+            fork: None,
             review: None,
             updated: "2026-12-02T14:43:59Z".into(),
             url: format!("https://example.com/{number}"),
@@ -1838,7 +2039,7 @@ mod tests {
     /// off.
     fn pr_panel(app: &mut App) -> Vec<String> {
         app.panel = Panel::Prs;
-        let side = layout(rect(150, 14)).sidebar;
+        let side = layout(rect(150, 14), Panel::Prs).sidebar;
         render(app, 150, 14)
             .iter()
             .skip(1)
@@ -1857,7 +2058,7 @@ mod tests {
         let root = PathBuf::from("/nonexistent/repo");
         app.prs.insert(
             root,
-            RepoPrs::Prs(vec![
+            listed(vec![
                 pull(12, "Add the thing", "ana-thing", false, Forge::GitHub),
                 pull(
                     13,
@@ -1883,7 +2084,7 @@ mod tests {
     /// off and trailing blanks trimmed.
     fn pr_details(app: &mut App) -> Vec<String> {
         app.panel = Panel::Prs;
-        let right = layout(rect(150, 24)).right.unwrap();
+        let right = layout(rect(150, 24), Panel::Prs).right.unwrap();
         render(app, 150, 24)
             .iter()
             .skip(1)
@@ -1902,21 +2103,24 @@ mod tests {
     #[test]
     fn the_details_of_a_pr_show_its_fields_and_description() {
         let mut app = app_with_session(b"");
-        let mut pr = pull(12, "Add the thing", "ana-thing", true, Forge::GitHub);
-        pr.review = Some("APPROVED".into());
+        let mut pr = pull(12, "Draft: Add the thing", "ana-thing", true, Forge::GitHub);
+        pr.review = Some("approved".into());
         pr.description = "First line.\r\nSecond line.".into();
         app.prs
-            .insert(PathBuf::from("/nonexistent/repo"), RepoPrs::Prs(vec![pr]));
+            .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
         app.rebuild_rows();
         app.pr_list.select(Some(1));
         let lines = pr_details(&mut app);
+        // The draft marker is left to `state`.
         assert_eq!(lines[0], "Add the thing", "{lines:?}");
         assert_eq!(lines[2], "number    #12", "{lines:?}");
-        assert_eq!(lines[3], "state     OPEN, draft", "{lines:?}");
+        assert_eq!(lines[3], "state     draft", "{lines:?}");
         assert_eq!(lines[4], "author    ana", "{lines:?}");
         assert_eq!(lines[5], "branch    ana-thing → main", "{lines:?}");
-        assert_eq!(lines[6], "review    APPROVED", "{lines:?}");
-        assert_eq!(lines[7], "updated   2026-12-02T14:43:59Z", "{lines:?}");
+        assert_eq!(lines[6], "review    approved", "{lines:?}");
+        // How long ago, then the local time (`updated_text` has the cases).
+        assert!(lines[7].starts_with("updated   "), "{lines:?}");
+        assert!(lines[7].contains(" ago (20"), "{lines:?}");
         assert_eq!(lines[8], "url       https://example.com/12", "{lines:?}");
         assert_eq!(lines[10], "Description", "{lines:?}");
         assert_eq!(lines[11], "First line.", "{lines:?}");
@@ -1924,11 +2128,238 @@ mod tests {
     }
 
     #[test]
+    fn a_gitlab_mr_shows_its_merge_status_and_a_fork_its_owner() {
+        let mut app = app_with_session(b"");
+        let mut mr = pull(7, "Do it", "main", false, Forge::GitLab);
+        mr.review = Some("CI must pass".into());
+        mr.fork = Some(String::new());
+        let mut pr = pull(8, "From a fork", "main", false, Forge::GitHub);
+        pr.fork = Some("someone".into());
+        let mut own = pull(9, "Ours", "main", false, Forge::GitHub);
+        own.review = Some("review required".into());
+        app.prs.insert(
+            PathBuf::from("/nonexistent/repo"),
+            listed(vec![mr, pr, own]),
+        );
+        // The main worktree is on `main`, as both forks' branches are named.
+        app.repos[0].worktrees[0].branch = Some("main".into());
+        app.rebuild_rows();
+        app.pr_list.select(Some(1));
+        let lines = pr_details(&mut app);
+        assert_eq!(lines[5], "branch    main (fork) → main", "{lines:?}");
+        assert_eq!(lines[6], "merge     CI must pass", "{lines:?}");
+        app.pr_list.select(Some(2));
+        let lines = pr_details(&mut app);
+        assert_eq!(lines[5], "branch    someone:main → main", "{lines:?}");
+        app.pr_list.select(Some(3));
+        let lines = pr_details(&mut app);
+        assert_eq!(lines[5], "branch    main → main", "{lines:?}");
+        assert_eq!(lines[6], "review    review required", "{lines:?}");
+        // Only the repository's own branch has the local mark.
+        let rows = pr_panel(&mut app);
+        assert_eq!(rows[1], "    !7 Do it", "{rows:?}");
+        assert_eq!(rows[2], "    #8 From a fork", "{rows:?}");
+        assert_eq!(rows[3], "▌   #9 Ours ⎇", "{rows:?}");
+    }
+
+    #[test]
+    fn a_long_field_is_cut_on_its_line() {
+        let mut app = app_with_session(b"");
+        let mut pr = pull(7, "Do it", "feat", false, Forge::GitLab);
+        pr.url = format!(
+            "https://gitlab.example/{}/-/merge_requests/7",
+            "group/".repeat(20)
+        );
+        app.prs
+            .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
+        app.rebuild_rows();
+        app.pr_list.select(Some(1));
+        let lines = pr_details(&mut app);
+        assert!(
+            lines[7].starts_with("url       https://gitlab.example/group/"),
+            "{lines:?}"
+        );
+        assert!(lines[7].ends_with('…'), "{lines:?}");
+        assert_eq!(lines[8], "", "{lines:?}");
+    }
+
+    #[test]
+    fn a_drafts_row_drops_the_forges_draft_marker() {
+        let mut app = app_with_session(b"");
+        app.prs.insert(
+            PathBuf::from("/nonexistent/repo"),
+            listed(vec![pull(
+                989,
+                "Draft: feat: add logs",
+                "x",
+                true,
+                Forge::GitLab,
+            )]),
+        );
+        app.rebuild_rows();
+        let rows = pr_panel(&mut app);
+        assert_eq!(rows[1], "  ✎ !989 feat: add logs", "{rows:?}");
+    }
+
+    #[test]
+    fn updated_is_an_age_and_the_local_time() {
+        let at = |secs: u64| SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let stamp = "2026-12-02T14:43:59Z";
+        let then = 1_796_222_639;
+        let local = local_time(then as i64).unwrap();
+        assert_eq!(local.len(), "2026-12-02 14:43".len(), "{local}");
+        for (after, ago) in [
+            (0, "just now"),
+            (59, "just now"),
+            (60, "1 min ago"),
+            (3 * 3600 + 5, "3 h ago"),
+            (86_400, "1 day ago"),
+            (2 * 86_400, "2 days ago"),
+            (45 * 86_400, "1 month ago"),
+            (800 * 86_400, "2 years ago"),
+        ] {
+            assert_eq!(
+                updated_text(stamp, at(then + after)),
+                format!("{ago} ({local})"),
+                "{after}"
+            );
+        }
+        // A clock behind the forge's.
+        assert!(updated_text(stamp, at(then - 30)).starts_with("just now"));
+        // What doesn't parse is shown as it came.
+        assert_eq!(updated_text("yesterday", at(then)), "yesterday");
+    }
+
+    #[test]
+    fn a_long_description_scrolls_and_its_note_says_how() {
+        let mut app = app_with_session(b"");
+        let mut pr = pull(1, "Long", "x", false, Forge::GitHub);
+        pr.description = (1..=40)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.prs
+            .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
+        app.rebuild_rows();
+        app.pr_list.select(Some(1));
+        let lines = pr_details(&mut app);
+        assert_eq!(lines[10], "line 1", "{lines:?}");
+        // Under the room's last line, the cut note names the key.
+        let note = lines.iter().find(|l| l.starts_with('…')).unwrap();
+        assert!(note.ends_with("more lines, PgDn"), "{lines:?}");
+        let (page, max) = app.pr_details_view;
+        assert!(page > 0 && max > 0, "{page} {max}");
+
+        // Scrolled to the end: no note, the last line shown.
+        app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT));
+        let lines = pr_details(&mut app);
+        assert!(lines.iter().any(|l| l == "line 40"), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.starts_with('…')), "{lines:?}");
+        app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        let lines = pr_details(&mut app);
+        assert!(!lines.iter().any(|l| l == "line 40"), "{lines:?}");
+        // Another row starts at its top.
+        assert!(app.pr_details_scroll() > 0);
+        app.on_key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE));
+        assert_eq!(app.pr_details_scroll(), 0);
+    }
+
+    #[test]
+    fn the_cut_note_is_never_cut_itself() {
+        assert_eq!(cut_note(146, true, 40), "… 146 more lines, PgDn");
+        assert_eq!(cut_note(146, true, 16), "… 146 more lines");
+        assert_eq!(cut_note(3, false, 8), "… 3 more");
+        assert_eq!(cut_note(3, false, 6), "… 3");
+        assert_eq!(cut_note(300, false, 2), "…");
+    }
+
+    #[test]
+    fn the_prs_panel_says_more_past_the_limit() {
+        let mut app = app_with_session(b"");
+        app.prs.insert(
+            PathBuf::from("/nonexistent/repo"),
+            RepoPrs::Prs {
+                forge: Forge::GitHub,
+                prs: vec![pull(1, "A", "a", false, Forge::GitHub)],
+                more: true,
+            },
+        );
+        app.rebuild_rows();
+        app.pr_list.select(Some(0));
+        assert_eq!(pr_panel(&mut app)[0], "▌ repo (1+)");
+        let lines = pr_details(&mut app);
+        assert_eq!(
+            lines[3], "open      1+ (the first 1 are listed)",
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn an_empty_gitlab_list_says_mrs() {
+        let mut app = app_with_session(b"");
+        app.prs.insert(
+            PathBuf::from("/nonexistent/repo"),
+            RepoPrs::Prs {
+                forge: Forge::GitLab,
+                prs: vec![],
+                more: false,
+            },
+        );
+        app.rebuild_rows();
+        let rows = pr_panel(&mut app);
+        assert_eq!(rows[1], "    no open MRs", "{rows:?}");
+    }
+
+    #[test]
+    fn a_header_being_read_again_has_a_spinner() {
+        let mut app = app_with_session(b"");
+        app.prs.insert(
+            PathBuf::from("/nonexistent/repo"),
+            listed(vec![pull(1, "A", "a", false, Forge::GitHub)]),
+        );
+        app.rebuild_rows();
+        app.pr_list.select(Some(0));
+        assert_eq!(pr_panel(&mut app)[0], "▌ repo (1)");
+        app.mark_pr_read_pending(Path::new("/nonexistent/repo"));
+        let row = &pr_panel(&mut app)[0];
+        assert!(row.starts_with("▌ repo (1) "), "{row}");
+        assert!(SPINNER.iter().any(|s| row.ends_with(s)), "{row}");
+        assert!(
+            pr_details(&mut app)
+                .iter()
+                .any(|l| l.ends_with(" reading…")),
+            "the details say it too"
+        );
+    }
+
+    #[test]
+    fn a_narrow_right_side_goes_to_the_sidebar() {
+        let mut app = app_with_session(b"");
+        app.panel = Panel::Prs;
+        // 25 columns: a rail of 4 and a right side of 5 would leave 1 to
+        // read; the sidebar takes them.
+        let rows = render(&mut app, 25, 10);
+        assert!(rows[0].ends_with("┓"), "{rows:?}");
+        assert!(!rows.iter().any(|r| r.contains("Details")), "{rows:?}");
+    }
+
+    #[test]
+    fn the_prs_panel_without_repositories_says_how_to_list_some() {
+        let mut app = App::with_repos(vec![]);
+        app.panel = Panel::Prs;
+        let all = render(&mut app, 100, 12).join("\n");
+        assert!(
+            all.contains("Add a repository to list its PRs/MRs."),
+            "{all}"
+        );
+    }
+
+    #[test]
     fn a_pr_offers_enter_to_open_it_and_a_header_does_not() {
         let mut app = app_with_session(b"");
         app.prs.insert(
             PathBuf::from("/nonexistent/repo"),
-            RepoPrs::Prs(vec![pull(7, "Do it", "feat", false, Forge::GitLab)]),
+            listed(vec![pull(7, "Do it", "feat", false, Forge::GitLab)]),
         );
         app.rebuild_rows();
         app.pr_list.select(Some(1));
@@ -1947,16 +2378,16 @@ mod tests {
         let mut app = app_with_session(b"");
         app.prs.insert(
             PathBuf::from("/nonexistent/repo"),
-            RepoPrs::Prs(vec![pull(7, "Do it", "feat", false, Forge::GitLab)]),
+            listed(vec![pull(7, "Do it", "feat", false, Forge::GitLab)]),
         );
         app.rebuild_rows();
         app.pr_list.select(Some(1));
         let lines = pr_details(&mut app);
         assert_eq!(lines[2], "number    !7", "{lines:?}");
-        assert_eq!(lines[3], "state     OPEN", "{lines:?}");
+        assert_eq!(lines[3], "state     open", "{lines:?}");
         // No review line: the next field follows the branch.
         assert_eq!(lines[5], "branch    feat → main", "{lines:?}");
-        assert_eq!(lines[6], "updated   2026-12-02T14:43:59Z", "{lines:?}");
+        assert!(lines[6].starts_with("updated   "), "{lines:?}");
         assert_eq!(lines[9], "Description", "{lines:?}");
         assert_eq!(lines[10], "(no description)", "{lines:?}");
     }
@@ -1967,7 +2398,7 @@ mod tests {
         let root = PathBuf::from("/nonexistent/repo");
         app.prs.insert(
             root.clone(),
-            RepoPrs::Prs(vec![
+            listed(vec![
                 pull(1, "A", "a", false, Forge::GitHub),
                 pull(2, "B", "b", false, Forge::GitHub),
             ]),
@@ -2007,9 +2438,9 @@ mod tests {
         let mut app = app_with_session(b"");
         app.prs.insert(
             PathBuf::from("/nonexistent/repo"),
-            RepoPrs::Prs(vec![pull(
+            listed(vec![pull(
                 1,
-                "A title far longer than the sidebar is wide",
+                "A title far longer than the sidebar is wide, even on the PRs/MRs panel",
                 "a-rather-long-worktree-name",
                 false,
                 Forge::GitHub,
@@ -2017,7 +2448,10 @@ mod tests {
         );
         app.rebuild_rows();
         let lines = pr_panel(&mut app);
-        assert_eq!(lines[1], "    #1 A title far longe… ⎇", "{lines:?}");
+        assert_eq!(
+            lines[1], "    #1 A title far longer than the sidebar is wide, ev… ⎇",
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -2031,7 +2465,7 @@ mod tests {
             });
         }
         app.prs
-            .insert(PathBuf::from("/nonexistent/empty"), RepoPrs::Prs(vec![]));
+            .insert(PathBuf::from("/nonexistent/empty"), listed(vec![]));
         app.prs
             .insert(PathBuf::from("/nonexistent/bare"), RepoPrs::NoForge);
         app.prs.insert(
@@ -2043,12 +2477,13 @@ mod tests {
         // `repo` has no result yet: loading, no count.
         assert_eq!(lines[0], "▌ repo", "{lines:?}");
         assert_eq!(lines[1], "    loading…", "{lines:?}");
-        assert_eq!(lines[2], "  empty (0)", "{lines:?}");
+        // An empty list's note says it: no `(0)` as well.
+        assert_eq!(lines[2], "  empty", "{lines:?}");
         assert_eq!(lines[3], "    no open PRs", "{lines:?}");
         assert_eq!(lines[4], "  bare", "{lines:?}");
         assert_eq!(lines[5], "    no GitHub/GitLab remote", "{lines:?}");
         assert_eq!(lines[6], "  broken", "{lines:?}");
-        assert_eq!(lines[7], "    gh not found (is it in…", "{lines:?}");
+        assert_eq!(lines[7], "    gh not found (is it installed?)", "{lines:?}");
     }
 
     #[test]
@@ -2345,7 +2780,7 @@ mod tests {
     #[test]
     fn pane_border_has_no_key_hints() {
         let mut app = app_with_session(b"");
-        let areas = layout(rect(100, 20));
+        let areas = layout(rect(100, 20), Panel::Worktrees);
         for focus in [Focus::Sidebar, Focus::Pane] {
             app.set_focus(focus);
             for state in [State::Running, State::Stopping] {
@@ -2472,7 +2907,7 @@ mod tests {
             app.list.select(Some(sel));
             let rows = render(&mut app, w, 12);
             let side = |y: usize| {
-                let sidebar = layout(rect(w, 12)).sidebar;
+                let sidebar = layout(rect(w, 12), Panel::Worktrees).sidebar;
                 rows[y]
                     .chars()
                     .skip(usize::from(sidebar.x))
@@ -2575,7 +3010,7 @@ mod tests {
             row[..col].chars().count() as u16
         };
         // The status bar's help.
-        let y = layout(rect(100, 20)).status.y;
+        let y = layout(rect(100, 20), Panel::Worktrees).status.y;
         let x = find(y, "? help");
         let k = &buf[(x, y)];
         assert!(k.modifier.contains(Modifier::BOLD), "the key is bold");
@@ -2809,7 +3244,7 @@ mod tests {
     #[test]
     fn focused_selection_marker_is_solid() {
         let mut app = app_with_session(b"");
-        let sidebar = layout(rect(100, 20)).sidebar;
+        let sidebar = layout(rect(100, 20), Panel::Worktrees).sidebar;
         let selected = app.list.selected().unwrap() as u16;
         for focus in [Focus::Sidebar, Focus::Pane] {
             app.set_focus(focus);
@@ -2866,7 +3301,7 @@ mod tests {
     #[test]
     fn help_hint_only_where_question_mark_opens_help() {
         let mut app = app_with_session(b"");
-        let status = usize::from(layout(rect(100, 20)).status.y);
+        let status = usize::from(layout(rect(100, 20), Panel::Worktrees).status.y);
         let help = |app: &mut App| render(app, 100, 20)[status].contains("? help");
         assert!(help(&mut app));
         for (name, mode) in [

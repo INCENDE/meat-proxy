@@ -14,7 +14,7 @@ use ratatui::crossterm::event::{
 };
 use ratatui::layout::Rect;
 use ratatui::widgets::ListState;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -80,29 +80,16 @@ fn load_all(roots: Vec<PathBuf>) -> Loaded {
 /// `naming` does for `claude -p`: both go over the network and can hang.
 const FORGE_DEADLINE: Duration = Duration::from_secs(30);
 
-/// Every tracked repo's open PRs/MRs, as read by a background thread.
+/// One tracked repo's open PRs/MRs, as read by a background thread.
 pub struct PrsRead {
-    /// By repository root.
-    results: Vec<(PathBuf, RepoPrs)>,
-}
-
-/// Read each of `roots` in turn with `gh` and `glab`.
-fn read_all_prs(roots: Vec<PathBuf>, gh: PathBuf, glab: PathBuf) -> PrsRead {
-    PrsRead {
-        results: roots
-            .into_iter()
-            .map(|root| {
-                let result = forge::read_repo(&root, &gh, &glab, FORGE_DEADLINE);
-                (root, result)
-            })
-            .collect(),
-    }
+    root: PathBuf,
+    result: RepoPrs,
 }
 
 /// A binary's path: the environment variable `var` if set, else `name`. The
-/// environment is read here, where a read starts, and the reader takes the
-/// paths as parameters, so tests never set a variable (`set_var` is `unsafe`
-/// in edition 2024 and races with parallel tests).
+/// environment is read once, as the app starts, and the reader takes the
+/// paths as parameters, so tests give fakes without setting a variable
+/// (`set_var` is `unsafe` in edition 2024 and races with parallel tests).
 fn binary(var: &str, name: &str) -> PathBuf {
     std::env::var_os(var).map_or_else(|| name.into(), PathBuf::from)
 }
@@ -182,8 +169,10 @@ impl Panel {
 pub fn repo_note(result: Option<&RepoPrs>) -> Option<String> {
     match result {
         None => Some("loading…".into()),
-        Some(RepoPrs::Prs(prs)) if prs.is_empty() => Some("no open PRs".into()),
-        Some(RepoPrs::Prs(_)) => None,
+        Some(RepoPrs::Prs { forge, prs, .. }) if prs.is_empty() => {
+            Some(format!("no open {}", forge.noun()))
+        }
+        Some(RepoPrs::Prs { .. }) => None,
         Some(RepoPrs::NoForge) => Some("no GitHub/GitLab remote".into()),
         Some(RepoPrs::Failed(line)) => Some(line.clone()),
     }
@@ -338,6 +327,10 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// What keys that need a repository say when there's none.
 const NO_REPOS: &str = "Add a repository first: press a";
 
+/// The status while `r` on the PRs/MRs panel reads them; "PRs/MRs read"
+/// replaces it when the last repository is in.
+const READING_PRS: &str = "Reading PRs/MRs…";
+
 /// How long a message that isn't an error stays on the status line, so
 /// it doesn't read as news long after the fact. Errors stay until
 /// replaced, dismissed by a key in the sidebar, or (for a session's)
@@ -458,6 +451,16 @@ pub struct App {
     /// Where the rail is on screen when it has room, for clicks; set by
     /// main. The rail never takes keyboard focus.
     pub rail_rect: Option<Rect>,
+    /// Where the PRs/MRs details are on screen while that panel is shown,
+    /// for the wheel; set by main.
+    pub details_rect: Option<Rect>,
+    /// How far the PRs/MRs details are scrolled, and the row (as
+    /// `pr_selection` names it) they were scrolled on: another row's start
+    /// at the top.
+    pr_scroll: (u16, Option<(PathBuf, Option<u64>)>),
+    /// The PRs/MRs details' page and how far they scroll at most; set by
+    /// the UI as it draws them.
+    pub pr_details_view: (u16, u16),
     /// Text selected in the pane with the mouse.
     pub selection: Option<Selection>,
     /// How far down the help is scrolled, in rows.
@@ -513,12 +516,16 @@ pub struct App {
     /// When the repos shown were read (or last changed here). Reloads that
     /// started earlier are stale and dropped.
     loaded_at: Option<Instant>,
-    /// A background read of the PRs/MRs is running; `pr_read_again` asks for
-    /// another once it's in.
-    pr_reading: bool,
+    /// The repos whose PRs/MRs are being read in the running round;
+    /// `pr_read_again` asks for another round once it's in.
+    pr_pending: HashSet<PathBuf>,
     pr_read_again: bool,
     /// What Enter on a PR/MR runs with its URL: `open`, a fake in tests.
     opener: PathBuf,
+    /// The `gh` and `glab` that read PRs/MRs (`MEAT_PROXY_GH`,
+    /// `MEAT_PROXY_GLAB`); fakes in tests.
+    gh: PathBuf,
+    glab: PathBuf,
     /// Where background threads (reloads, sessions) send their events.
     pub events: Sender<AppEvent>,
     spawner: Spawner,
@@ -594,6 +601,9 @@ impl App {
             pane_rect: None,
             sidebar_rect: None,
             rail_rect: None,
+            details_rect: None,
+            pr_scroll: (0, None),
+            pr_details_view: (0, 0),
             selection: None,
             mouse_held: None,
             help_scroll: 0,
@@ -617,9 +627,11 @@ impl App {
             reloading: false,
             reload_again: false,
             loaded_at: Some(Instant::now()),
-            pr_reading: false,
+            pr_pending: HashSet::new(),
             pr_read_again: false,
             opener: "open".into(),
+            gh: binary("MEAT_PROXY_GH", "gh"),
+            glab: binary("MEAT_PROXY_GLAB", "glab"),
             events: mpsc::channel().0,
             spawner: Box::new(spawn_claude),
             hooks: None,
@@ -715,7 +727,7 @@ impl App {
         self.pr_rows.clear();
         for (r, repo) in self.repos.iter().enumerate() {
             self.pr_rows.push(PrRow::Repo(r));
-            if let Some(RepoPrs::Prs(prs)) = self.prs.get(&repo.root) {
+            if let Some(RepoPrs::Prs { prs, .. }) = self.prs.get(&repo.root) {
                 self.pr_rows.extend((0..prs.len()).map(|p| PrRow::Pr(r, p)));
             }
         }
@@ -742,49 +754,93 @@ impl App {
     /// The `p`th PR/MR read for repo `r`.
     pub fn pr(&self, r: usize, p: usize) -> Option<&PullRequest> {
         match self.prs.get(&self.repos.get(r)?.root)? {
-            RepoPrs::Prs(prs) => prs.get(p),
+            RepoPrs::Prs { prs, .. } => prs.get(p),
             _ => None,
         }
     }
 
-    /// Re-read every repo's PRs/MRs on a background thread; the result
-    /// arrives as `AppEvent::Prs`. At most one runs at a time. A read is
-    /// requested when the PRs/MRs panel is shown, when a repository is added
-    /// while it is, and on `r` there, never on a timer. The reads go over the
-    /// network, so the main loop only receives the event.
+    /// Re-read every repo's PRs/MRs, each on its own background thread, so
+    /// one slow repository holds back no other; each result arrives as an
+    /// `AppEvent::Prs` as soon as it is in. At most one round of reads runs
+    /// at a time. A round is requested when the PRs/MRs panel is shown, when
+    /// a repository is added while it is, and on `r` there, never on a
+    /// timer. The reads go over the network, so the main loop only receives
+    /// the events.
     pub fn request_pr_read(&mut self) {
         if !self.reload {
             return;
         }
-        if self.pr_reading {
+        if self.pr_reading() {
             self.pr_read_again = true;
             return;
         }
-        self.pr_reading = true;
-        let roots = self.repos.iter().map(|r| r.root.clone()).collect();
-        let gh = binary("MEAT_PROXY_GH", "gh");
-        let glab = binary("MEAT_PROXY_GLAB", "glab");
-        let tx = self.events.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(AppEvent::Prs(read_all_prs(roots, gh, glab)));
-        });
+        for repo in &self.repos {
+            let root = repo.root.clone();
+            self.pr_pending.insert(root.clone());
+            let (gh, glab, tx) = (self.gh.clone(), self.glab.clone(), self.events.clone());
+            std::thread::spawn(move || {
+                let result = forge::read_repo(&root, &gh, &glab, FORGE_DEADLINE);
+                let _ = tx.send(AppEvent::Prs(PrsRead { root, result }));
+            });
+        }
     }
 
-    /// A background read of the PRs/MRs finished. Reads run one at a time,
-    /// so this one is the newest; a repo no longer tracked is ignored.
+    /// Mark `root`'s PRs/MRs as being read, as a round does, for tests of
+    /// how that is shown.
+    #[cfg(test)]
+    pub(crate) fn mark_pr_read_pending(&mut self, root: &Path) {
+        self.pr_pending.insert(root.to_path_buf());
+    }
+
+    /// How far the PRs/MRs details are scrolled: 0 for a row other than
+    /// the one they were scrolled on.
+    pub fn pr_details_scroll(&self) -> u16 {
+        let (by, on) = &self.pr_scroll;
+        if *on == self.pr_selection() { *by } else { 0 }
+    }
+
+    /// Scroll the PRs/MRs details by `lines` (down when positive), within
+    /// what they hold as last drawn.
+    fn scroll_pr_details(&mut self, lines: i32) {
+        let (_, max) = self.pr_details_view;
+        let to = (i32::from(self.pr_details_scroll()) + lines).clamp(0, i32::from(max));
+        self.pr_scroll = (u16::try_from(to).unwrap_or(0), self.pr_selection());
+    }
+
+    /// A round of PR/MR reads is running.
+    pub fn pr_reading(&self) -> bool {
+        !self.pr_pending.is_empty()
+    }
+
+    /// Repo `r`'s PRs/MRs are being read.
+    pub fn pr_read_pending(&self, r: usize) -> bool {
+        self.repos
+            .get(r)
+            .is_some_and(|repo| self.pr_pending.contains(&repo.root))
+    }
+
+    /// A background read of one repo's PRs/MRs finished. Rounds run one at
+    /// a time, so it is the newest; a repo no longer tracked is ignored.
+    /// The last one of a round says so if `r` asked for it, and starts the
+    /// round asked for meanwhile.
     pub fn on_prs(&mut self, read: PrsRead) {
-        self.pr_reading = false;
+        self.pr_pending.remove(&read.root);
         let selected = self.pr_selection();
-        for (root, result) in read.results {
-            if self.repos.iter().any(|r| r.root == root) {
-                self.prs.insert(root, result);
-            }
+        if self.repos.iter().any(|r| r.root == read.root) {
+            self.prs.insert(read.root, read.result);
         }
         self.prs
             .retain(|root, _| self.repos.iter().any(|r| &r.root == root));
+        self.pr_pending
+            .retain(|root| self.repos.iter().any(|r| &r.root == root));
         self.rebuild_pr_rows(selected);
+        if self.pr_reading() {
+            return;
+        }
         if std::mem::take(&mut self.pr_read_again) {
             self.request_pr_read();
+        } else if self.status.text == READING_PRS {
+            self.info("PRs/MRs read");
         }
     }
 
@@ -1200,9 +1256,11 @@ impl App {
         (self.started.elapsed().as_millis() / 100) as usize
     }
 
-    /// Something on screen moves: a creation or a session printing.
+    /// Something on screen moves: a creation, a session printing, or a
+    /// PR/MR read's spinner.
     pub fn animating(&self) -> bool {
         self.busy.is_some()
+            || (self.panel == Panel::Prs && self.pr_reading())
             || matches!(self.mode, Mode::ConfirmRemove { removing: true, .. })
             || self.sessions.values().any(PaneSession::working)
     }
@@ -1227,11 +1285,13 @@ impl App {
         let Some(PrRow::Pr(r, p)) = self.selected_pr_row() else {
             return;
         };
-        let Some(url) = self.pr(r, p).map(|pr| pr.url.clone()) else {
+        let Some(pr) = self.pr(r, p) else {
             return;
         };
-        if let Err(e) = open_url(&self.opener, &url, self.events.clone()) {
-            self.error(format!("{e:#}"));
+        let (url, name) = (pr.url.clone(), format!("{}{}", pr.forge.sign(), pr.number));
+        match open_url(&self.opener, &url, self.events.clone()) {
+            Ok(()) => self.info(format!("Opened {name} in the browser")),
+            Err(e) => self.error(format!("{e:#}")),
         }
     }
 
@@ -1831,12 +1891,16 @@ impl App {
         let over_pane = self.pane_rect.is_some_and(|r| r.contains(at));
         let over_sidebar = self.sidebar_rect.is_some_and(|r| r.contains(at));
         let over_rail = self.rail_rect.is_some_and(|r| r.contains(at));
+        let over_details =
+            self.panel == Panel::Prs && self.details_rect.is_some_and(|r| r.contains(at));
         match m.kind {
             // Before the click-to-pane rule: mouse input works with either
             // focus, and a rail click from the pane must reach `set_panel`.
             MouseEventKind::Down(MouseButton::Left) if over_rail => self.click_rail(m.row),
             MouseEventKind::ScrollUp if over_pane => self.scroll_shown(3),
             MouseEventKind::ScrollDown if over_pane => self.scroll_shown(-3),
+            MouseEventKind::ScrollUp if over_details => self.scroll_pr_details(-3),
+            MouseEventKind::ScrollDown if over_details => self.scroll_pr_details(3),
             MouseEventKind::Down(MouseButton::Left) if over_pane => {
                 self.selection = None;
                 if let Some((session, pos)) = self.pane_position(m.column, m.row) {
@@ -2923,9 +2987,19 @@ impl App {
             }
             return Action::None;
         }
-        // The scrolling keys belong to the Claude session, which the PRs/MRs
-        // panel hides: they scroll nothing and move nothing.
-        if self.scroll_key(&key, true) || (prs && is_scroll_key(&key, true)) {
+        // The scrolling keys belong to the Claude session; the PRs/MRs
+        // panel hides it, and they scroll its details instead.
+        if self.scroll_key(&key, true) {
+            return Action::None;
+        }
+        if prs && is_scroll_key(&key, true) {
+            let page = i32::from(self.pr_details_view.0);
+            match key.code {
+                KeyCode::PageUp => self.scroll_pr_details(-page),
+                KeyCode::PageDown => self.scroll_pr_details(page),
+                KeyCode::Home => self.scroll_pr_details(i32::MIN / 2),
+                _ => self.scroll_pr_details(i32::MAX / 2),
+            }
             return Action::None;
         }
         let alt = alt_command(&key);
@@ -2933,14 +3007,17 @@ impl App {
         // the Worktrees panel has.
         let by_worktree = alt.is_some() && !prs;
         let key = alt.unwrap_or(key);
-        // Only keys that mean something for the PR/MR list act there.
-        if prs
-            && matches!(
-                key.code,
-                KeyCode::Char('w' | 'n' | 'h' | 'o' | 'l' | 'x' | 'd')
-            )
-        {
-            return Action::None;
+        // Only keys that mean something for the PR/MR list act there. The
+        // ones that act on worktrees say where they do.
+        if prs {
+            match key.code {
+                KeyCode::Char(c @ ('w' | 'n' | 'x' | 'd')) => {
+                    self.info(format!("{c} acts on the Worktrees panel: press 1"));
+                    return Action::None;
+                }
+                KeyCode::Char('h' | 'o' | 'l') => return Action::None,
+                _ => {}
+            }
         }
         if prs && matches!(key.code, KeyCode::Enter | KeyCode::Right) {
             self.open_selected_pr();
@@ -2968,7 +3045,9 @@ impl App {
             }
             KeyCode::Char('r') => {
                 if self.reload {
-                    self.info("Refreshing…");
+                    // On the PRs/MRs panel the PR/MR read is the slow part
+                    // and the one shown: it alone is announced.
+                    self.info(if prs { READING_PRS } else { "Refreshing…" });
                     self.request_reload();
                     if prs {
                         self.request_pr_read();
@@ -4689,7 +4768,7 @@ mod tests {
         app.opener = fake_opener(tmp.path());
         let mut pr = pull(1, "x");
         pr.url = "https://x/1".into();
-        app.on_prs(read_of(vec![("/nonexistent/repo", RepoPrs::Prs(vec![pr]))]));
+        read_all(&mut app, vec![("/nonexistent/repo", listed(vec![pr]))]);
         app.pr_list.select(Some(0));
         (app, events)
     }
@@ -4707,6 +4786,58 @@ mod tests {
         let log = std::fs::read_to_string(tmp.path().join("log")).unwrap();
         assert_eq!(log, "https://x/1\nhttps://x/1\n");
         assert!(!app.status.is_error);
+    }
+
+    #[test]
+    fn opening_a_pr_says_so() {
+        let tmp = TempDir::new("opener-says");
+        let (mut app, rx) = opener_app(&tmp);
+        app.on_key(key(KeyCode::Char('j')));
+        app.on_key(key(KeyCode::Enter));
+        assert_eq!(app.status.text, "Opened #1 in the browser");
+        handle_next(&mut app, &rx);
+        assert!(!app.status.is_error);
+    }
+
+    #[test]
+    fn worktree_keys_on_the_prs_panel_say_where_they_act() {
+        let (mut app, _rx) = prs_app();
+        for c in ['n', 'w', 'd', 'x'] {
+            app.on_key(key(KeyCode::Char(c)));
+            assert_eq!(
+                app.status.text,
+                format!("{c} acts on the Worktrees panel: press 1")
+            );
+            assert!(matches!(app.mode, Mode::Normal), "{c}");
+        }
+    }
+
+    #[test]
+    fn a_slow_repository_holds_back_no_other() {
+        let tmp = TempDir::new("prs-slow");
+        let slow = tmp.path().join("slow");
+        std::fs::create_dir(&slow).unwrap();
+        run_git(&slow, &["init", "-q"]);
+        run_git(
+            &slow,
+            &["remote", "add", "origin", "https://github.com/o/r.git"],
+        );
+        let plain = repo_with_worktrees(&tmp.path().join("plain"), &[]);
+        let (mut app, rx) = git_app(&slow);
+        app.repos.push(Repo::load(plain.clone()));
+        app.rebuild_rows();
+        app.gh = fake_script(tmp.path(), "gh", "sleep 3\necho '[]'");
+        app.request_pr_read();
+        let started = Instant::now();
+        let first = next_prs(&rx);
+        assert!(started.elapsed() < Duration::from_secs(2), "held back");
+        app.on_prs(first);
+        assert_eq!(app.pr_note(1).as_deref(), Some("no GitHub/GitLab remote"));
+        assert_eq!(app.pr_note(0).as_deref(), Some("loading…"));
+        assert!(app.pr_reading() && app.pr_read_pending(0) && !app.pr_read_pending(1));
+        app.on_prs(next_prs(&rx));
+        assert_eq!(app.pr_note(0).as_deref(), Some("no open PRs"));
+        assert!(!app.pr_reading());
     }
 
     #[test]
@@ -4767,11 +4898,11 @@ mod tests {
             .map(|(i, root)| {
                 (
                     root.to_str().unwrap(),
-                    RepoPrs::Prs(vec![pull(i as u64 * 10 + 1, "x")]),
+                    listed(vec![pull(i as u64 * 10 + 1, "x")]),
                 )
             })
             .collect();
-        app.on_prs(read_of(reads));
+        read_all(&mut app, reads);
         app.pr_list.select(Some(3));
         assert_eq!(app.selected_pr_row(), Some(PrRow::Pr(1, 0)));
         app.mode = Mode::ConfirmUntrack {
@@ -4859,9 +4990,9 @@ mod tests {
         let (mut app, _rx) = prs_app();
         app.reload = true;
         app.events = mpsc::channel().0;
-        assert_ne!(app.status.text, "Refreshing…");
+        assert_ne!(app.status.text, READING_PRS);
         app.on_key(key(KeyCode::Char('r')));
-        assert_eq!(app.status.text, "Refreshing…");
+        assert_eq!(app.status.text, READING_PRS);
         app.on_key(key(KeyCode::Char('?')));
         assert!(matches!(app.mode, Mode::Help));
         app.on_key(key(KeyCode::Esc));
@@ -4950,10 +5081,13 @@ mod tests {
     fn a_click_on_a_pr_row_below_a_header_with_a_note_selects_it() {
         let (mut app, _rx) = prs_app();
         app.sidebar_rect = Some(ratatui::layout::Rect::new(4, 0, 30, 20));
-        app.on_prs(read_of(vec![
-            ("/nonexistent/repo", RepoPrs::NoForge),
-            ("/nonexistent/other", RepoPrs::Prs(vec![pull(7, "x")])),
-        ]));
+        read_all(
+            &mut app,
+            vec![
+                ("/nonexistent/repo", RepoPrs::NoForge),
+                ("/nonexistent/other", listed(vec![pull(7, "x")])),
+            ],
+        );
         // Lines: repo and its note (0-1), other (2), its PR (3), third (4-5).
         app.handle(mouse(MouseEventKind::Down(MouseButton::Left), 8, 4))
             .unwrap();
@@ -5488,7 +5622,7 @@ mod tests {
             author: "ana".into(),
             source: source.into(),
             target: "main".into(),
-            state: "OPEN".into(),
+            fork: None,
             review: None,
             updated: String::new(),
             url: String::new(),
@@ -5498,12 +5632,21 @@ mod tests {
     }
 
     /// A read that found `results`.
-    fn read_of(results: Vec<(&str, RepoPrs)>) -> PrsRead {
-        PrsRead {
-            results: results
-                .into_iter()
-                .map(|(root, r)| (PathBuf::from(root), r))
-                .collect(),
+    fn read_all(app: &mut App, results: Vec<(&str, RepoPrs)>) {
+        for (root, result) in results {
+            app.on_prs(PrsRead {
+                root: PathBuf::from(root),
+                result,
+            });
+        }
+    }
+
+    /// A GitHub list of `prs`.
+    fn listed(prs: Vec<PullRequest>) -> RepoPrs {
+        RepoPrs::Prs {
+            forge: forge::Forge::GitHub,
+            prs,
+            more: false,
         }
     }
 
@@ -5511,14 +5654,17 @@ mod tests {
     fn a_read_puts_each_repos_prs_under_its_header() {
         let (mut app, _rx) = prs_app();
         app.pr_list.select(Some(2));
-        app.on_prs(read_of(vec![
-            (
-                "/nonexistent/repo",
-                RepoPrs::Prs(vec![pull(1, "x"), pull(2, "y")]),
-            ),
-            ("/nonexistent/other", RepoPrs::Failed("boom".into())),
-            ("/nonexistent/third", RepoPrs::NoForge),
-        ]));
+        read_all(
+            &mut app,
+            vec![
+                (
+                    "/nonexistent/repo",
+                    listed(vec![pull(1, "x"), pull(2, "y")]),
+                ),
+                ("/nonexistent/other", RepoPrs::Failed("boom".into())),
+                ("/nonexistent/third", RepoPrs::NoForge),
+            ],
+        );
         assert_eq!(
             app.pr_rows,
             [
@@ -5540,10 +5686,13 @@ mod tests {
     #[test]
     fn a_read_ignores_paths_no_longer_tracked() {
         let (mut app, _rx) = prs_app();
-        app.on_prs(read_of(vec![
-            ("/nonexistent/gone", RepoPrs::Prs(vec![pull(9, "g")])),
-            ("/nonexistent/repo", RepoPrs::Prs(vec![pull(1, "x")])),
-        ]));
+        read_all(
+            &mut app,
+            vec![
+                ("/nonexistent/gone", listed(vec![pull(9, "g")])),
+                ("/nonexistent/repo", listed(vec![pull(1, "x")])),
+            ],
+        );
         assert_eq!(
             app.pr_rows,
             [
@@ -5560,16 +5709,15 @@ mod tests {
     #[test]
     fn the_selection_stays_on_its_pr_when_the_list_changes() {
         let (mut app, _rx) = prs_app();
-        let repo = |prs: Vec<PullRequest>| vec![("/nonexistent/repo", RepoPrs::Prs(prs))];
-        app.on_prs(read_of(repo(vec![pull(1, "x"), pull(2, "y")])));
+        let repo = |prs: Vec<PullRequest>| vec![("/nonexistent/repo", listed(prs))];
+        read_all(&mut app, repo(vec![pull(1, "x"), pull(2, "y")]));
         app.pr_list.select(Some(2));
         assert_eq!(app.selected_pr_row(), Some(PrRow::Pr(0, 1)));
         // #3 appears above #2.
-        app.on_prs(read_of(repo(vec![
-            pull(3, "z"),
-            pull(1, "x"),
-            pull(2, "y"),
-        ])));
+        read_all(
+            &mut app,
+            repo(vec![pull(3, "z"), pull(1, "x"), pull(2, "y")]),
+        );
         assert_eq!(app.selected_pr_row(), Some(PrRow::Pr(0, 2)));
         assert_eq!(app.pr(0, 2).map(|p| p.number), Some(2));
     }
@@ -5580,20 +5728,20 @@ mod tests {
         let root = repo_with_worktrees(tmp.path(), &[]);
         let (mut app, rx) = git_app(&root);
         app.request_pr_read();
-        assert!(app.pr_reading && !app.pr_read_again);
+        assert!(app.pr_reading() && !app.pr_read_again);
         app.request_pr_read();
         app.request_pr_read();
-        assert!(app.pr_reading && app.pr_read_again, "one at a time");
+        assert!(app.pr_reading() && app.pr_read_again, "one at a time");
         // The first lands: the queued one starts, once.
         let first = next_prs(&rx);
         app.on_prs(first);
         assert!(
-            app.pr_reading && !app.pr_read_again,
+            app.pr_reading() && !app.pr_read_again,
             "the queued read started"
         );
         let second = next_prs(&rx);
         app.on_prs(second);
-        assert!(!app.pr_reading && !app.pr_read_again);
+        assert!(!app.pr_reading() && !app.pr_read_again);
     }
 
     #[test]
@@ -5602,12 +5750,13 @@ mod tests {
         let root = repo_with_worktrees(tmp.path(), &[]);
         let (mut app, rx) = git_app(&root);
         app.on_prs(PrsRead {
-            results: vec![(root.clone(), RepoPrs::Prs(vec![pull(1, "x")]))],
+            root: root.clone(),
+            result: listed(vec![pull(1, "x")]),
         });
         let rows = app.pr_rows.clone();
         assert_eq!(rows, [PrRow::Repo(0), PrRow::Pr(0, 0)]);
         app.request_pr_read();
-        assert!(app.pr_reading);
+        assert!(app.pr_reading());
         assert_eq!(app.pr_rows, rows, "nothing cleared while it runs");
         assert_eq!(app.pr(0, 0).map(|p| p.number), Some(1));
         // The result (no `origin` here) replaces them.
@@ -5623,22 +5772,32 @@ mod tests {
         let (mut app, rx) = git_app(&root);
         // On the Worktrees panel, `r` reads git only.
         app.on_key(key(KeyCode::Char('r')));
-        assert!(app.reloading && !app.pr_reading);
+        assert!(app.reloading && !app.pr_reading());
 
         app.on_key(key(KeyCode::Char('2')));
-        assert!(app.pr_reading, "showing the panel reads");
+        assert!(app.pr_reading(), "showing the panel reads");
         app.on_prs(next_prs(&rx));
-        assert!(!app.pr_reading);
+        assert!(!app.pr_reading());
 
         app.on_key(key(KeyCode::Char('r')));
-        assert!(app.pr_reading, "r on the panel reads");
-        app.on_prs(next_prs(&rx));
+        assert!(app.pr_reading(), "r on the panel reads");
+        // It says so until the PR/MR read is in, not when git's is.
+        assert_eq!(app.status.text, READING_PRS);
+        app.on_reload(load_all(vec![root.clone()]));
+        assert_eq!(app.status.text, READING_PRS);
+        while app.pr_reading() || app.reloading {
+            let ev = rx.recv_timeout(Duration::from_secs(10)).expect("no read");
+            app.handle(ev).unwrap();
+        }
+        assert_eq!(app.status.text, "PRs/MRs read");
 
         let other = TempDir::new("prs-start-other");
         let other_root = repo_with_worktrees(other.path(), &[]);
         app.add_repo(other_root.to_str().unwrap()).unwrap();
-        assert!(app.pr_reading, "a new repo is read, not left loading");
-        app.on_prs(next_prs(&rx));
+        assert!(app.pr_reading(), "a new repo is read, not left loading");
+        while app.pr_reading() {
+            app.on_prs(next_prs(&rx));
+        }
         assert_eq!(app.pr_rows, [PrRow::Repo(0), PrRow::Repo(1)]);
         assert_eq!(app.pr_note(1).as_deref(), Some("no GitHub/GitLab remote"));
     }
