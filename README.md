@@ -4,16 +4,16 @@ A small terminal UI (built for [Ghostty](https://ghostty.org) on macOS) for a
 worktree-based workflow with the [Claude Code](https://claude.com/claude-code) CLI.
 
 ```
-╭──╮╭ Worktrees ─────────╮┏ add-dark-mode +2 · Dark mode toggle ━━ ⠹ working ┓
-│▌≡││  my-app (3)        │┃ ✻ Adding a dark mode toggle…                     ┃
-│ ⇄││  ◉ main            │┃                                                  ┃
-│  ││▌ ⠹ add-dark-mo… +2 │┃   Edit src/settings.tsx                          ┃
-│  ││  ○ fix-login-redi… │┃                                                  ┃
-│  ││  api-server (1)    │┃ > _                                              ┃
-│  ││  ! main +1         │┃                                                  ┃
-│  ││                    │┃                                                  ┃
-╰──╯╰────────────────────╯┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
-                                                                  ⌥? help
+╭──╮╭ Worktrees ─────────╮┏ add-dark-mode +2 · Dark mode toggle ━━━━ ⠹ working ┓
+│▌≡││  my-app (3)        │┃ ✻ Adding a dark mode toggle…                       ┃
+│ ⇄││  ◉ main            │┃                                                    ┃
+│  ││▌ ⠹ add-dark-mo… +2 │┃   Edit src/settings.tsx                            ┃
+│  ││  ○ fix-login-redi… │┃                                                    ┃
+│  ││  api-server (1)    │┃ > _                                                ┃
+│  ││  ! main +1         │┃                                                    ┃
+│  ││                    │┃                                                    ┃
+╰──╯╰────────────────────╯┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+                                                                        ⌥? help
 ```
 
 - **Sidebar grouped by git repository**, listing every worktree of each repo.
@@ -30,13 +30,15 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   `gitlab`). They are read in the background when the panel is shown and on
   `r` there, never on a timer; the old list stays until the new one arrives.
   A repo that can't be read (the CLI missing or not logged in, a network
-  error, no call answered in 30 s, no GitHub/GitLab remote) says so in one
-  line under its header. The panel has no Claude pane: the right side shows
-  the selected PR/MR (title, number, state, author, branches, review, updated
-  time, URL and description) or, on a repository header, its count, its
-  failure line or its note; the keys that act on a worktree or its Claude do
-  nothing there. The rail takes 4
-  columns (a terminal under 23 columns wide).
+  error, `gh` or `glab` not answering within 30 s, no GitHub/GitLab remote)
+  says so in one line under its header. The panel has no Claude pane: the
+  right side shows the selected PR/MR (title, number, state, author,
+  branches, review, updated time, URL and description) or, on a repository
+  header, its count, its failure line or its note; `Enter` opens the selected
+  PR/MR in the browser, and the keys that act on a worktree or its Claude do
+  nothing there. The rail takes 4 columns from the right side, and is left
+  out when that would leave the right side under 3 columns (a terminal under
+  23 columns wide).
 - **New worktree from a prompt** (`n`, or `⌥N` from anywhere, even while
   typing to Claude): type what you want Claude to do. A short kebab-case name is generated from the prompt (via `claude -p --model haiku`,
   with a local fallback), a branch + worktree of that name is created off the
@@ -105,7 +107,7 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 | `j`/`k`, ↑/↓           | move; the right side follows (Claude session, or details) |
 | `J`/`K`, `Tab`/`S-Tab` | next / previous repository                               |
 | `g`/`G`, Home/End      | first / last row                                         |
-| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter` and → open the selected PR/MR in the browser (macOS `open`) |
+| `Enter`, `l`, →        | running session: focus it · exited: restart it · none: start Claude in the pane (or a Ghostty window, see `w`). On the PRs/MRs panel, `Enter` and → open the selected PR/MR in the browser (macOS `open`; if it fails, the status bar says why) |
 | `Ctrl-\`               | focus the Claude pane (if the selection has a session)   |
 | `n`                    | new worktree from a prompt (in the selected repo); its Claude always starts in the pane (also in window mode), and takes focus unless you've moved on meanwhile or have a popup open when it's ready |
 | `o`                    | open Claude in a new Ghostty window                      |
@@ -121,9 +123,10 @@ Tracked repos are remembered in `~/.config/meat-proxy/repos`.
 On the PRs/MRs panel only the keys that mean something for its list act:
 `j`/`k`, `J`/`K`, `g`/`G`, the arrows, `Tab`/`S-Tab`, `Home`/`End`, `1`/`2`,
 `r` (PRs/MRs and git are re-read), `a`, `?`, `q` and `Enter`/`→` (open the
-PR/MR in the browser), and a `⌥` chord pressed there acts as its plain key. `w`, `n`, `d`, `x`, `o`, `h`, `l`, the focus key
-and the scrolling keys do nothing, as they would act on a worktree or on the
-Claude session the panel hides.
+PR/MR in the browser), and a `⌥` chord pressed there acts as its plain key.
+`w`, `n`, `d`, `x`, `o`, `h`, `l`, the focus key and the scrolling keys do
+nothing, as they would act on a worktree or on the Claude session the panel
+hides.
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
 quit) name their keys on the popup's bottom border: `y` (or `f`, to discard

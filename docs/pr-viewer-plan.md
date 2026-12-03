@@ -4,8 +4,8 @@ A narrow icon rail sits left of the sidebar and switches the sidebar between
 the existing Worktrees panel and a new PRs/MRs panel. The PRs/MRs panel lists
 the open GitHub pull requests (read with `gh`) and GitLab merge requests (read
 with `glab`) of every tracked repository, and the right side shows the
-selected one's details. This file says how the code will work; sections are
-cited by name.
+selected one's details. This file says how the code works; sections are cited by
+name.
 
 ## Scope
 
@@ -23,8 +23,8 @@ cited by name.
 |---|---|
 | `src/forge.rs` (new) | The forge type, the PR/MR type, the per-repo result, the reader that runs `gh`/`glab`, JSON parsing, error lines |
 | `src/git.rs` | `remote_url` and the one-line cleaner, both `pub` (see Shared git helpers) |
-| `src/event.rs` | One new `AppEvent` variant carrying a read's result |
-| `src/app.rs` | Panel state, keys, clicks, read/queue/stale rule, browser open |
+| `src/event.rs` | Two new `AppEvent` variants: a read's result, and the browser opener's exit |
+| `src/app.rs` | Panel state, keys, clicks, read/queue rule, browser open |
 | `src/ui.rs` | `layout` with the rail, drawing the rail, the PRs/MRs panel and the details |
 | `src/main.rs` | Sets the rail rect each frame, the `--help` text |
 
@@ -138,24 +138,27 @@ a real repository in a temp dir.
   the panel is shown requests a read too, so its header does not stay loading.
 - Adding a repository (`a`) while the panel is shown selects its header there,
   as it selects its row in the Worktrees list.
-- The selection stays on the same repo header or PR/MR when a read changes
-  the rows, found again by repo path and number.
+- The selection stays on the same repo header or PR/MR when a read or a
+  repo-list change (untracking a repository) changes the rows, found again by
+  repo path and number. A change that moves or removes repos takes the
+  selection before the repos change.
 - A repo added or removed while a read runs: results are matched by repo path
   and a path no longer tracked is ignored.
 
-### Reads: one at a time, newest wins
+### Reads: one at a time
 
-Same shape as git reloads (`request_reload`, `apply_loaded`):
+Same shape as git reloads (`request_reload`):
 
 - A read happens when the PRs/MRs panel is shown and on `r` while it is shown;
   never on a timer.
 - A read runs on a background thread, one repository after the other, and the
-  result goes back as the new `AppEvent` variant, carrying the start time and
-  the results by path.
+  result goes back as the new `AppEvent` variant, carrying the results by
+  path.
 - At most one read runs. A request during one sets a flag that starts exactly
-  one more when the first finishes.
-- A result older than the newest applied is dropped, so a stale read never
-  overwrites a newer one. The old list stays shown until the new one arrives.
+  one more when the first finishes. One read at a time keeps results in start
+  order, so no start-time check is needed and a stale read never overwrites a
+  newer one.
+- The old list stays shown until the new one arrives.
 - The UI never waits on a read: the main loop only receives the event.
 
 ## Layout and the rail (`src/ui.rs`)
@@ -203,8 +206,10 @@ Claude Code, and the PRs/MRs panel has no pane.
 - `Focus::Pane` is valid only while a session is shown, and the PRs/MRs panel
   shows none. While it is shown `ensure_focus_valid` keeps focus on the
   sidebar, and `main.rs` leaves `pane_rect` unset, so no key and no click
-  reaches a session, nothing is drawn for one, and sessions keep their size
-  (a pane that is too small already leaves them at their last size).
+  reaches a session, nothing is drawn for one, and `pane_size` stays the last
+  one shown, so sessions keep their size. Only there is it kept: on the
+  Worktrees panel it follows `pane_rect` as before, so a pane that is too small
+  unsets it and a new session starts at 24x80.
 - A rail click while the pane has focus moves focus to the sidebar when it
   switches to PRs/MRs. Mouse input works with either focus today, so the rail
   click has to be handled before the click-to-pane rule.
@@ -226,6 +231,9 @@ Claude Code, and the PRs/MRs panel has no pane.
 - A row: a draft mark (`✎`) when it is a draft, `#number` (GitHub) or `!iid`
   (GitLab), the title (cut to fit), and a mark (`⎇`) when a local worktree of
   that repo is on the PR/MR's source branch. Author, review state and the rest are in the details.
+  The sign (`#` or `!`) is `Forge::sign`, which the details use too; the texts
+  under a header ("loading…", "no GitHub/GitLab remote", "no open PRs") are
+  `App::pr_note`'s, which the details use too.
   With no tracked repositories the panel says "No repositories / a add one" as
   the Worktrees panel does.
 - The right side shows, for a selected PR/MR: the title, then `number`
@@ -244,24 +252,28 @@ Claude Code, and the PRs/MRs panel has no pane.
 
 Enter on a PR/MR opens its URL with macOS `open`. The opener is a parameter
 (a path, held in `App`, set to `open` in the real app), so tests give it a fake
-script copied with `cp` and never launch a browser. A failure to start it is
-one status-bar line, as other failed launches are.
+script copied with `cp` and never launch a browser. The UI thread only
+`spawn`s it (stdin and stdout null, stderr piped); a thread waits on it and
+sends one `AppEvent::Opened` with the result. A failure to start it is one
+status-bar line, as other failed launches are; so is a non-zero exit: the
+opener's stderr cleaned with `git::one_line`, or "open exited with code N" when
+it said nothing, or "open was stopped by a signal" when it has no exit code, as
+the forge reader does.
 
 ## Docs and help
 
-Every key, the rail and the env vars move with the code into the README (the
+Every key, the rail and the env vars are in the README (the
 key tables, the mouse section, the env var table, the install notes that `gh`
 and `glab` are optional, and the ASCII screenshot), the in-app help (`KEYS`,
-`LEGEND`) and `--help`. The rail and key docs land with the rail step, the env
-vars with the reader step, Enter with the browser step.
+`LEGEND`) and `--help`.
 
 ## Tests
 
 - Parsing: canned JSON from `gh` and `glab` in `forge.rs` tests, including a
   draft, a null reviewer, an empty list and unreadable output.
-- Reader: fake `gh`/`glab` scripts written and copied with `cp` (a file this
-  process wrote may still be open in a forked child and fail with ETXTBSY) and
-  passed to `forge::read` as a path. Cases: success, non-zero exit with stderr,
+- Reader: fake `gh`/`glab` scripts made by `testutil::fake_script`, which
+  writes and copies them with `cp` (a file this process wrote may still be
+  open in a forked child and fail with ETXTBSY), and passed to `forge::read` as a path. Cases: success, non-zero exit with stderr,
   missing binary, a call past the deadline (a script that sleeps, with a short
   value for the reader's deadline parameter). No test sets an environment variable: it is
   `unsafe` in edition 2024 and races with parallel tests.
@@ -274,10 +286,12 @@ vars with the reader step, Enter with the browser step.
   feed it key events and the new `AppEvent`, covering the switch, the
   principle's keys (including that plain `PgUp` and the focus key reach no
   session), `1` bringing back the Worktrees panel with its selection
-  unchanged, a stale result dropped, a queued second read, an unknown path
+  unchanged, a queued second read, an unknown path
   ignored, focus leaving the pane on a rail click, Enter and `→` calling the
-  fake opener, Enter on a repo header running nothing, and a missing opener
-  giving one status line.
+  fake opener (the test waits for the opener's `AppEvent::Opened` after each
+  key), Enter on a repo header running nothing, a missing opener giving one
+  status line, a failing opener giving its stderr line or its exit code, and
+  untracking a repository keeping the PRs/MRs selection on the same PR/MR.
 - UI: `TestBackend` tests of the rail (shown at 23 columns and up, hidden
   below, active marker present in a monochrome render), the panel's header
   states and rows, and the details. `layout_widths` gains the rail columns.

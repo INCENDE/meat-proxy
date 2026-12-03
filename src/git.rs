@@ -307,7 +307,8 @@ fn held_by_a_ref(repo: &Path, commit: &str) -> bool {
     .map_or(true, |out| !out.trim().is_empty())
 }
 
-/// The URL of `origin`, or `None` when the repository has no such remote.
+/// The URL of `origin`, or `None` when there is no `origin` or git could
+/// not read it.
 pub fn remote_url(repo: &Path) -> Option<String> {
     let url = git(repo, &["remote", "get-url", "origin"]).ok()?;
     let url = url.trim();

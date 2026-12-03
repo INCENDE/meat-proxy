@@ -1,4 +1,5 @@
-//! Helpers for tests that need real git repositories on disk.
+//! Helpers for tests that need real git repositories on disk, or a fake
+//! program to run.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -30,6 +31,20 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// Put a `#!/bin/sh` script with `body` at `<dir>/<name>`, copied into
+/// place with `cp`: a file this process wrote may still be open in a forked
+/// child, and running it would fail with ETXTBSY.
+pub fn fake_script(dir: &Path, name: &str, body: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let src = dir.join(format!("{name}.src"));
+    std::fs::write(&src, format!("#!/bin/sh\n{body}\n")).unwrap();
+    std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let dest = dir.join(name);
+    let status = Command::new("cp").arg(&src).arg(&dest).status().unwrap();
+    assert!(status.success());
+    dest
 }
 
 /// Run git in `dir`, panicking on failure.

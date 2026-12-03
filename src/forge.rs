@@ -9,7 +9,9 @@ use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
 
-/// At most this many open PRs/MRs are listed per repository.
+/// At most this many open PRs/MRs are listed per repository. Both CLIs
+/// default to 30; 50 is a round number a little above that, chosen
+/// arbitrarily, to keep a busy repository's list from being cut short.
 const LIMIT: &str = "50";
 
 /// Which service hosts a repository, and so which CLI reads it.
@@ -29,6 +31,14 @@ impl Forge {
             Some(Forge::GitLab)
         } else {
             None
+        }
+    }
+
+    /// What precedes a PR/MR's number: `#12` on GitHub, `!7` on GitLab.
+    pub fn sign(self) -> char {
+        match self {
+            Forge::GitHub => '#',
+            Forge::GitLab => '!',
         }
     }
 
@@ -107,8 +117,8 @@ fn host_of(url: &str) -> Option<&str> {
 }
 
 /// Run `forge`'s list command with `binary` in `repo_root`, which the CLI
-/// resolves the project from, and parse its JSON. A call, with its output,
-/// still running after `deadline` is killed.
+/// resolves the project from, and parse its JSON. A call whose exit or
+/// output takes longer than `deadline` is killed and reported as timed out.
 pub fn read(repo_root: &Path, forge: Forge, binary: &Path, deadline: Duration) -> RepoPrs {
     let cli = forge.cli();
     let output = match run(repo_root, forge, binary, deadline) {
@@ -174,6 +184,8 @@ fn run(
                 let _ = child.wait();
                 return Err(format!("{cli} timed out"));
             }
+            // Short enough that a quick CLI is not held up; the value is
+            // arbitrary (`naming` polls at 100 ms for a call that is slower).
             Ok(None) => std::thread::sleep(Duration::from_millis(20)),
             Err(e) => {
                 let _ = child.kill();
@@ -210,6 +222,8 @@ fn failure_line(cli: &str, output: &Output) -> String {
 }
 
 /// Everything `pipe` yields, read on its own thread and sent once it ends.
+/// After a timeout the thread outlives the call if a process the call
+/// started still holds the pipe; it ends when that pipe closes.
 fn drain(pipe: Option<impl Read + Send + 'static>) -> Receiver<Vec<u8>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
@@ -322,7 +336,7 @@ impl GlabMr {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{TempDir, git, repo_with_worktrees};
+    use crate::testutil::{TempDir, fake_script, git, repo_with_worktrees};
     use std::path::PathBuf;
 
     const GH_JSON: &str = r#"[
@@ -441,27 +455,13 @@ mod tests {
         assert_eq!(Forge::of_host("bitbucket.org"), None);
     }
 
-    /// Put a `#!/bin/sh` script with `body` at `<dir>/<name>`, copied into
-    /// place with `cp`: a file this process wrote may still be open in a
-    /// forked child, and running it would fail with ETXTBSY.
-    fn fake(dir: &Path, name: &str, body: &str) -> PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let src = dir.join(format!("{name}.src"));
-        std::fs::write(&src, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let dest = dir.join(name);
-        let status = Command::new("cp").arg(&src).arg(&dest).status().unwrap();
-        assert!(status.success());
-        dest
-    }
-
     const LONG: Duration = Duration::from_secs(30);
 
     #[test]
     fn a_successful_call_gives_its_pull_requests() {
         let tmp = TempDir::new("forge-ok");
         // The fake checks it was asked for what the reader should ask.
-        let gh = fake(
+        let gh = fake_script(
             tmp.path(),
             "gh",
             &format!(
@@ -474,7 +474,7 @@ mod tests {
         assert_eq!(prs.len(), 2);
         assert_eq!(prs[0].number, 12);
 
-        let glab = fake(
+        let glab = fake_script(
             tmp.path(),
             "glab",
             &format!(
@@ -490,7 +490,7 @@ mod tests {
     #[test]
     fn the_call_runs_in_the_repository() {
         let tmp = TempDir::new("forge-cwd");
-        let gh = fake(tmp.path(), "gh", "pwd > \"$PWD/ran-here\"\necho '[]'");
+        let gh = fake_script(tmp.path(), "gh", "pwd > \"$PWD/ran-here\"\necho '[]'");
         let repo = tmp.path().join("work");
         std::fs::create_dir(&repo).unwrap();
         assert_eq!(read(&repo, Forge::GitHub, &gh, LONG), RepoPrs::Prs(vec![]));
@@ -500,7 +500,7 @@ mod tests {
     #[test]
     fn a_failing_call_gives_its_stderr_as_one_line() {
         let tmp = TempDir::new("forge-fail");
-        let gh = fake(
+        let gh = fake_script(
             tmp.path(),
             "gh",
             "printf 'To get started with GitHub CLI, please run:  gh auth login\\nOr set GH_TOKEN.\\n' >&2\nexit 4",
@@ -512,7 +512,7 @@ mod tests {
                     .into()
             )
         );
-        let glab = fake(tmp.path(), "glab", "exit 3");
+        let glab = fake_script(tmp.path(), "glab", "exit 3");
         assert_eq!(
             read(tmp.path(), Forge::GitLab, &glab, LONG),
             RepoPrs::Failed("glab exited with code 3 and said nothing more".into())
@@ -522,7 +522,7 @@ mod tests {
     #[test]
     fn unreadable_output_is_one_line() {
         let tmp = TempDir::new("forge-garbage");
-        let gh = fake(tmp.path(), "gh", "echo 'Showing 1 pull request'");
+        let gh = fake_script(tmp.path(), "gh", "echo 'Showing 1 pull request'");
         assert_eq!(
             read(tmp.path(), Forge::GitHub, &gh, LONG),
             RepoPrs::Failed("could not read gh output".into())
@@ -547,7 +547,7 @@ mod tests {
     fn a_call_past_its_deadline_is_killed() {
         let tmp = TempDir::new("forge-slow");
         // `exec`, so no child of the script keeps the pipe open after the kill.
-        let gh = fake(tmp.path(), "gh", "exec sleep 30");
+        let gh = fake_script(tmp.path(), "gh", "exec sleep 30");
         let start = Instant::now();
         assert_eq!(
             read(tmp.path(), Forge::GitHub, &gh, Duration::from_millis(200)),
@@ -560,7 +560,7 @@ mod tests {
     fn a_large_output_does_not_stall_the_call() {
         let tmp = TempDir::new("forge-big");
         // Far more than a pipe holds, then a valid list.
-        let gh = fake(
+        let gh = fake_script(
             tmp.path(),
             "gh",
             "head -c 300000 /dev/zero | tr '\\0' ' '\necho '[]'",
@@ -585,14 +585,14 @@ mod tests {
     #[test]
     fn read_repo_picks_the_cli_by_the_origin_host() {
         let tmp = TempDir::new("forge-pick");
-        let gh = fake(tmp.path(), "gh", "echo '[]'");
-        let glab = fake(
+        let gh = fake_script(tmp.path(), "gh", "echo '[]'");
+        let glab = fake_script(
             tmp.path(),
             "glab",
             &format!("cat <<'EOF'\n{GLAB_JSON}\nEOF"),
         );
         // Would fail if run.
-        let never = fake(tmp.path(), "never", "echo ran >&2\nexit 1");
+        let never = fake_script(tmp.path(), "never", "echo ran >&2\nexit 1");
 
         let github = repo_with_origin(tmp.path(), "a", Some("https://github.com/o/r.git"));
         assert_eq!(read_repo(&github, &gh, &never, LONG), RepoPrs::Prs(vec![]));
@@ -613,7 +613,7 @@ mod tests {
     fn read_repo_of_a_plain_repository_has_no_forge() {
         let tmp = TempDir::new("forge-plain");
         let root = repo_with_worktrees(tmp.path(), &[]);
-        let never = fake(tmp.path(), "never", "exit 1");
+        let never = fake_script(tmp.path(), "never", "exit 1");
         assert_eq!(read_repo(&root, &never, &never, LONG), RepoPrs::NoForge);
     }
 }

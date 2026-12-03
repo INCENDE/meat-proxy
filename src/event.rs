@@ -1,6 +1,6 @@
 //! Events for the main loop, from the terminal input thread, the PTY
 //! sessions' threads, the hook socket and background work (git reloads and
-//! removals, PR/MR reads).
+//! removals, PR/MR reads, the browser opener's exit).
 
 use crate::app::{Loaded, PrsRead};
 use crate::pane::PtyEvent;
@@ -21,6 +21,8 @@ pub enum AppEvent {
         path: PathBuf,
         result: anyhow::Result<()>,
     },
+    /// The browser opener exited; the line it failed with, if it did.
+    Opened(Option<String>),
     /// Reading the terminal failed; the input thread has stopped.
     InputError(String),
 }

@@ -1,8 +1,8 @@
 //! Rendering.
 
-use crate::app::{App, Focus, Mode, Panel, PrRow, Row, count};
+use crate::app::{App, Focus, Mode, Panel, PrRow, Row, count, repo_note};
 use crate::config::tilde;
-use crate::forge::{Forge, PullRequest, RepoPrs};
+use crate::forge::{PullRequest, RepoPrs};
 use crate::input::TextInput;
 use crate::pane::{Activity, Outcome, PaneSession, State};
 use ratatui::Frame;
@@ -34,9 +34,13 @@ fn spinner(app: &App) -> &'static str {
 /// border.
 const RAIL_WIDTH: u16 = 4;
 
-/// The panels' rail icons, top to bottom, in `Panel::ALL` order: one
-/// width-1 standard Unicode glyph each.
-const RAIL_ICONS: [&str; 2] = ["≡", "⇄"];
+/// A panel's rail icon: a width-1 standard Unicode glyph.
+fn rail_icon(panel: Panel) -> &'static str {
+    match panel {
+        Panel::Worktrees => "≡",
+        Panel::Prs => "⇄",
+    }
+}
 
 /// The screen's regions. The sidebar is always there; the right side
 /// whenever there's room for a border and a cell, and the rail whenever
@@ -718,8 +722,8 @@ fn draw_rail(f: &mut Frame, active: Panel, area: Rect) {
     f.render_widget(block, area);
     let lines: Vec<Line> = Panel::ALL
         .iter()
-        .zip(RAIL_ICONS)
-        .map(|(&panel, icon)| {
+        .map(|&panel| {
+            let icon = rail_icon(panel);
             if panel == active {
                 Line::from(vec![
                     Span::styled(SELECTED, Style::new().bold()),
@@ -805,11 +809,7 @@ const LOCAL: &str = "⎇";
 /// same width, so numbers line up), `#number` (GitHub) or `!iid` (GitLab),
 /// the title, and the local mark.
 fn pr_item(pr: &PullRequest, local: bool, room: usize) -> ListItem<'static> {
-    let sign = match pr.forge {
-        Forge::GitHub => '#',
-        Forge::GitLab => '!',
-    };
-    let number = format!("{sign}{} ", pr.number);
+    let number = format!("{}{} ", pr.forge.sign(), pr.number);
     let mark = if local {
         format!(" {LOCAL}")
     } else {
@@ -1263,14 +1263,14 @@ fn draw_pr_details(f: &mut Frame, app: &App, area: Rect) {
                     room.saturating_sub(LABEL),
                 )),
             ]));
-            match app.prs.get(&repo.root) {
-                None => lines.push(Line::from("loading…".dim())),
+            let result = app.prs.get(&repo.root);
+            match result {
                 Some(RepoPrs::Prs(prs)) => lines.push(Line::from(vec![
                     label("open"),
                     Span::raw(prs.len().to_string()),
                 ])),
-                Some(RepoPrs::NoForge) => {
-                    lines.push(Line::from("no GitHub/GitLab remote".dim()));
+                None | Some(RepoPrs::NoForge) => {
+                    lines.extend(repo_note(result).map(|note| Line::from(note.dim())));
                 }
                 Some(RepoPrs::Failed(line)) => {
                     lines.push(Line::default());
@@ -1281,14 +1281,11 @@ fn draw_pr_details(f: &mut Frame, app: &App, area: Rect) {
         }
         Some(PrRow::Pr(r, p)) => {
             let Some(pr) = app.pr(r, p) else {
+                render_details(f, block, area, lines, hints);
                 return;
             };
             lines.push(Line::from(pr.title.clone().bold().fg(ACCENT)));
             lines.push(Line::default());
-            let sign = match pr.forge {
-                Forge::GitHub => '#',
-                Forge::GitLab => '!',
-            };
             let state = if pr.draft {
                 format!("{}, draft", pr.state)
             } else {
@@ -1297,7 +1294,7 @@ fn draw_pr_details(f: &mut Frame, app: &App, area: Rect) {
             let mut field = |name, value: String| {
                 lines.push(Line::from(vec![label(name), Span::raw(value)]));
             };
-            field("number", format!("{sign}{}", pr.number));
+            field("number", format!("{}{}", pr.forge.sign(), pr.number));
             field("state", state);
             field("author", pr.author.clone());
             field("branch", format!("{} → {}", pr.source, pr.target));
@@ -1677,6 +1674,7 @@ fn draw_input(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::forge::Forge;
 
     #[test]
     fn ellipsizes() {
@@ -1763,7 +1761,7 @@ mod tests {
         assert_eq!(rail(&mut app, 100), ["╭──╮", "│▌≡│", "│ ⇄│", "│  │"]);
         assert_eq!(rail(&mut app, 23), ["╭──╮", "│▌≡│", "│ ⇄│", "│  │"]);
         // Both icons are one cell wide, so each row is as wide as the rail.
-        assert!(RAIL_ICONS.iter().all(|i| i.width() == 1));
+        assert!(Panel::ALL.iter().all(|&p| rail_icon(p).width() == 1));
 
         app.panel = Panel::Prs;
         assert_eq!(rail(&mut app, 100), ["╭──╮", "│ ≡│", "│▌⇄│", "│  │"]);
@@ -1994,8 +1992,7 @@ mod tests {
         assert!(shown.starts_with(&format!("✗ {line}")), "{lines:?}");
     }
 
-    /// Coverage: the header's details already began with the repository name
-    /// before the details step.
+    /// The header's details begin with the repository name.
     #[test]
     fn a_header_names_its_repository_on_the_right() {
         let mut app = app_with_session(b"");
