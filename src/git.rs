@@ -182,7 +182,12 @@ pub fn one_line(stderr: &str) -> String {
 
 /// `text` without terminal escape sequences (a hook's colours) or other
 /// control characters; tabs become spaces and a line redrawn after a
-/// carriage return (a progress line) keeps only its last drawing.
+/// carriage return (a progress line) keeps only its last drawing. Bidi
+/// controls go too, as a terminal that honours them would reorder the
+/// rest of the row, and so does the emoji selector U+FE0F (`♻️` becomes
+/// `♻`): with it ratatui counts the emoji 2 cells wide but redraws the
+/// cell after it as well, which a terminal that draws it 2 wide then puts
+/// one cell too far right, shifting the rest of the row.
 pub fn plain(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -216,6 +221,12 @@ pub fn plain(text: &str) -> String {
             }
             '\r' => redraw = true,
             c if c.is_control() && c != '\t' => {}
+            '\u{FE0F}'
+            | '\u{061C}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}' => {}
             c => {
                 if std::mem::take(&mut redraw) {
                     out.truncate(out.rfind('\n').map_or(0, |i| i + 1));
@@ -517,6 +528,14 @@ mod tests {
         assert_eq!(plain("lockfile\r\r\n"), "lockfile\n");
         assert_eq!(plain("lockfile\r\x1b[0m\n"), "lockfile\n");
         assert_eq!(plain("10%\r\x1b[K100%\n"), "100%\n");
+        // Bidi controls and the emoji selector go; the text selector
+        // (U+FE0E) and joiners stay.
+        assert_eq!(
+            plain(
+                "a\u{202E}RLO\u{202C} \u{2067}x\u{2069}\u{200F} ♻\u{FE0F} ✔\u{FE0E} 👨\u{200D}👧"
+            ),
+            "aRLO x ♻ ✔\u{FE0E} 👨\u{200D}👧"
+        );
     }
     use crate::testutil::{TempDir, repo_with_worktrees};
     use std::time::{Duration, SystemTime};

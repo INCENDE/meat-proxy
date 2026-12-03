@@ -28,7 +28,10 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   shows `✎` for a draft, `#number` (GitHub) or `!iid` (GitLab), the title
   (without the forge's `Draft:`-style prefix, which `✎` already says), and `⎇`
   when a worktree is on its branch (never for a PR from a fork, whose branch
-  only shares a name). The panel has no Claude pane, so its sidebar is wider:
+  only shares a name). Text from the forge is shown as plain text: escape
+  sequences, bidi controls and the emoji selector U+FE0F (so `♻️` shows as the
+  one-cell `♻`, which keeps every terminal's columns in step) are dropped, and
+  a title's tabs and line breaks become spaces. The panel has no Claude pane, so its sidebar is wider:
   two fifths of the terminal, up to 60 columns. The
   forge is picked by the host of the repo's `origin` (a host naming `github` or
   `gitlab`; GitHub Enterprise or GitLab hosts without those words show the
@@ -37,37 +40,41 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   one holds back no other; a first read shows a spinner and `loading…` under
   the header, a later one keeps the old list until the new one arrives, with
   a spinner after its header's count meanwhile, and after `r` the status bar
-  says `Reading PRs/MRs…` until all are in (a second `r` meanwhile included),
-  then `PRs/MRs read`, with `· 1 failed` when some couldn't be read. A
+  says `Reading PRs/MRs…` until all are in (a second `r` meanwhile included,
+  and back once a message shown meanwhile fades), then `PRs/MRs read`, with
+  `· 1 failed` when some couldn't be read. A
   selected PR/MR that is no longer open gives the selection to the one now in
   its place in the same repository, or to its header.
   A repo that can't be read (the CLI missing or not logged in, a network
   error, `gh` or `glab` not answering within 30 s, no GitHub/GitLab remote)
-  says so in one line under its header, without the CLI's own `ERROR` or `X`
-  mark (with several remotes, `gh` and `glab` pick the project themselves; if
+  says so in one line under its header, marked `✗`, without the CLI's own
+  `ERROR` or `X` mark (with several remotes, `gh` and `glab` pick the project themselves; if
   `gh` asks for `gh repo set-default`, its words are the line). The right
   side shows the selected PR/MR (title, number, state (`open` or `draft`),
   author, branches (a fork's as `owner:branch` on GitHub, `branch (fork)` on
   GitLab), GitHub's review decision or GitLab's merge status in plain words
   (`approved`, `CI must pass`, `unresolved threads`...), when it was updated
   (`3 h ago`, then the local time), URL (cut in the middle when long, so its
-  end shows) and description) or, on a repository header, its count, its
-  failure line or the note the list has under it; on narrow details (where
-  a value would get under 16 columns beside its label) a field's value goes
-  under its label. `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
+  end shows) and description) or, on a repository header, its name (wrapped
+  when long, as a title is), its count, its failure line or the note the list
+  has under it. A field's value too long for its line goes under its label on
+  narrow details (where it would get under 16 columns beside the label), and
+  is cut beside it on wider ones; `updated` leaves out the local time rather
+  than cut it. `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
   wheel scroll it, and dim lines at its top and bottom say how many lines are
   above and below; a page down starts with the line the bottom one covered.
   Another PR/MR's details start at their top, as do the scrolled one's when
   you come back to it. The wheel over the list moves the selection 3 rows at
   a time, stopping at either end. A jump to a repository's header (`2`,
-  `J`/`K`, `g`/`G`, adding the repository, a read) scrolls the list so that
-  as many of its PRs/MRs as fit show under it. The status bar names `1
+  `J`/`K`, `g`/`G`, adding the repository, a read), or a resize while it is
+  selected, scrolls the list so that as many of its PRs/MRs as fit show under
+  it. The status bar names `1
   Worktrees`, the way back, beside `? help` (a long message takes its room
   first).
   On a short screen the key hints under it make way for the details (they are
   in `?`). `Enter` (or `→`) opens the selected PR/MR in the browser (on a
   header it says to select a PR/MR), and the keys that act on a worktree or its Claude do nothing
-  there (`n`, `w`, `d`, `x` and `o` say to press `1`). The rail takes 4 columns
+  there (`n`, `w`, `d`, `x` and `o` say they are Worktrees keys: press `1`). The rail takes 4 columns
   from the right side, and is left out when that would leave the right side
   under 3 columns (a terminal under 23 columns wide). On the PRs/MRs panel,
   details under 16 columns are left out and the sidebar takes their columns;

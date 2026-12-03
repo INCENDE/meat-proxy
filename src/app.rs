@@ -341,11 +341,12 @@ const NO_REPOS: &str = "Add a repository first: press a";
 
 /// What a Worktrees key says on the PRs/MRs panel, after the key: gone
 /// once the Worktrees panel is shown.
-const PRESS_1: &str = "acts on the Worktrees panel: press 1";
+const PRESS_1: &str = "is a Worktrees key: press 1";
 
 /// The status while `r` on the PRs/MRs panel reads them, kept up for as
-/// long as they're read, a round asked for meanwhile included; "PRs/MRs
-/// read" replaces it when the last repository is in.
+/// long as they're read, a round asked for meanwhile included, and back
+/// once a message shown meanwhile fades; "PRs/MRs read" replaces it when
+/// the last repository is in.
 const READING_PRS: &str = "Reading PRs/MRs…";
 
 /// How long a message that isn't an error stays on the status line, so
@@ -463,7 +464,8 @@ pub struct App {
     /// Where the pane's terminal is on screen when it has room, for the
     /// mouse; set by main before each draw.
     pub pane_rect: Option<Rect>,
-    /// Where the sidebar is on screen, for clicks; set by main.
+    /// Where the sidebar is on screen, for clicks; set by main
+    /// (`set_sidebar_rect`).
     pub sidebar_rect: Option<Rect>,
     /// Where the rail is on screen when it has room, for clicks; set by
     /// main. The rail never takes keyboard focus.
@@ -540,6 +542,10 @@ pub struct App {
     pr_read_again: bool,
     /// How many of the running round's repositories failed to be read.
     pr_failed: usize,
+    /// `r` on the PRs/MRs panel asked for the running round (or the one
+    /// asked for meanwhile): the status says `READING_PRS` until it's in,
+    /// then that they're read.
+    pr_announced: bool,
     /// What Enter on a PR/MR runs with its URL: `open`, a fake in tests.
     opener: PathBuf,
     /// The `gh` and `glab` that read PRs/MRs (`MEAT_PROXY_GH`,
@@ -649,6 +655,7 @@ impl App {
             loaded_at: Some(Instant::now()),
             pr_pending: HashSet::new(),
             pr_failed: 0,
+            pr_announced: false,
             pr_read_again: false,
             opener: "open".into(),
             gh: binary("MEAT_PROXY_GH", "gh"),
@@ -895,7 +902,10 @@ impl App {
         }
         if std::mem::take(&mut self.pr_read_again) {
             self.request_pr_read();
-        } else if self.status.text == READING_PRS {
+        } else if std::mem::take(&mut self.pr_announced)
+            // An error stays until it is dealt with.
+            && !(self.status.is_error && !self.status.text.is_empty())
+        {
             self.info(match self.pr_failed {
                 0 => "PRs/MRs read".to_string(),
                 n => format!("PRs/MRs read · {n} failed"),
@@ -903,11 +913,17 @@ impl App {
         }
     }
 
-    /// Whether the status line shows its message at `now`: as long as
-    /// `Status::shown` says, and `READING_PRS` for as long as they're read.
-    pub fn status_shown(&self, now: Instant) -> bool {
-        self.status.shown(now)
-            || (self.status.text == READING_PRS && !self.status.is_error && self.pr_reading())
+    /// The status line's message at `now`, and whether it is an error:
+    /// the status for as long as `Status::shown` says, else `READING_PRS`
+    /// while a read `r` asked for runs.
+    pub fn shown_status(&self, now: Instant) -> Option<(&str, bool)> {
+        if self.status.shown(now) {
+            Some((&self.status.text, self.status.is_error))
+        } else if self.pr_announced && self.pr_reading() {
+            Some((READING_PRS, false))
+        } else {
+            None
+        }
     }
 
     /// Re-read the repos from git on a background thread; the result
@@ -1488,10 +1504,22 @@ impl App {
         self.pr_list.select(Some(at));
     }
 
+    /// Set where the sidebar is on screen, before a frame. When its height
+    /// changes (a resize), a selected header's rows are brought into view
+    /// again, as after a jump to it.
+    pub fn set_sidebar_rect(&mut self, rect: Rect) {
+        let resized = self.sidebar_rect.is_some_and(|r| r.height != rect.height);
+        self.sidebar_rect = Some(rect);
+        if resized {
+            self.reveal_pr_header();
+        }
+    }
+
     /// Scroll the PRs/MRs list so that a selected header shows as many of
     /// its rows (its PRs/MRs or its note) under it as fit, after a jump to
-    /// it: `2`, `J`/`K`, `g`/`G`, an added repo, a read. Moving row by row
-    /// (or with the wheel) scrolls only as far as the selection.
+    /// it: `2`, `J`/`K`, `g`/`G`, an added repo, a read, a resize. Moving
+    /// row by row (or with the wheel) scrolls only as far as the
+    /// selection.
     fn reveal_pr_header(&mut self) {
         let Some(i) = self.pr_list.selected().filter(|_| self.panel == Panel::Prs) else {
             return;
@@ -3187,6 +3215,7 @@ impl App {
                     self.info(if prs { READING_PRS } else { "Refreshing…" });
                     self.request_reload();
                     if prs {
+                        self.pr_announced = true;
                         self.request_pr_read();
                     }
                 }
@@ -4959,10 +4988,7 @@ mod tests {
         let (mut app, _rx) = prs_app();
         for c in ['n', 'w', 'd', 'x', 'o'] {
             app.on_key(key(KeyCode::Char(c)));
-            assert_eq!(
-                app.status.text,
-                format!("{c} acts on the Worktrees panel: press 1")
-            );
+            assert_eq!(app.status.text, format!("{c} is a Worktrees key: press 1"));
             assert!(matches!(app.mode, Mode::Normal), "{c}");
         }
     }
@@ -5275,7 +5301,7 @@ mod tests {
     fn the_press_1_hint_goes_once_the_worktrees_panel_shows() {
         let (mut app, _rx) = prs_app();
         app.on_key(key(KeyCode::Char('n')));
-        assert_eq!(app.status.text, "n acts on the Worktrees panel: press 1");
+        assert_eq!(app.status.text, "n is a Worktrees key: press 1");
         app.on_key(key(KeyCode::Char('1')));
         assert_eq!(app.status.text, "");
         // Another message stays.
@@ -5330,6 +5356,38 @@ mod tests {
         read_all(&mut app, vec![("/nonexistent/third", many(4))]);
         assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(2)));
         assert_eq!(shown(&app), 10..16);
+    }
+
+    #[test]
+    fn a_resize_brings_a_selected_headers_prs_into_view() {
+        let (mut app, _rx) = prs_app();
+        let side = |h| ratatui::layout::Rect::new(4, 0, 30, h);
+        app.set_sidebar_rect(side(20));
+        let many = |n: u64| listed((1..=n).map(|i| pull(i, "x")).collect());
+        read_all(
+            &mut app,
+            vec![
+                ("/nonexistent/repo", many(8)),
+                ("/nonexistent/other", RepoPrs::NoForge),
+                ("/nonexistent/third", many(3)),
+            ],
+        );
+        // Rows as in `a_jump_to_a_header_brings_its_prs_into_view`; all
+        // 15 show, `third` (row 11) selected.
+        app.pr_list.select(Some(11));
+        *app.pr_list.offset_mut() = 0;
+        // The same height again changes nothing.
+        app.set_sidebar_rect(side(20));
+        assert_eq!(app.pr_list.offset(), 0);
+        // Six rows show now: `third` and its three PRs among them, not
+        // `third` alone on the last row.
+        app.set_sidebar_rect(side(8));
+        assert_eq!(app.pr_list.offset(), 9);
+        // A PR selected is left to the list, which keeps it in view.
+        app.pr_list.select(Some(1));
+        app.set_sidebar_rect(side(20));
+        app.set_sidebar_rect(side(5));
+        assert_eq!(app.pr_list.offset(), 9);
     }
 
     #[test]
@@ -6111,7 +6169,11 @@ mod tests {
         app.events = mpsc::channel().0;
         app.on_key(key(KeyCode::Char('r')));
         let late = Instant::now() + STATUS_FOR * 5;
-        assert!(app.status_shown(late), "up past the status lifetime");
+        assert_eq!(
+            app.shown_status(late),
+            Some((READING_PRS, false)),
+            "up past the status lifetime"
+        );
         // A second `r` meanwhile queues a round, announced the same way.
         app.on_key(key(KeyCode::Char('r')));
         let roots: Vec<PathBuf> = app.repos.iter().map(|r| r.root.clone()).collect();
@@ -6128,13 +6190,48 @@ mod tests {
         }
         assert!(app.pr_reading(), "the queued round runs");
         assert_eq!(app.status.text, READING_PRS);
-        assert!(app.status_shown(late));
+        assert_eq!(app.shown_status(late), Some((READING_PRS, false)));
         for (i, root) in roots.iter().enumerate() {
             app.on_prs(read(root, i == 0));
         }
         assert!(!app.pr_reading());
         assert_eq!(app.status.text, "PRs/MRs read · 1 failed");
-        assert!(!app.status_shown(late), "which fades as ever");
+        assert_eq!(app.shown_status(late), None, "which fades as ever");
+    }
+
+    #[test]
+    fn a_hint_during_a_read_gives_way_to_it_and_the_read_still_says_it_is_in() {
+        let (mut app, _rx) = prs_app();
+        app.reload = true;
+        app.events = mpsc::channel().0;
+        app.on_key(key(KeyCode::Char('r')));
+        app.on_key(key(KeyCode::Char('n')));
+        let hint = format!("n {PRESS_1}");
+        let now = Instant::now();
+        assert_eq!(app.shown_status(now), Some((hint.as_str(), false)));
+        // Once the hint fades, the read is what the bar says again.
+        let late = now + STATUS_FOR * 2;
+        assert_eq!(app.shown_status(late), Some((READING_PRS, false)));
+        let roots: Vec<PathBuf> = app.repos.iter().map(|r| r.root.clone()).collect();
+        for root in roots {
+            app.on_prs(PrsRead {
+                root,
+                result: RepoPrs::NoForge,
+            });
+        }
+        assert_eq!(app.status.text, "PRs/MRs read");
+        // A read nobody asked for with `r` (showing the panel) says nothing.
+        app.info("");
+        app.request_pr_read();
+        assert_eq!(app.shown_status(late), None);
+        let roots: Vec<PathBuf> = app.repos.iter().map(|r| r.root.clone()).collect();
+        for root in roots {
+            app.on_prs(PrsRead {
+                root,
+                result: RepoPrs::NoForge,
+            });
+        }
+        assert_eq!(app.status.text, "");
     }
 
     #[test]

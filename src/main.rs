@@ -192,7 +192,7 @@ fn run(terminal: &mut Term, app: &mut App) -> Result<()> {
             .filter(ui::fits)
             .filter(|_| app.panel == Panel::Worktrees);
         let areas = ui::layout(area, app.panel);
-        app.sidebar_rect = Some(areas.sidebar);
+        app.set_sidebar_rect(areas.sidebar);
         app.rail_rect = areas.rail;
         app.details_rect = areas.right.filter(|_| app.panel == Panel::Prs);
         if app.panel == Panel::Worktrees {

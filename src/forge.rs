@@ -83,10 +83,13 @@ impl Forge {
 pub struct PullRequest {
     /// GitHub's number, GitLab's iid.
     pub number: u64,
+    /// This and the other texts but `source` and `url` are one plain line
+    /// (`plain_line`), as drawn.
     pub title: String,
     pub draft: bool,
     pub author: String,
-    /// The source (head) branch.
+    /// The source (head) branch as the forge names it, to match a local
+    /// branch by; `source_shown` is the one drawn.
     pub source: String,
     /// Set when the source branch is in another repository (a fork): its
     /// owner on GitHub; empty on GitLab, whose list doesn't name it.
@@ -127,12 +130,13 @@ impl PullRequest {
     }
 
     /// Where the source branch is: `owner:branch` for a GitHub fork, as
-    /// GitHub writes it, `branch (fork)` for a GitLab one.
+    /// GitHub writes it, `branch (fork)` for a GitLab one; plain text.
     pub fn source_shown(&self) -> String {
+        let source = plain_line(&self.source);
         match self.fork.as_deref() {
-            None => self.source.clone(),
-            Some("") => format!("{} (fork)", self.source),
-            Some(owner) => format!("{owner}:{}", self.source),
+            None => source,
+            Some("") => format!("{source} (fork)"),
+            Some(owner) => format!("{owner}:{source}"),
         }
     }
 }
@@ -448,16 +452,19 @@ impl GhPr {
     fn into_pr(self) -> PullRequest {
         PullRequest {
             number: self.number,
-            title: self.title,
+            title: plain_line(&self.title),
             draft: self.is_draft,
-            author: self.author.map(|a| a.login).unwrap_or_default(),
+            author: plain_line(&self.author.map(|a| a.login).unwrap_or_default()),
             source: self.head_ref_name,
             fork: self.is_cross_repository.then(|| {
-                self.head_repository_owner
-                    .map(|o| o.login)
-                    .unwrap_or_default()
+                plain_line(
+                    &self
+                        .head_repository_owner
+                        .map(|o| o.login)
+                        .unwrap_or_default(),
+                )
             }),
-            target: self.base_ref_name,
+            target: plain_line(&self.base_ref_name),
             review: self.review_decision.as_deref().and_then(review_words),
             updated: self.updated_at,
             url: self.url,
@@ -494,12 +501,12 @@ impl GlabMr {
     fn into_pr(self) -> PullRequest {
         PullRequest {
             number: self.iid,
-            title: self.title,
+            title: plain_line(&self.title),
             draft: self.draft,
-            author: self.author.map(|a| a.username).unwrap_or_default(),
+            author: plain_line(&self.author.map(|a| a.username).unwrap_or_default()),
             source: self.source_branch,
             fork: (self.source_project_id != self.target_project_id).then(String::new),
-            target: self.target_branch,
+            target: plain_line(&self.target_branch),
             review: self.detailed_merge_status.as_deref().and_then(merge_words),
             updated: self.updated_at,
             url: self.web_url,
@@ -544,9 +551,19 @@ fn merge_words(status: &str) -> Option<String> {
 }
 
 /// A description as plain text: tabs as four spaces, so indented text
-/// keeps its indent, then escape sequences and control characters dropped.
+/// keeps its indent, then escape sequences and control characters dropped
+/// (`git::plain`).
 fn plain_text(text: &str) -> String {
     git::plain(&text.replace('\t', "    "))
+}
+
+/// A one-line field (a title, a login, a branch) as plain text: tabs and
+/// line breaks each one space, so words don't run together, then as
+/// `git::plain` cleans it. Every text the forge gives goes through this or
+/// `plain_text` on its way in, so nothing drawn holds what a terminal
+/// would draw otherwise than ratatui counts it.
+fn plain_line(text: &str) -> String {
+    git::plain(&text.replace(['\t', '\n', '\r'], " "))
 }
 
 #[cfg(test)]
@@ -671,6 +688,29 @@ mod tests {
         ] {
             assert_eq!(merge_words(status).as_deref(), words, "{status}");
         }
+    }
+
+    #[test]
+    fn forge_text_is_plain_text_as_drawn() {
+        // A tab, a line break, bidi controls, an escape and the emoji
+        // selector in each text a forge gives; a fork to show the branch.
+        let odd = r#"Tab\there and\na\u202eRLO\u202c \u267b\ufe0f \u001b[31mred"#;
+        let json = format!(
+            r#"[{{"number":1,"title":"{odd}","author":{{"login":"{odd}"}},
+               "headRefName":"{odd}","isCrossRepository":true,
+               "headRepositoryOwner":{{"login":"{odd}"}},"baseRefName":"{odd}",
+               "updatedAt":"2026-12-02T14:43:59Z","url":"https://x/1","body":"{odd}"}}]"#
+        );
+        let pr = parse(Forge::GitHub, json.as_bytes()).unwrap().remove(0);
+        let line = "Tab here and aRLO ♻ red";
+        assert_eq!(pr.title, line);
+        assert_eq!(pr.author, line);
+        assert_eq!(pr.target, line);
+        assert_eq!(pr.source_shown(), format!("{line}:{line}"));
+        // The branch stays as named, to match a local one by.
+        assert!(pr.source.contains('\t'));
+        // A description keeps its lines and indents.
+        assert_eq!(pr.description, "Tab    here and\naRLO ♻ red");
     }
 
     #[test]

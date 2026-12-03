@@ -816,7 +816,8 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
             }
             PrRow::Note(r) => {
                 let result = app.prs.get(&app.repos[r].root);
-                let style = if matches!(result, Some(RepoPrs::Failed(_))) {
+                let failed = matches!(result, Some(RepoPrs::Failed(_)));
+                let style = if failed {
                     Style::new().red()
                 } else {
                     Style::new().dim()
@@ -831,8 +832,11 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                         Span::styled(ellipsize_end(&note, room), style),
                     ]))
                 } else {
+                    // A failure is marked as errors are everywhere, so it
+                    // doesn't rest on red.
+                    let mark = if failed { "✗ " } else { "" };
                     ListItem::new(Line::from(Span::styled(
-                        ellipsize_end(&format!("  {note}"), room),
+                        ellipsize_end(&format!("  {mark}{note}"), room),
                         style,
                     )))
                 }
@@ -1419,13 +1423,12 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
         None => {}
         Some(PrRow::Repo(r) | PrRow::Note(r)) => {
             let repo = &app.repos[r];
-            lines.push(Line::from(
-                ellipsize_end(&repo.name(), room).bold().fg(ACCENT),
-            ));
+            // Whole, wrapped as a PR/MR's title is.
+            lines.push(Line::from(repo.name().bold().fg(ACCENT)));
             lines.push(Line::default());
             lines.extend(field_lines(
                 "path",
-                &tilde(&repo.root),
+                &[tilde(&repo.root)],
                 room,
                 ellipsize_start,
             ));
@@ -1437,7 +1440,8 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
                     } else {
                         prs.len().to_string()
                     };
-                    if room.saturating_sub(LABEL) >= MIN_VALUE {
+                    let beside = room.saturating_sub(LABEL);
+                    if beside >= MIN_VALUE || open.width() <= beside {
                         lines.extend(hanging(vec![label("open")], &open, Style::new(), room));
                     } else {
                         lines.push(Line::from("open".dim()));
@@ -1496,20 +1500,23 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
 fn pr_lines(pr: &PullRequest, now: SystemTime, room: usize, lines: &mut Vec<Line<'static>>) {
     lines.push(Line::from(pr.shown_title().to_string().bold().fg(ACCENT)));
     lines.push(Line::default());
-    let mut field = |name, value: String| {
+    let mut field = |name, values: &[String]| {
         // A URL's end names the PR/MR: it is cut in the middle.
         let cut = if name == "url" {
             ellipsize_middle
         } else {
             ellipsize_end
         };
-        lines.extend(field_lines(name, &value, room, cut));
+        lines.extend(field_lines(name, values, room, cut));
     };
-    field("number", format!("{}{}", pr.forge.sign(), pr.number));
+    field("number", &[format!("{}{}", pr.forge.sign(), pr.number)]);
     // Only open ones are listed: a draft is the state worth telling.
-    field("state", if pr.draft { "draft" } else { "open" }.into());
-    field("author", pr.author.clone());
-    field("branch", format!("{} → {}", pr.source_shown(), pr.target));
+    field("state", &[if pr.draft { "draft" } else { "open" }.into()]);
+    field("author", std::slice::from_ref(&pr.author));
+    field(
+        "branch",
+        &[format!("{} → {}", pr.source_shown(), pr.target)],
+    );
     if let Some(review) = &pr.review {
         // GitHub's review decision; GitLab's merge status, which covers
         // more than reviews (CI, threads, conflicts).
@@ -1517,10 +1524,14 @@ fn pr_lines(pr: &PullRequest, now: SystemTime, room: usize, lines: &mut Vec<Line
             Forge::GitHub => "review",
             Forge::GitLab => "merge",
         };
-        field(name, review.clone());
+        field(name, std::slice::from_ref(review));
     }
-    field("updated", updated_text(&pr.updated, now));
-    field("url", pr.url.clone());
+    // Without its local time where that would be cut.
+    let updated = updated_text(&pr.updated, now);
+    let ago = updated.split_once(" (").map(|(ago, _)| ago.to_string());
+    let updated: Vec<String> = std::iter::once(updated).chain(ago).collect();
+    field("updated", &updated);
+    field("url", std::slice::from_ref(&pr.url));
     lines.push(Line::default());
     lines.push(Line::from("Description".bold()));
     if pr.description.trim().is_empty() {
@@ -1551,23 +1562,30 @@ const MIN_VALUE: usize = 16;
 const VALUE_INDENT: &str = "  ";
 
 /// A field of the PRs/MRs details within `room` columns: `name`'s label
-/// and `value`, kept to its line by `cut`. Where the label column would
-/// leave the value under `MIN_VALUE` columns, the value goes on a line of
-/// its own under the label.
+/// and the first of `values` (ways to say it, longest first) that fits
+/// whole beside it. Where none does, the last is cut by `cut` beside the
+/// label, or, where that would leave it under `MIN_VALUE` columns, goes on
+/// a line of its own under the label: the first that fits there, else the
+/// last cut.
 fn field_lines(
     name: &'static str,
-    value: &str,
+    values: &[String],
     room: usize,
     cut: fn(&str, usize) -> String,
 ) -> Vec<Line<'static>> {
+    let fitting = |room| values.iter().find(|v| v.width() <= room).cloned();
+    let last = values.last().map_or("", String::as_str);
     let beside = room.saturating_sub(LABEL);
-    if beside >= MIN_VALUE {
-        return vec![Line::from(vec![label(name), Span::raw(cut(value, beside))])];
+    if let Some(value) =
+        fitting(beside).or_else(|| (beside >= MIN_VALUE).then(|| cut(last, beside)))
+    {
+        return vec![Line::from(vec![label(name), Span::raw(value)])];
     }
     let under = room.saturating_sub(VALUE_INDENT.width());
+    let value = fitting(under).unwrap_or_else(|| cut(last, under));
     vec![
         Line::from(name.dim()),
-        Line::from(vec![Span::raw(VALUE_INDENT), Span::raw(cut(value, under))]),
+        Line::from(vec![Span::raw(VALUE_INDENT), Span::raw(value)]),
     ]
 }
 
@@ -1726,13 +1744,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         left.push_span(Span::styled(spinner(app), Style::new().fg(ACCENT)));
         left.push_span(format!(" {msg}… "));
     }
-    let status = &app.status;
-    let (text, style) = if !app.status_shown(Instant::now()) {
-        (String::new(), Style::new())
-    } else if status.is_error {
-        (format!("✗ {}", status.text), Style::new().red())
-    } else {
-        (status.text.clone(), Style::new())
+    let (text, style) = match app.shown_status(Instant::now()) {
+        None => (String::new(), Style::new()),
+        Some((text, true)) => (format!("✗ {text}"), Style::new().red()),
+        Some((text, false)) => (text.to_string(), Style::new()),
     };
     // After the busy spinner's own message, a separate one.
     let text = if app.busy.is_some() && !text.is_empty() {
@@ -1746,7 +1761,9 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     // Only offered where it opens help: popups and inputs take `?`
     // themselves. The PRs/MRs panel names its way back too, as nothing
     // else there names the rail's keys. They make way for messages that
-    // need the room, the way back first.
+    // need the room, the way back first. With no message the hints' own
+    // leading space is the margin.
+    let used = if left.width() > 1 { left.width() } else { 0 };
     let hint: &[(&str, &str)] = if app.focus == Focus::Pane {
         &[("⌥?", "help")]
     } else if app.panel == Panel::Prs {
@@ -1757,7 +1774,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
     let right = [hint, &hint[hint.len() - 1..]]
         .into_iter()
         .map(|hint| hint_line(hint, true))
-        .find(|right| left.width() + right.width() <= usize::from(area.width));
+        .find(|right| used + right.width() <= usize::from(area.width));
     f.render_widget(left, area);
     if let Some(right) = right
         && matches!(app.mode, Mode::Normal)
@@ -2153,10 +2170,13 @@ mod tests {
     use crate::app::Repo;
     use crate::git::Worktree;
     use crate::pane::PaneSession;
+    use crate::testutil::{TempDir, fake_script};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::buffer::Buffer;
     use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::path::PathBuf;
+    use std::time::Duration;
 
     fn rect(w: u16, h: u16) -> Rect {
         Rect::new(0, 0, w, h)
@@ -2368,6 +2388,108 @@ mod tests {
                 row.trim_end().to_string()
             })
             .collect()
+    }
+
+    /// What a terminal shows after it is sent the updates ratatui sends to
+    /// turn `prev` into `next`, as the crossterm backend sends them: a
+    /// cursor move only where an update isn't the cell right after the
+    /// last one, and each symbol moving the cursor by its width. One
+    /// string a row, cells under a wide symbol left out.
+    fn terminal_after(prev: &Buffer, next: &Buffer) -> Vec<String> {
+        let mut screen = prev.clone();
+        let (mut cursor, mut last) = ((0, 0), None);
+        for (x, y, cell) in prev.diff(next) {
+            if last != Some((x.wrapping_sub(1), y)) {
+                cursor = (x, y);
+            }
+            last = Some((x, y));
+            let width = cell.symbol().width().max(1) as u16;
+            if cursor.0 < screen.area.width {
+                screen[cursor] = cell.clone();
+                for k in 1..width {
+                    if let Some(c) = screen.cell_mut((cursor.0 + k, cursor.1)) {
+                        c.reset();
+                    }
+                }
+            }
+            cursor.0 += width;
+        }
+        shown_rows(&screen)
+    }
+
+    /// `buf`'s rows as a terminal draws them: cells under a wide symbol
+    /// left out.
+    fn shown_rows(buf: &Buffer) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| {
+                let (mut row, mut covered) = (String::new(), 0);
+                for x in 0..buf.area.width {
+                    if covered > 0 {
+                        covered -= 1;
+                        continue;
+                    }
+                    let symbol = buf[(x, y)].symbol();
+                    row.push_str(symbol);
+                    covered = symbol.width().saturating_sub(1);
+                }
+                row
+            })
+            .collect()
+    }
+
+    #[test]
+    fn emoji_titles_redraw_as_a_full_draw_shows_them() {
+        // Gitmoji titles, with the emoji selector U+FE0F, as `gh` gives
+        // them, read the way the app reads them.
+        let tmp = TempDir::new("ui-emoji");
+        let titles = [
+            "♻\u{fe0f} refactor the config loader",
+            "⚡\u{fe0f} speed up the parser ⚡\u{fe0f} speed up the parser",
+            "✏\u{fe0f} fix typos in README",
+            "🏷\u{fe0f} add types",
+            "plain title here",
+        ];
+        let json = titles
+            .iter()
+            .enumerate()
+            .map(|(i, t)| {
+                format!(
+                    r#"{{"number":{},"title":"{t}","author":{{"login":"ana"}},"headRefName":"b{i}","baseRefName":"main","updatedAt":"2026-12-02T14:43:59Z","url":"https://github.com/o/r/pull/{i}","body":"{t}"}}"#,
+                    201 + i
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        let gh = fake_script(tmp.path(), "gh", &format!("cat <<'EOF'\n[{json}]\nEOF"));
+        let read = forge::read(tmp.path(), Forge::GitHub, &gh, Duration::from_secs(30));
+        assert!(
+            matches!(&read, RepoPrs::Prs { prs, .. } if prs.len() == 5),
+            "{read:?}"
+        );
+
+        let mut app = app_with_session(b"");
+        app.prs.insert(PathBuf::from("/nonexistent/repo"), read);
+        app.rebuild_rows();
+        app.panel = Panel::Prs;
+        // Every selection after every other, on a list short enough to
+        // scroll: each redraw shows what a full draw does.
+        for from in 0..6 {
+            for to in 0..6 {
+                let frame = |app: &mut App, i| {
+                    app.pr_list.select(Some(i));
+                    let mut t = Terminal::new(TestBackend::new(90, 6)).unwrap();
+                    t.draw(|f| draw(f, app)).unwrap();
+                    t.backend().buffer().clone()
+                };
+                let prev = frame(&mut app, from);
+                let next = frame(&mut app, to);
+                assert_eq!(
+                    terminal_after(&prev, &next),
+                    shown_rows(&next),
+                    "from row {from} to row {to}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -2924,10 +3046,11 @@ mod tests {
             .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
         app.rebuild_rows();
         app.pr_list.select(Some(1));
-        // 40 wide: 6 columns beside the label, too few.
+        // 40 wide: 6 columns beside the label, too few for most values;
+        // one that fits whole stays beside it.
         let lines = pr_details_at(&mut app, 40, 30);
-        let state = lines.iter().position(|l| l == "state").unwrap();
-        assert_eq!(lines[state + 1], "  open", "{lines:?}");
+        assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
+        assert!(lines.iter().any(|l| l == "number    #7"), "{lines:?}");
         let review = lines.iter().position(|l| l == "review").unwrap();
         assert_eq!(lines[review + 1], "  approved", "{lines:?}");
         let url = lines.iter().position(|l| l == "url").unwrap();
@@ -2938,23 +3061,37 @@ mod tests {
         let lines = pr_details_at(&mut app, 40, 30);
         assert_eq!(lines[2], "path", "{lines:?}");
         assert_eq!(lines[3], "  …existent/repo", "{lines:?}");
-        assert_eq!(lines[4], "open", "{lines:?}");
-        assert_eq!(lines[5], "  1", "{lines:?}");
+        assert_eq!(lines[4], "open      1", "{lines:?}");
         // A wrapped key hint goes under its action.
-        assert_eq!(lines[7..9], ["r read PRs/MRs", "  again"], "{lines:?}");
-        // Under the label too where beside it a value would be cut to a
-        // few letters (42 wide: 8 columns beside the label).
+        assert_eq!(lines[6..8], ["r read PRs/MRs", "  again"], "{lines:?}");
+        // `updated` drops its local time rather than cut it, beside or
+        // under its label (42 wide: 8 columns beside the label).
         app.pr_list.select(Some(1));
+        let ago = |lines: &[String]| {
+            lines
+                .iter()
+                .find(|l| l.contains(" ago"))
+                .cloned()
+                .unwrap_or_default()
+        };
         let lines = pr_details_at(&mut app, 42, 30);
-        let updated = lines.iter().position(|l| l == "updated").unwrap();
-        assert!(lines[updated + 1].contains(" ago"), "{lines:?}");
-        // Wide enough, beside it as before: from 16 columns beside the
-        // label (54 wide).
+        assert!(ago(&lines).ends_with(" ago"), "{lines:?}");
         let lines = pr_details_at(&mut app, 54, 30);
-        assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
-        let lines = pr_details_at(&mut app, 53, 30);
-        assert!(lines.iter().any(|l| l == "state"), "{lines:?}");
+        assert!(
+            ago(&lines).starts_with("updated   ") && ago(&lines).ends_with(" ago"),
+            "{lines:?}"
+        );
         let lines = pr_details(&mut app);
+        assert!(ago(&lines).ends_with(')'), "whole where it fits: {lines:?}");
+        // A value too long for its line is cut beside the label from 16
+        // columns there (54 wide), else goes under it.
+        let lines = pr_details_at(&mut app, 54, 30);
+        assert!(
+            lines.iter().any(|l| l.starts_with("branch    feature/")),
+            "{lines:?}"
+        );
+        let lines = pr_details_at(&mut app, 53, 30);
+        assert!(lines.iter().any(|l| l == "branch"), "{lines:?}");
         assert!(lines.iter().any(|l| l == "state     open"), "{lines:?}");
     }
 
@@ -3040,6 +3177,11 @@ mod tests {
         app.pr_list.select(Some(0));
         let lines = pr_details(&mut app);
         assert_eq!(lines[0], "repo", "{lines:?}");
+        // A long name wraps, as a title does, rather than being cut.
+        let long = "a-really-extraordinarily-long-repository-name-for-testing";
+        app.repos[0].root = PathBuf::from(format!("/nonexistent/{long}"));
+        let lines = pr_details_at(&mut app, 60, 12);
+        assert_eq!(lines[..3].concat(), long, "{lines:?}");
     }
 
     #[test]
@@ -3119,7 +3261,11 @@ mod tests {
         assert_eq!(lines[4], "  bare", "{lines:?}");
         assert_eq!(lines[5], "    no GitHub/GitLab remote", "{lines:?}");
         assert_eq!(lines[6], "  broken", "{lines:?}");
-        assert_eq!(lines[7], "    gh not found (is it installed?)", "{lines:?}");
+        // A failure has the error mark, so it does not rest on red.
+        assert_eq!(
+            lines[7], "    ✗ gh not found (is it installed?)",
+            "{lines:?}"
+        );
     }
 
     #[test]
@@ -3975,6 +4121,14 @@ mod tests {
         );
         app.info("x".repeat(95));
         assert!(status(&mut app, 100).ends_with("xxx"));
+        app.info("");
+        // With no message the hints' own space is the margin: both fit
+        // in 22 columns, 21 leaves help alone.
+        assert_eq!(status(&mut app, 22), " 1 Worktrees · ? help");
+        assert_eq!(status(&mut app, 21), format!("{}? help", " ".repeat(14)));
+        // The hint to go back for a Worktrees key is whole at 30.
+        app.on_key(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::NONE));
+        assert_eq!(status(&mut app, 30), " n is a Worktrees key: press 1");
         app.info("");
         app.panel = Panel::Worktrees;
         assert!(status(&mut app, 100).ends_with("  ? help"));
