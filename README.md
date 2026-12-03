@@ -36,7 +36,10 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   and on `r` there, never on a timer, each repository on its own so a slow
   one holds back no other; the old list stays until the new one arrives, with
   a spinner after its header's count meanwhile, and after `r` the status bar
-  says `Reading PRs/MRs…` until all are in.
+  says `Reading PRs/MRs…` until all are in (a second `r` meanwhile included),
+  then `PRs/MRs read`, with `· 1 failed` when some couldn't be read. A
+  selected PR/MR that is no longer open gives the selection to the one now in
+  its place in the same repository, or to its header.
   A repo that can't be read (the CLI missing or not logged in, a network
   error, `gh` or `glab` not answering within 30 s, no GitHub/GitLab remote)
   says so in one line under its header, without the CLI's own `ERROR` or `X`
@@ -46,14 +49,19 @@ worktree-based workflow with the [Claude Code](https://claude.com/claude-code) C
   author, branches (a fork's as `owner:branch` on GitHub, `branch (fork)` on
   GitLab), GitHub's review decision or GitLab's merge status in plain words
   (`approved`, `CI must pass`, `unresolved threads`...), when it was updated
-  (`3 h ago`, then the local time), URL and description) or, on a repository
-  header, its count, its failure line or its note; `PgUp`/`PgDn`, `Shift-Home`
-  /`Shift-End` and the wheel scroll it. `Enter` opens the selected PR/MR in
+  (`3 h ago`, then the local time), URL (cut in the middle when long, so its
+  end shows) and description) or, on a repository header, its count, its
+  failure line or its note; `PgUp`/`PgDn`, `Shift-Home`/`Shift-End` and the
+  wheel scroll it, and dim lines at its top and bottom say how many lines are
+  above and below. On a short screen the key hints under it make way for the
+  details (they are in `?`). `Enter` opens the selected PR/MR in
   the browser, and the keys that act on a worktree or its Claude do nothing
-  there (`n`, `w`, `d` and `x` say to press `1`). The rail takes 4 columns
+  there (`n`, `w`, `d`, `x` and `o` say to press `1`). The rail takes 4 columns
   from the right side, and is left out when that would leave the right side
-  under 3 columns (a terminal under 23 columns wide); a right side under 16
-  columns is left out, and the sidebar takes its columns.
+  under 3 columns (a terminal under 23 columns wide). On the PRs/MRs panel,
+  details under 16 columns are left out and the sidebar takes their columns;
+  the Worktrees panel keeps its right side, where Claude's pane says when it
+  is too small.
 - **New worktree from a prompt** (`n`, or `⌥N` from anywhere, even while
   typing to Claude): type what you want Claude to do. A short kebab-case name is generated from the prompt (via `claude -p --model haiku`,
   with a local fallback), a branch + worktree of that name is created off the
@@ -141,8 +149,8 @@ On the PRs/MRs panel only the keys that mean something for its list act:
 PR/MR in the browser; the status bar says so) and the scrolling keys (they
 scroll the details), and a `⌥` chord pressed there acts as its plain key.
 `w`, `n`, `d`, `x`, `o`, `h`, `l` and the focus key do nothing, as they would
-act on a worktree or on the Claude session the panel hides (`w`, `n`, `d`
-and `x` say in the status bar to press `1`).
+act on a worktree or on the Claude session the panel hides (`w`, `n`, `d`,
+`x` and `o` say in the status bar to press `1`).
 
 **Confirmations** (stop Claude, remove a worktree, untrack a repository,
 quit) name their keys on the popup's bottom border: `y` (or `f`, to discard

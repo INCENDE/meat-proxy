@@ -42,17 +42,19 @@ fn rail_icon(panel: Panel) -> &'static str {
     }
 }
 
-/// The right side is left out below this width, and the sidebar takes its
-/// columns: a narrower one shows too little to be read (a details line
-/// cut to a few letters, words split across lines).
+/// On the PRs/MRs panel the details are left out below this width, and the
+/// sidebar takes their columns: narrower ones show too little to be read (a
+/// line cut to a few letters, words split across lines). The Worktrees
+/// panel keeps any right side of 3 or more, where Claude's pane says when
+/// it's too small, so a session shown there is always drawn.
 const MIN_RIGHT: u16 = 16;
 
 /// The widest the sidebar gets on the PRs/MRs panel.
 const MAX_PRS_SIDEBAR: u16 = 60;
 
 /// The screen's regions. The sidebar is always there; the right side
-/// whenever it keeps `MIN_RIGHT` columns, and the rail whenever the right
-/// side would keep 3 after giving it up.
+/// whenever it keeps 3 columns (`MIN_RIGHT` on the PRs/MRs panel), and the
+/// rail whenever the right side would keep 3 after giving it up.
 pub struct Areas {
     /// Left of the sidebar; its columns come out of the right side, so the
     /// sidebar's width is what it is without a rail.
@@ -86,8 +88,8 @@ pub fn layout(area: Rect, panel: Panel) -> Areas {
     } else {
         0
     };
-    // Too narrow a right side goes to the sidebar.
-    let sidebar_w = if w - rail_w - sidebar_w < MIN_RIGHT {
+    // Too narrow details go to the sidebar.
+    let sidebar_w = if panel == Panel::Prs && w - rail_w - sidebar_w < MIN_RIGHT {
         w - rail_w
     } else {
         sidebar_w
@@ -101,7 +103,7 @@ pub fn layout(area: Rect, panel: Panel) -> Areas {
     Areas {
         rail: (rail_w > 0).then_some(rail),
         sidebar,
-        right: (right.width > 0).then_some(right),
+        right: (right.width >= 3).then_some(right),
         status,
     }
 }
@@ -771,7 +773,7 @@ fn draw_rail(f: &mut Frame, active: Panel, area: Rect) {
 }
 
 /// The PRs/MRs panel: a header per tracked repository, its note when it
-/// has one, then its PRs/MRs. A header whose read is running while an
+/// has one (a row of its own, never selected), then its PRs/MRs. A header whose read is running while an
 /// earlier list is shown has a spinner after its count.
 fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
     // As the Worktrees panel's rows have it.
@@ -798,26 +800,27 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
                     String::new()
                 };
                 let name_room = room.saturating_sub(suffix.width() + reading.width());
-                let mut lines = vec![Line::from(vec![
+                ListItem::new(Line::from(vec![
                     Span::styled(
                         ellipsize_end(&repo.name(), name_room),
                         Style::new().fg(ACCENT).bold(),
                     ),
                     Span::styled(suffix, Style::new().dim()),
                     Span::styled(reading, Style::new().fg(ACCENT)),
-                ])];
-                if let Some(note) = app.pr_note(r) {
-                    let style = if matches!(app.prs.get(&repo.root), Some(RepoPrs::Failed(_))) {
-                        Style::new().red()
-                    } else {
-                        Style::new().dim()
-                    };
-                    lines.push(Line::from(Span::styled(
-                        ellipsize_end(&format!("  {note}"), room),
-                        style,
-                    )));
-                }
-                ListItem::new(lines)
+                ]))
+            }
+            PrRow::Note(r) => {
+                let failed = matches!(app.prs.get(&app.repos[r].root), Some(RepoPrs::Failed(_)));
+                let style = if failed {
+                    Style::new().red()
+                } else {
+                    Style::new().dim()
+                };
+                let note = app.pr_note(r).unwrap_or_default();
+                ListItem::new(Line::from(Span::styled(
+                    ellipsize_end(&format!("  {note}"), room),
+                    style,
+                )))
             }
             PrRow::Pr(r, p) => match app.pr(r, p) {
                 Some(pr) => pr_item(pr, is_local(app, r, pr), room),
@@ -825,6 +828,16 @@ fn draw_prs(f: &mut Frame, app: &mut App, area: Rect) {
             },
         })
         .collect();
+    // The list scrolls only as far as the selection: a selected header
+    // brings its note into view too.
+    let visible = usize::from(area.height.saturating_sub(2));
+    if let Some(i) = app.pr_list.selected()
+        && matches!(app.pr_rows.get(i + 1), Some(PrRow::Note(_)))
+        && visible >= 2
+        && i + 2 > app.pr_list.offset() + visible
+    {
+        *app.pr_list.offset_mut() = i + 2 - visible;
+    }
     draw_list(
         f,
         area,
@@ -853,16 +866,20 @@ fn is_local(app: &App, r: usize, pr: &PullRequest) -> bool {
 
 /// A PR/MR's row within `room` columns: the draft mark (or a gap of the
 /// same width, so numbers line up), `#number` (GitHub) or `!iid` (GitLab),
-/// the title (without a draft's `Draft:`), and the local mark.
+/// the title (without a draft's `Draft:`), and the local mark. The title
+/// keeps at least `MIN_TITLE` columns before the local mark, which gives
+/// way first.
 fn pr_item(pr: &PullRequest, local: bool, room: usize) -> ListItem<'static> {
+    const MIN_TITLE: usize = 3;
     let number = format!("{}{} ", pr.forge.sign(), pr.number);
-    let mark = if local {
+    let draft = if pr.draft { DRAFT } else { " " };
+    let title_room = room.saturating_sub(2 + number.width());
+    let mark = if local && title_room >= MIN_TITLE + 2 {
         format!(" {LOCAL}")
     } else {
         String::new()
     };
-    let draft = if pr.draft { DRAFT } else { " " };
-    let title_room = room.saturating_sub(2 + number.width() + mark.width());
+    let title_room = title_room - mark.width().min(title_room);
     let title_style = if pr.draft {
         Style::new().dim()
     } else {
@@ -871,7 +888,7 @@ fn pr_item(pr: &PullRequest, local: bool, room: usize) -> ListItem<'static> {
     ListItem::new(Line::from(vec![
         Span::raw(format!("{draft} ")),
         Span::styled(number, Style::new().dim()),
-        Span::styled(ellipsize_end(pr.shown_title(), title_room), title_style),
+        Span::styled(ellipsize_words(pr.shown_title(), title_room), title_style),
         Span::styled(mark, Style::new().fg(ACCENT)),
     ]))
 }
@@ -1258,6 +1275,17 @@ fn render_details_scrolled(
     };
     let text = Paragraph::new(lines).wrap(wrap);
     let full_height = text.line_count(width) as u16;
+    // The PRs/MRs details put their content first: on a short screen the
+    // key hints (also in help) go rather than take over a quarter of the
+    // box from text that doesn't fit.
+    let hints_height = if scroll.is_some()
+        && full_height + hints_height > inner.height
+        && hints_height * 4 > inner.height
+    {
+        0
+    } else {
+        hints_height
+    };
     // A long prompt is cut, with a note saying so, rather than pushing the
     // keys out of view.
     let room = inner.height.saturating_sub(hints_height);
@@ -1272,6 +1300,9 @@ fn render_details_scrolled(
     ])
     .areas(inner);
     f.render_widget(text, text_area);
+    // Scrolled down, the first line says what is above, as the last says
+    // what is below.
+    let above = scroll.is_some() && scrolled > 0 && text_area.height >= 2;
     if cut && text_area.height > 0 {
         let mut last = Rect {
             y: text_area.bottom() - 1,
@@ -1284,13 +1315,24 @@ fn render_details_scrolled(
         let (left, right) = (last.x, last.right());
         let blank =
             |f: &mut Frame, y: u16| (left..right).all(|x| f.buffer_mut()[(x, y)].symbol() == " ");
-        while last.y > text_area.y && blank(f, last.y - 1) {
+        while last.y > text_area.y + u16::from(above) && blank(f, last.y - 1) {
             last.y -= 1;
             more += 1;
         }
         f.render_widget(
             Paragraph::new(cut_note(more, scroll.is_some(), last.width).dim()),
             last,
+        );
+    }
+    if above {
+        let first = Rect {
+            height: 1,
+            ..text_area
+        };
+        f.render_widget(Clear, first);
+        f.render_widget(
+            Paragraph::new(above_note(scrolled + 1, first.width).dim()),
+            first,
         );
     }
     f.render_widget(
@@ -1323,6 +1365,21 @@ fn cut_note(more: u16, scrolls: bool, width: u16) -> String {
         .unwrap_or_else(|| "…".into())
 }
 
+/// The note for `above` lines scrolled out of view at the top, naming
+/// `PgUp`, in its longest form that fits `width` columns whole.
+fn above_note(above: u16, width: u16) -> String {
+    let lines = count(usize::from(above), "line");
+    [
+        format!("… {lines} above, PgUp"),
+        format!("… {lines} above"),
+        format!("… {above} above"),
+        format!("… {above}"),
+    ]
+    .into_iter()
+    .find(|note| note.width() <= usize::from(width))
+    .unwrap_or_else(|| "…".into())
+}
+
 /// The right side while the PRs/MRs panel is shown: the selected PR/MR's
 /// details, or the selected repository's state on its header. It scrolls
 /// with `PgUp`/`PgDn` (`App::pr_details_scroll`); how far it can is noted
@@ -1339,7 +1396,7 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
             lines.push(Line::from("Add a repository to list its PRs/MRs."));
         }
         None => {}
-        Some(PrRow::Repo(r)) => {
+        Some(PrRow::Repo(r) | PrRow::Note(r)) => {
             let repo = &app.repos[r];
             lines.push(Line::from(
                 ellipsize_end(&repo.name(), room).bold().fg(ACCENT),
@@ -1360,14 +1417,15 @@ fn draw_pr_details(f: &mut Frame, app: &mut App, area: Rect) {
                     } else {
                         prs.len().to_string()
                     };
-                    lines.push(Line::from(vec![label("open"), Span::raw(open)]));
+                    lines.extend(hanging(vec![label("open")], &open, Style::new(), room));
                 }
                 None | Some(RepoPrs::NoForge) => {
                     lines.extend(repo_note(result).map(|note| Line::from(note.dim())));
                 }
                 Some(RepoPrs::Failed(line)) => {
                     lines.push(Line::default());
-                    lines.push(Line::from(format!("✗ {line}").red()));
+                    let red = Style::new().red();
+                    lines.extend(hanging(vec![Span::styled("✗ ", red)], line, red, room));
                 }
             }
             if app.pr_read_pending(r) && result.is_some() {
@@ -1406,10 +1464,13 @@ fn pr_lines(pr: &PullRequest, now: SystemTime, room: usize, lines: &mut Vec<Line
     lines.push(Line::default());
     let value_room = room.saturating_sub(LABEL);
     let mut field = |name, value: String| {
-        lines.push(Line::from(vec![
-            label(name),
-            Span::raw(ellipsize_end(&value, value_room)),
-        ]));
+        // A URL's end names the PR/MR: it is cut in the middle.
+        let value = if name == "url" {
+            ellipsize_middle(&value, value_room)
+        } else {
+            ellipsize_end(&value, value_room)
+        };
+        lines.push(Line::from(vec![label(name), Span::raw(value)]));
     };
     field("number", format!("{}{}", pr.forge.sign(), pr.number));
     // Only open ones are listed: a draft is the state worth telling.
@@ -1432,8 +1493,77 @@ fn pr_lines(pr: &PullRequest, now: SystemTime, room: usize, lines: &mut Vec<Line
     if pr.description.trim().is_empty() {
         lines.push(Line::from("(no description)".dim()));
     } else {
-        lines.extend(pr.description.lines().map(|l| Line::from(l.to_string())));
+        for line in pr.description.lines() {
+            match list_marker(line) {
+                Some(at) => {
+                    let (mark, text) = line.split_at(at);
+                    lines.extend(hanging(
+                        vec![Span::raw(mark.to_string())],
+                        text,
+                        Style::new(),
+                        room,
+                    ));
+                }
+                None => lines.push(Line::from(line.to_string())),
+            }
+        }
     }
+}
+
+/// Where the text of a markdown list item starts (after `- `, `* `, `+ `
+/// or `1. `, and any indent before them), so its wrapped lines go under it.
+fn list_marker(line: &str) -> Option<usize> {
+    let indent = line.len() - line.trim_start_matches(' ').len();
+    let rest = &line[indent..];
+    let digits = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let mark = match digits {
+        0 => rest.starts_with(['-', '*', '+']).then_some(1)?,
+        _ => (rest[digits..].starts_with('.')).then_some(digits + 1)?,
+    };
+    rest[mark..].starts_with(' ').then_some(indent + mark + 1)
+}
+
+/// `text` wrapped by words to `room` columns, after `first` on its first
+/// line and under its end on the others (a hanging indent), in `style`.
+/// Where that leaves too little room, it is one line for the details to
+/// wrap as any other.
+fn hanging(first: Vec<Span<'static>>, text: &str, style: Style, room: usize) -> Vec<Line<'static>> {
+    let indent = first.iter().map(Span::width).sum::<usize>();
+    let rest = room.saturating_sub(indent);
+    if rest < 8 {
+        let mut line = Line::from(first);
+        line.push_span(Span::styled(text.to_string(), style));
+        return vec![line];
+    }
+    // A word wider than the room (a URL) is broken across lines, as the
+    // details would, but each piece goes under the text too. Each piece
+    // but the last fills a line, so the spaces put between them never show.
+    let text = text
+        .split(' ')
+        .map(|word| {
+            let mut pieces = vec![];
+            let mut left = word;
+            while left.width() > rest {
+                let piece = take_width(left.graphemes(true), rest);
+                left = &left[piece.len()..];
+                pieces.push(piece);
+            }
+            pieces.push(left.to_string());
+            pieces.join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut lines = vec![];
+    for (i, part) in wrap_words(&text, rest).into_iter().enumerate() {
+        let mut spans = if i == 0 {
+            first.clone()
+        } else {
+            vec![Span::raw(" ".repeat(indent))]
+        };
+        spans.push(Span::styled(part, style));
+        lines.push(Line::from(spans));
+    }
+    lines
 }
 
 /// When a PR/MR was updated, as of `now`: how long ago, then the local
@@ -1508,7 +1638,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         left.push_span(format!(" {msg}… "));
     }
     let status = &app.status;
-    let (text, style) = if !status.shown(Instant::now()) {
+    let (text, style) = if !app.status_shown(Instant::now()) {
         (String::new(), Style::new())
     } else if status.is_error {
         (format!("✗ {}", status.text), Style::new().red())
@@ -1550,6 +1680,32 @@ fn ellipsize_end(s: &str, max: usize) -> String {
     let mut out = take_width(s.graphemes(true), max - 1);
     out.push('…');
     out
+}
+
+/// Cut `s` to at most `max` columns, keeping its start and its end (the
+/// longer part) around a "…" if shortened.
+fn ellipsize_middle(s: &str, max: usize) -> String {
+    if s.width() <= max {
+        return s.to_string();
+    }
+    if max == 0 {
+        return String::new();
+    }
+    let head = take_width(s.graphemes(true), (max - 1) / 2);
+    let tail: String = take_width(s.graphemes(true).rev(), max - 1 - head.width())
+        .graphemes(true)
+        .rev()
+        .collect();
+    format!("{head}…{tail}")
+}
+
+/// Cut `s` like [`ellipsize_end`], without a space left before the "…".
+fn ellipsize_words(s: &str, max: usize) -> String {
+    let cut = ellipsize_end(s, max);
+    match cut.strip_suffix('…') {
+        Some(kept) if cut != s => format!("{}…", kept.trim_end()),
+        _ => cut,
+    }
 }
 
 /// Cut a worktree name to at most `max` columns like [`ellipsize_end`],
@@ -1905,15 +2061,15 @@ mod tests {
     fn layout_widths() {
         // Width, the sidebar's width on Worktrees and on PRs/MRs, and
         // whether the rail is there: it is when the right side keeps 3
-        // columns after giving up its 4. A right side under 16 columns goes
-        // to the sidebar.
+        // columns after giving up its 4. On PRs/MRs, details under 16
+        // columns go to the sidebar; Worktrees keeps its right side.
         for (w, side, prs_side, rail) in [
             (12, 12, 12, false),
-            (22, 22, 22, false),
-            (23, 19, 19, true),
-            (29, 25, 25, true),
-            (30, 26, 26, true),
-            (35, 31, 31, true),
+            (22, 16, 22, false),
+            (23, 16, 19, true),
+            (29, 16, 25, true),
+            (30, 16, 26, true),
+            (35, 16, 31, true),
             (36, 16, 16, true),
             (50, 16, 20, true),
             (60, 16, 24, true),
@@ -1934,7 +2090,8 @@ mod tests {
                 if let Some(right) = a.right {
                     assert_eq!(right.x, rail_w + side, "width {w}");
                     assert_eq!(right.width, w - rail_w - side, "width {w}");
-                    assert!(right.width >= MIN_RIGHT, "width {w}");
+                    let min = if panel == Panel::Prs { MIN_RIGHT } else { 3 };
+                    assert!(right.width >= min, "width {w}");
                 }
             }
         }
@@ -1991,7 +2148,8 @@ mod tests {
         });
         app.rebuild_rows();
         app.panel = Panel::Prs;
-        app.pr_list.select(Some(1));
+        // Under each header, its "loading…" note.
+        app.pr_list.select(Some(2));
         let rows = render(&mut app, 100, 12);
         let side = layout(rect(100, 12), Panel::Prs).sidebar;
         let sidebar: Vec<String> = rows
@@ -2048,6 +2206,61 @@ mod tests {
                 let line: String = r.chars().skip(4).take(usize::from(side.width)).collect();
                 let line = line.trim_start_matches('┃').trim_end_matches('┃');
                 line.trim_end().to_string()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_header_on_the_last_row_shows_and_only_it_is_selected() {
+        let mut app = app_with_session(b"");
+        for name in ["other", "third"] {
+            app.repos.push(Repo {
+                root: PathBuf::from(format!("/nonexistent/{name}")),
+                worktrees: vec![],
+                error: None,
+            });
+        }
+        app.rebuild_rows();
+        app.panel = Panel::Prs;
+        // Five rows: `repo`, its note, `other`, its note, `third`; the
+        // last note is cut, not its header.
+        let rows = pr_panel_rows(&mut app, 8);
+        assert_eq!(
+            rows[1..6],
+            [
+                "▌ repo",
+                "    loading…",
+                "  other",
+                "    loading…",
+                "  third"
+            ],
+            "{rows:?}"
+        );
+        // The selection is the header's line alone.
+        let mut t = Terminal::new(TestBackend::new(100, 8)).unwrap();
+        t.draw(|f| draw(f, &mut app)).unwrap();
+        let buf = t.backend().buffer();
+        assert!(buf[(8, 1)].modifier.contains(Modifier::REVERSED));
+        assert!(!buf[(8, 2)].modifier.contains(Modifier::REVERSED));
+        // Selecting the last header scrolls its note into view.
+        app.pr_list.select(Some(4));
+        let rows = pr_panel_rows(&mut app, 8);
+        assert_eq!(rows[4..6], ["▌ third", "    loading…"], "{rows:?}");
+    }
+
+    /// The PRs/MRs sidebar's rows at 100 columns and `h` lines, inside its
+    /// border and without trailing spaces.
+    fn pr_panel_rows(app: &mut App, h: u16) -> Vec<String> {
+        let side = layout(rect(100, h), Panel::Prs).sidebar;
+        render(app, 100, h)
+            .iter()
+            .map(|r| {
+                let row: String = r
+                    .chars()
+                    .skip(5)
+                    .take(usize::from(side.width - 2))
+                    .collect();
+                row.trim_end().to_string()
             })
             .collect()
     }
@@ -2179,8 +2392,13 @@ mod tests {
             lines[7].starts_with("url       https://gitlab.example/group/"),
             "{lines:?}"
         );
-        assert!(lines[7].ends_with('…'), "{lines:?}");
+        // In the middle, so the end that names it shows.
+        assert!(lines[7].ends_with("/-/merge_requests/7"), "{lines:?}");
+        assert!(lines[7].contains('…'), "{lines:?}");
         assert_eq!(lines[8], "", "{lines:?}");
+        assert_eq!(ellipsize_middle("abcdefghij", 7), "abc…hij");
+        assert_eq!(ellipsize_middle("abcdefghij", 6), "ab…hij");
+        assert_eq!(ellipsize_middle("abc", 3), "abc");
     }
 
     #[test]
@@ -2250,11 +2468,13 @@ mod tests {
         let (page, max) = app.pr_details_view;
         assert!(page > 0 && max > 0, "{page} {max}");
 
-        // Scrolled to the end: no note, the last line shown.
+        // Scrolled to the end: the last line shown, and the first says
+        // how much is above.
         app.on_key(KeyEvent::new(KeyCode::End, KeyModifiers::SHIFT));
         let lines = pr_details(&mut app);
         assert!(lines.iter().any(|l| l == "line 40"), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.starts_with('…')), "{lines:?}");
+        assert!(lines[0].ends_with(" lines above, PgUp"), "{lines:?}");
+        assert!(!lines[1..].iter().any(|l| l.starts_with('…')), "{lines:?}");
         app.on_key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
         let lines = pr_details(&mut app);
         assert!(!lines.iter().any(|l| l == "line 40"), "{lines:?}");
@@ -2265,12 +2485,106 @@ mod tests {
     }
 
     #[test]
+    fn short_details_keep_their_lines_for_the_content_not_the_hints() {
+        let mut app = app_with_session(b"");
+        app.panel = Panel::Prs;
+        let mut pr = pull(1, "Long", "x", false, Forge::GitHub);
+        pr.description = "words ".repeat(200);
+        app.prs
+            .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
+        app.rebuild_rows();
+        app.pr_list.select(Some(1));
+        let hinted = |app: &mut App, w, h| {
+            render(app, w, h)
+                .iter()
+                .any(|r| r.contains("open in the browser"))
+        };
+        // The hints would take three of nine lines, or most of them on a
+        // narrow screen: the content gets them.
+        for (w, h) in [(200, 12), (36, 12)] {
+            assert!(!hinted(&mut app, w, h), "{w}x{h}");
+            let all = render(&mut app, w, h).join("\n");
+            assert!(all.contains("… "), "the cut note stays: {all}");
+        }
+        assert!(hinted(&mut app, 200, 16));
+        assert!(hinted(&mut app, 120, 40));
+        // Content that fits whole keeps them: a header's four lines and
+        // its hint in seven.
+        app.pr_list.select(Some(0));
+        let rows = render(&mut app, 200, 10);
+        assert!(
+            rows.iter().any(|r| r.contains("r read PRs/MRs again")),
+            "{rows:#?}"
+        );
+    }
+
+    #[test]
+    fn wrapped_details_lines_go_under_their_text() {
+        let text =
+            |lines: Vec<Line>| -> Vec<String> { lines.iter().map(ToString::to_string).collect() };
+        assert_eq!(
+            text(hanging(
+                vec![Span::raw("✗ ")],
+                "HTTP 401: Bad credentials. Try gh auth login",
+                Style::new(),
+                20
+            )),
+            ["✗ HTTP 401: Bad", "  credentials. Try", "  gh auth login"]
+        );
+        assert_eq!(
+            text(hanging(
+                vec![Span::raw("✗ ")],
+                "at (https://api.github.com/graphql).",
+                Style::new(),
+                20
+            )),
+            ["✗ at", "  (https://api.githu", "  b.com/graphql)."]
+        );
+        assert_eq!(
+            text(hanging(
+                vec![label("open")],
+                "50+ (the first 50 are listed)",
+                Style::new(),
+                22
+            )),
+            [
+                "open      50+ (the",
+                "          first 50 are",
+                "          listed)"
+            ]
+        );
+        assert_eq!(list_marker("- item"), Some(2));
+        assert_eq!(list_marker("  * item"), Some(4));
+        assert_eq!(list_marker("12. item"), Some(4));
+        assert_eq!(list_marker("**bold**"), None);
+        assert_eq!(list_marker("-1 is less"), None);
+        assert_eq!(list_marker("plain"), None);
+
+        // In the details: a failure line and a list item.
+        let mut app = app_with_session(b"");
+        app.panel = Panel::Prs;
+        let mut pr = pull(1, "T", "x", false, Forge::GitHub);
+        pr.description = "- A folder has one invite link that anyone may open".into();
+        app.prs
+            .insert(PathBuf::from("/nonexistent/repo"), listed(vec![pr]));
+        app.rebuild_rows();
+        app.pr_list.select(Some(1));
+        let all = render(&mut app, 60, 24).join("\n");
+        assert!(all.contains("│ - A folder has one invite    │"), "{all}");
+        assert!(all.contains("│   link that anyone may open  │"), "{all}");
+    }
+
+    #[test]
     fn the_cut_note_is_never_cut_itself() {
         assert_eq!(cut_note(146, true, 40), "… 146 more lines, PgDn");
         assert_eq!(cut_note(146, true, 16), "… 146 more lines");
         assert_eq!(cut_note(3, false, 8), "… 3 more");
         assert_eq!(cut_note(3, false, 6), "… 3");
         assert_eq!(cut_note(300, false, 2), "…");
+        assert_eq!(above_note(1, 40), "… 1 line above, PgUp");
+        assert_eq!(above_note(12, 16), "… 12 lines above");
+        assert_eq!(above_note(12, 10), "… 12 above");
+        assert_eq!(above_note(12, 2), "…");
     }
 
     #[test]
@@ -2455,6 +2769,33 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_title_has_no_space_before_its_ellipsis_and_keeps_a_few_letters() {
+        let mut app = app_with_session(b"");
+        app.panel = Panel::Prs;
+        app.prs.insert(
+            PathBuf::from("/nonexistent/repo"),
+            listed(vec![
+                pull(14, "Fix thing 2", "elsewhere", false, Forge::GitHub),
+                pull(
+                    1144,
+                    "Add things",
+                    "a-rather-long-worktree-name",
+                    false,
+                    Forge::GitHub,
+                ),
+            ]),
+        );
+        app.rebuild_rows();
+        // 40 columns: a 16-column sidebar, 11 for a row.
+        let rows = render(&mut app, 40, 8);
+        assert!(rows[2].contains("   #14 Fix…  ┃"), "{rows:?}");
+        // Too little room for both: the title stays, the local mark goes.
+        assert!(rows[3].contains("   #1144 Ad… ┃"), "{rows:?}");
+        assert_eq!(ellipsize_words("Fix thing 2", 5), "Fix…");
+        assert_eq!(ellipsize_words("Fix thing", 9), "Fix thing");
+    }
+
+    #[test]
     fn a_header_counts_only_a_list_and_says_why_it_has_none() {
         let mut app = app_with_session(b"");
         for name in ["empty", "bare", "broken"] {
@@ -2568,6 +2909,22 @@ mod tests {
         let all = rows.join("\n");
         assert!(all.contains("Too small"), "{all}");
         assert!(!all.contains("hello"));
+    }
+
+    #[test]
+    fn a_focused_session_on_a_narrow_screen_is_drawn() {
+        // Where the PRs/MRs panel leaves its details out, the Worktrees
+        // panel still draws Claude's pane, focused and saying it's too
+        // small, rather than a sidebar with the keyboard gone elsewhere.
+        let mut app = app_with_session(b"hello");
+        app.set_focus(Focus::Pane);
+        for w in [23, 30, 35] {
+            let rows = render(&mut app, w, 12);
+            assert!(rows[0].contains("╭ Worktrees"), "{w}: {rows:?}");
+            assert!(rows[0].ends_with("┓"), "{w}: {rows:?}");
+            let says = if w > 23 { "Too" } else { "┃T┃" };
+            assert!(rows.join("\n").contains(says), "{w}: {rows:?}");
+        }
     }
 
     #[test]

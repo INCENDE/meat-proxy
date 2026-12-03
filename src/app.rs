@@ -143,8 +143,20 @@ pub enum Row {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum PrRow {
     Repo(usize),
+    /// The line under a repo's header that stands in for its PRs/MRs
+    /// (`pr_note`). A row of its own, so a header at the bottom of the
+    /// panel shows with its note cut rather than not at all; never
+    /// selected, as it belongs to its header.
+    Note(usize),
     /// The repo's `n`th PR/MR.
     Pr(usize, usize),
+}
+
+impl PrRow {
+    /// The selection can rest on it.
+    pub fn selectable(self) -> bool {
+        !matches!(self, PrRow::Note(_))
+    }
 }
 
 /// What the sidebar shows, picked on the rail. Not saved between runs: the
@@ -327,8 +339,9 @@ fn same_dir(a: &Path, b: &Path) -> bool {
 /// What keys that need a repository say when there's none.
 const NO_REPOS: &str = "Add a repository first: press a";
 
-/// The status while `r` on the PRs/MRs panel reads them; "PRs/MRs read"
-/// replaces it when the last repository is in.
+/// The status while `r` on the PRs/MRs panel reads them, kept up for as
+/// long as they're read, a round asked for meanwhile included; "PRs/MRs
+/// read" replaces it when the last repository is in.
 const READING_PRS: &str = "Reading PRs/MRs…";
 
 /// How long a message that isn't an error stays on the status line, so
@@ -520,6 +533,8 @@ pub struct App {
     /// `pr_read_again` asks for another round once it's in.
     pr_pending: HashSet<PathBuf>,
     pr_read_again: bool,
+    /// How many of the running round's repositories failed to be read.
+    pr_failed: usize,
     /// What Enter on a PR/MR runs with its URL: `open`, a fake in tests.
     opener: PathBuf,
     /// The `gh` and `glab` that read PRs/MRs (`MEAT_PROXY_GH`,
@@ -628,6 +643,7 @@ impl App {
             reload_again: false,
             loaded_at: Some(Instant::now()),
             pr_pending: HashSet::new(),
+            pr_failed: 0,
             pr_read_again: false,
             opener: "open".into(),
             gh: binary("MEAT_PROXY_GH", "gh"),
@@ -712,7 +728,7 @@ impl App {
     /// (`None` for a header), to find it again after the rows change.
     fn pr_selection(&self) -> Option<(PathBuf, Option<u64>)> {
         match self.selected_pr_row()? {
-            PrRow::Repo(r) => Some((self.repos.get(r)?.root.clone(), None)),
+            PrRow::Repo(r) | PrRow::Note(r) => Some((self.repos.get(r)?.root.clone(), None)),
             PrRow::Pr(r, p) => {
                 let root = self.repos.get(r)?.root.clone();
                 Some((root, Some(self.pr(r, p)?.number)))
@@ -720,35 +736,67 @@ impl App {
         }
     }
 
-    /// Rebuild the PRs/MRs panel's rows: a header per repo, then its PRs/MRs
-    /// as last read. The selection (as `pr_selection` gave it before the
-    /// change) stays on the same repo or PR/MR when it is still listed.
+    /// Rebuild the PRs/MRs panel's rows: a header per repo, then its note
+    /// or its PRs/MRs as last read. The selection (as `pr_selection` gave
+    /// it before the change) stays on the same repo or PR/MR when it is
+    /// still listed; on a PR/MR that is gone, it moves to the one now in
+    /// its place in the same repo, or the last one, or the repo's header.
     fn rebuild_pr_rows(&mut self, selected: Option<(PathBuf, Option<u64>)>) {
+        let was = self.selected_pr_row();
         self.pr_rows.clear();
         for (r, repo) in self.repos.iter().enumerate() {
             self.pr_rows.push(PrRow::Repo(r));
-            if let Some(RepoPrs::Prs { prs, .. }) = self.prs.get(&repo.root) {
+            let result = self.prs.get(&repo.root);
+            if repo_note(result).is_some() {
+                self.pr_rows.push(PrRow::Note(r));
+            }
+            if let Some(RepoPrs::Prs { prs, .. }) = result {
                 self.pr_rows.extend((0..prs.len()).map(|p| PrRow::Pr(r, p)));
             }
         }
-        let same = selected.and_then(|(root, number)| {
-            self.pr_rows.iter().position(|row| match *row {
-                PrRow::Repo(r) => number.is_none() && self.repos[r].root == root,
-                PrRow::Pr(r, p) => {
-                    self.repos[r].root == root && self.pr(r, p).map(|pr| pr.number) == number
-                }
-            })
+        let Some((root, number)) = selected else {
+            self.select_pr_row_near(self.pr_list.selected());
+            return;
+        };
+        let at = |row: &PrRow| match *row {
+            PrRow::Repo(r) | PrRow::Note(r) => self.repos[r].root == root,
+            PrRow::Pr(r, _) => self.repos[r].root == root,
+        };
+        let same = self.pr_rows.iter().position(|row| match *row {
+            PrRow::Repo(_) => number.is_none() && at(row),
+            PrRow::Note(_) => false,
+            PrRow::Pr(r, p) => at(row) && self.pr(r, p).map(|pr| pr.number) == number,
         });
-        match same {
+        let near = || {
+            let header = self.pr_rows.iter().position(at)?;
+            let prs = self.pr_rows[header..]
+                .iter()
+                .skip(1)
+                .take_while(|row| matches!(row, PrRow::Pr(..)) && at(row))
+                .count();
+            let p = match was {
+                Some(PrRow::Pr(_, p)) if prs > 0 => p.min(prs - 1) + 1,
+                _ => 0,
+            };
+            Some(header + p)
+        };
+        match same.or_else(near) {
             Some(i) => self.pr_list.select(Some(i)),
-            None => {
-                if let Some(i) = self.pr_list.selected()
-                    && i >= self.pr_rows.len()
-                {
-                    self.pr_list.select(self.pr_rows.len().checked_sub(1));
-                }
-            }
+            None => self.select_pr_row_near(self.pr_list.selected()),
         }
+    }
+
+    /// Select the PRs/MRs row `i`, or where it would land past the end; a
+    /// note gives way to its header.
+    fn select_pr_row_near(&mut self, i: Option<usize>) {
+        let Some(i) = i else {
+            return;
+        };
+        let i = i.min(self.pr_rows.len().saturating_sub(1));
+        let i = (0..=i)
+            .rev()
+            .find(|&i| self.pr_rows.get(i).is_some_and(|r| r.selectable()));
+        self.pr_list.select(i);
     }
 
     /// The `p`th PR/MR read for repo `r`.
@@ -774,6 +822,7 @@ impl App {
             self.pr_read_again = true;
             return;
         }
+        self.pr_failed = 0;
         for repo in &self.repos {
             let root = repo.root.clone();
             self.pr_pending.insert(root.clone());
@@ -827,6 +876,7 @@ impl App {
         self.pr_pending.remove(&read.root);
         let selected = self.pr_selection();
         if self.repos.iter().any(|r| r.root == read.root) {
+            self.pr_failed += usize::from(matches!(read.result, RepoPrs::Failed(_)));
             self.prs.insert(read.root, read.result);
         }
         self.prs
@@ -840,8 +890,18 @@ impl App {
         if std::mem::take(&mut self.pr_read_again) {
             self.request_pr_read();
         } else if self.status.text == READING_PRS {
-            self.info("PRs/MRs read");
+            self.info(match self.pr_failed {
+                0 => "PRs/MRs read".to_string(),
+                n => format!("PRs/MRs read · {n} failed"),
+            });
         }
+    }
+
+    /// Whether the status line shows its message at `now`: as long as
+    /// `Status::shown` says, and `READING_PRS` for as long as they're read.
+    pub fn status_shown(&self, now: Instant) -> bool {
+        self.status.shown(now)
+            || (self.status.text == READING_PRS && !self.status.is_error && self.pr_reading())
     }
 
     /// Re-read the repos from git on a background thread; the result
@@ -1386,7 +1446,15 @@ impl App {
             return;
         }
         let cur = list.selected().unwrap_or(0) as isize;
-        list.select(Some((cur + delta).rem_euclid(len as isize) as usize));
+        let next = (1..=len as isize)
+            .map(|step| (cur + delta * step).rem_euclid(len as isize) as usize)
+            .find(|&i| self.selectable(i));
+        self.shown_list().1.select(next);
+    }
+
+    /// The shown panel's row `i` can hold the selection.
+    fn selectable(&self, i: usize) -> bool {
+        self.panel == Panel::Worktrees || self.pr_rows.get(i).is_some_and(|r| r.selectable())
     }
 
     /// The shown panel's row count and selection.
@@ -1399,12 +1467,13 @@ impl App {
 
     /// Select the first (`false`) or last (`true`) row of the shown panel.
     fn select_end(&mut self, last: bool) {
-        let (len, list) = self.shown_list();
-        list.select(if last {
-            len.checked_sub(1)
+        let (len, _) = self.shown_list();
+        let i = if last {
+            (0..len).rev().find(|&i| self.selectable(i))
         } else {
             (len > 0).then_some(0)
-        });
+        };
+        self.shown_list().1.select(i);
     }
 
     /// Move to the next (`delta` 1) or previous (-1) worktree row,
@@ -2081,15 +2150,6 @@ impl App {
         }
     }
 
-    /// How many lines the shown panel's row `i` takes: a PRs/MRs header
-    /// has a second one for its note (`pr_note`).
-    fn row_height(&self, i: usize) -> usize {
-        match (self.panel, self.pr_rows.get(i)) {
-            (Panel::Prs, Some(&PrRow::Repo(r))) => 1 + usize::from(self.pr_note(r).is_some()),
-            _ => 1,
-        }
-    }
-
     /// The line under repo `r`'s header in the PRs/MRs panel, when it has
     /// one: what stands in for rows.
     pub fn pr_note(&self, r: usize) -> Option<String> {
@@ -2109,13 +2169,11 @@ impl App {
         else {
             return;
         };
-        let offset = self.shown_list().1.offset();
-        // Rows can be taller than one line: find the one `line` falls in.
-        let mut top = 0;
-        let index = (offset..self.shown_list().0).find(|&i| {
-            top += self.row_height(i);
-            usize::from(line) < top
-        });
+        let (len, list) = self.shown_list();
+        let index = Some(list.offset() + usize::from(line))
+            .filter(|&i| i < len)
+            // A note is its header's (the row above).
+            .map(|i| if self.selectable(i) { i } else { i - 1 });
         if let Some(index) = index {
             // Focus first: the session that had it is told it lost it,
             // not the one the new selection shows.
@@ -3011,11 +3069,11 @@ impl App {
         // ones that act on worktrees say where they do.
         if prs {
             match key.code {
-                KeyCode::Char(c @ ('w' | 'n' | 'x' | 'd')) => {
+                KeyCode::Char(c @ ('w' | 'n' | 'x' | 'd' | 'o')) => {
                     self.info(format!("{c} acts on the Worktrees panel: press 1"));
                     return Action::None;
                 }
-                KeyCode::Char('h' | 'o' | 'l') => return Action::None,
+                KeyCode::Char('h' | 'l') => return Action::None,
                 _ => {}
             }
         }
@@ -3044,7 +3102,9 @@ impl App {
                 self.mode = Mode::Help;
             }
             KeyCode::Char('r') => {
-                if self.reload {
+                if prs && self.repos.is_empty() {
+                    self.info(NO_REPOS);
+                } else if self.reload {
                     // On the PRs/MRs panel the PR/MR read is the slow part
                     // and the one shown: it alone is announced.
                     self.info(if prs { READING_PRS } else { "Refreshing…" });
@@ -4719,7 +4779,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('2')));
         assert_eq!(app.panel, Panel::Prs);
         assert!(app.shown_session().is_none(), "the panel has no pane");
-        assert_eq!(app.pr_rows, [PrRow::Repo(0)]);
+        assert_eq!(app.pr_rows, [PrRow::Repo(0), PrRow::Note(0)]);
         assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(0)));
 
         app.on_key(key(KeyCode::Char('1')));
@@ -4802,7 +4862,7 @@ mod tests {
     #[test]
     fn worktree_keys_on_the_prs_panel_say_where_they_act() {
         let (mut app, _rx) = prs_app();
-        for c in ['n', 'w', 'd', 'x'] {
+        for c in ['n', 'w', 'd', 'x', 'o'] {
             app.on_key(key(KeyCode::Char(c)));
             assert_eq!(
                 app.status.text,
@@ -4918,33 +4978,34 @@ mod tests {
     #[test]
     fn the_prs_panel_moves_its_own_selection() {
         let (mut app, _rx) = prs_app();
-        let at = |app: &App| app.pr_list.selected();
-        assert_eq!(at(&app), Some(0));
+        // Each header has a "loading…" note under it, which is passed over.
+        let at = |app: &App| app.selected_pr_row();
+        assert_eq!(at(&app), Some(PrRow::Repo(0)));
         app.on_key(key(KeyCode::Char('j')));
-        assert_eq!(at(&app), Some(1));
+        assert_eq!(at(&app), Some(PrRow::Repo(1)));
         app.on_key(key(KeyCode::Down));
-        assert_eq!(at(&app), Some(2));
+        assert_eq!(at(&app), Some(PrRow::Repo(2)));
         app.on_key(key(KeyCode::Down));
-        assert_eq!(at(&app), Some(0), "wraps");
+        assert_eq!(at(&app), Some(PrRow::Repo(0)), "wraps");
         app.on_key(key(KeyCode::Char('k')));
-        assert_eq!(at(&app), Some(2));
+        assert_eq!(at(&app), Some(PrRow::Repo(2)));
         app.on_key(key(KeyCode::Char('g')));
-        assert_eq!(at(&app), Some(0));
+        assert_eq!(at(&app), Some(PrRow::Repo(0)));
         app.on_key(key(KeyCode::End));
-        assert_eq!(at(&app), Some(2));
+        assert_eq!(at(&app), Some(PrRow::Repo(2)));
         app.on_key(key(KeyCode::Home));
-        assert_eq!(at(&app), Some(0));
+        assert_eq!(at(&app), Some(PrRow::Repo(0)));
         app.on_key(key(KeyCode::Char('J')));
-        assert_eq!(at(&app), Some(1));
+        assert_eq!(at(&app), Some(PrRow::Repo(1)));
         app.on_key(key(KeyCode::Tab));
-        assert_eq!(at(&app), Some(2));
+        assert_eq!(at(&app), Some(PrRow::Repo(2)));
         app.on_key(key(KeyCode::BackTab));
-        assert_eq!(at(&app), Some(1));
+        assert_eq!(at(&app), Some(PrRow::Repo(1)));
         app.on_key(key(KeyCode::Char('K')));
-        assert_eq!(at(&app), Some(0));
+        assert_eq!(at(&app), Some(PrRow::Repo(0)));
         // An ⌥ chord acts as its plain key, not as ⌥J's skip to worktrees.
         app.on_key(alt('j'));
-        assert_eq!(at(&app), Some(1));
+        assert_eq!(at(&app), Some(PrRow::Repo(1)));
         assert_eq!(app.list.selected(), Some(2), "the worktrees stay put");
     }
 
@@ -4976,7 +5037,7 @@ mod tests {
             assert!(matches!(app.on_key(k), Action::None), "{k:?}");
             assert!(matches!(app.mode, Mode::Normal), "{k:?}");
             assert_eq!(app.panel, Panel::Prs, "{k:?}");
-            assert_eq!(app.pr_list.selected(), Some(1), "{k:?}");
+            assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(1)), "{k:?}");
             assert_eq!(app.list.selected(), Some(2), "{k:?}");
             assert_eq!(app.focus, Focus::Sidebar, "{k:?}");
             assert_eq!(app.open_in_window, window, "{k:?}");
@@ -5061,20 +5122,28 @@ mod tests {
         let (mut app, _rx) = prs_app();
         app.sidebar_rect = Some(ratatui::layout::Rect::new(4, 0, 30, 20));
         let left = MouseButton::Left;
-        // Each header takes two lines, its own and the "loading…" note.
+        // Each header has a second row, its "loading…" note.
         app.handle(mouse(MouseEventKind::Down(left), 8, 5)).unwrap();
-        assert_eq!(app.pr_list.selected(), Some(2));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(2)));
         assert_eq!(app.list.selected(), Some(2), "the other panel's untouched");
         app.handle(mouse(MouseEventKind::Down(left), 8, 3)).unwrap();
-        assert_eq!(app.pr_list.selected(), Some(1));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(1)));
         app.handle(mouse(MouseEventKind::Down(left), 8, 4)).unwrap();
-        assert_eq!(app.pr_list.selected(), Some(1), "the note is its header's");
+        assert_eq!(
+            app.selected_pr_row(),
+            Some(PrRow::Repo(1)),
+            "the note is its header's"
+        );
         app.handle(mouse(MouseEventKind::Down(left), 8, 10))
             .unwrap();
-        assert_eq!(app.pr_list.selected(), Some(1), "below the last row");
+        assert_eq!(
+            app.selected_pr_row(),
+            Some(PrRow::Repo(1)),
+            "below the last row"
+        );
         // The wheel over the sidebar does nothing here, as there.
         app.handle(mouse(MouseEventKind::ScrollUp, 8, 5)).unwrap();
-        assert_eq!(app.pr_list.selected(), Some(1));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(1)));
     }
 
     #[test]
@@ -5653,7 +5722,8 @@ mod tests {
     #[test]
     fn a_read_puts_each_repos_prs_under_its_header() {
         let (mut app, _rx) = prs_app();
-        app.pr_list.select(Some(2));
+        app.pr_list.select(Some(4));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(2)));
         read_all(
             &mut app,
             vec![
@@ -5672,7 +5742,9 @@ mod tests {
                 PrRow::Pr(0, 0),
                 PrRow::Pr(0, 1),
                 PrRow::Repo(1),
-                PrRow::Repo(2)
+                PrRow::Note(1),
+                PrRow::Repo(2),
+                PrRow::Note(2)
             ]
         );
         assert_eq!(app.pr(0, 1).map(|p| p.number), Some(2));
@@ -5680,7 +5752,8 @@ mod tests {
         assert_eq!(app.pr_note(2).as_deref(), Some("no GitHub/GitLab remote"));
         assert_eq!(app.pr_note(0), None);
         // Still on `third`, whose row moved down.
-        assert_eq!(app.pr_list.selected(), Some(4));
+        assert_eq!(app.pr_list.selected(), Some(5));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(2)));
     }
 
     #[test]
@@ -5699,11 +5772,40 @@ mod tests {
                 PrRow::Repo(0),
                 PrRow::Pr(0, 0),
                 PrRow::Repo(1),
-                PrRow::Repo(2)
+                PrRow::Note(1),
+                PrRow::Repo(2),
+                PrRow::Note(2)
             ]
         );
         assert_eq!(app.pr(0, 0).map(|p| p.number), Some(1));
         assert!(!app.prs.contains_key(Path::new("/nonexistent/gone")));
+    }
+
+    #[test]
+    fn a_selected_pr_that_closes_leaves_the_selection_in_its_repository() {
+        let (mut app, _rx) = prs_app();
+        let repo = |numbers: &[u64]| {
+            let prs = numbers.iter().map(|&n| pull(n, "x")).collect();
+            vec![("/nonexistent/repo", listed(prs))]
+        };
+        let on = |app: &App| {
+            let Some(PrRow::Pr(r, p)) = app.selected_pr_row() else {
+                return None;
+            };
+            app.pr(r, p).map(|pr| pr.number)
+        };
+        read_all(&mut app, repo(&[1, 2, 3, 4, 5]));
+        app.pr_list.select(Some(4));
+        assert_eq!(on(&app), Some(4));
+        // #4 closes: the one now in its place.
+        read_all(&mut app, repo(&[1, 2, 3, 5]));
+        assert_eq!(on(&app), Some(5));
+        // #5 and the rest after it close: the last one left.
+        read_all(&mut app, repo(&[1, 2]));
+        assert_eq!(on(&app), Some(2));
+        // All close: the header, not the next repository.
+        read_all(&mut app, repo(&[]));
+        assert_eq!(app.selected_pr_row(), Some(PrRow::Repo(0)));
     }
 
     #[test]
@@ -5761,8 +5863,51 @@ mod tests {
         assert_eq!(app.pr(0, 0).map(|p| p.number), Some(1));
         // The result (no `origin` here) replaces them.
         app.on_prs(next_prs(&rx));
-        assert_eq!(app.pr_rows, [PrRow::Repo(0)]);
+        assert_eq!(app.pr_rows, [PrRow::Repo(0), PrRow::Note(0)]);
         assert_eq!(app.pr_note(0).as_deref(), Some("no GitHub/GitLab remote"));
+    }
+
+    #[test]
+    fn reading_prs_stays_up_until_they_are_in_and_counts_failures() {
+        let (mut app, _rx) = prs_app();
+        app.reload = true;
+        app.events = mpsc::channel().0;
+        app.on_key(key(KeyCode::Char('r')));
+        let late = Instant::now() + STATUS_FOR * 5;
+        assert!(app.status_shown(late), "up past the status lifetime");
+        // A second `r` meanwhile queues a round, announced the same way.
+        app.on_key(key(KeyCode::Char('r')));
+        let roots: Vec<PathBuf> = app.repos.iter().map(|r| r.root.clone()).collect();
+        let read = |root: &PathBuf, failed| PrsRead {
+            root: root.clone(),
+            result: if failed {
+                RepoPrs::Failed("HTTP 401".into())
+            } else {
+                RepoPrs::NoForge
+            },
+        };
+        for root in &roots {
+            app.on_prs(read(root, true));
+        }
+        assert!(app.pr_reading(), "the queued round runs");
+        assert_eq!(app.status.text, READING_PRS);
+        assert!(app.status_shown(late));
+        for (i, root) in roots.iter().enumerate() {
+            app.on_prs(read(root, i == 0));
+        }
+        assert!(!app.pr_reading());
+        assert_eq!(app.status.text, "PRs/MRs read · 1 failed");
+        assert!(!app.status_shown(late), "which fades as ever");
+    }
+
+    #[test]
+    fn r_on_the_prs_panel_without_repositories_says_how_to_add_one() {
+        let mut app = App::with_repos(vec![]);
+        app.reload = true;
+        app.on_key(key(KeyCode::Char('2')));
+        app.on_key(key(KeyCode::Char('r')));
+        assert_eq!(app.status.text, NO_REPOS);
+        assert!(!app.pr_reading());
     }
 
     #[test]
@@ -5798,7 +5943,15 @@ mod tests {
         while app.pr_reading() {
             app.on_prs(next_prs(&rx));
         }
-        assert_eq!(app.pr_rows, [PrRow::Repo(0), PrRow::Repo(1)]);
+        assert_eq!(
+            app.pr_rows,
+            [
+                PrRow::Repo(0),
+                PrRow::Note(0),
+                PrRow::Repo(1),
+                PrRow::Note(1)
+            ]
+        );
         assert_eq!(app.pr_note(1).as_deref(), Some("no GitHub/GitLab remote"));
     }
 
