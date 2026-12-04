@@ -25,8 +25,8 @@ use ratatui::crossterm::event::{
     PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::terminal::{
-    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
-    supports_keyboard_enhancement,
+    Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode,
+    enable_raw_mode, supports_keyboard_enhancement,
 };
 use ratatui::crossterm::{cursor, execute};
 use ratatui::layout::Rect;
@@ -45,7 +45,8 @@ const SYNC_CAP: Duration = Duration::from_millis(50);
 /// Whether `enter` pushed keyboard enhancement flags that `leave` must pop.
 static ENHANCED_KEYS: AtomicBool = AtomicBool::new(false);
 
-fn enter() -> Result<()> {
+/// Takes the terminal; says whether it draws scaled text (`scales_text`).
+fn enter() -> Result<bool> {
     enable_raw_mode()?;
     execute!(
         stdout(),
@@ -67,7 +68,28 @@ fn enter() -> Result<()> {
         )?;
         ENHANCED_KEYS.store(true, Ordering::SeqCst);
     }
-    Ok(())
+    Ok(scales_text())
+}
+
+/// Whether the terminal draws text at twice the size, by the kitty text
+/// sizing protocol (OSC 66): kitty does, Ghostty only parses it. Asked as
+/// its spec says, on the alternate screen's still blank top line: a space
+/// 2 cells wide, then one in a 2x2 block, moves the cursor 2 cells each.
+fn scales_text() -> bool {
+    let mut out = stdout();
+    let mut col = |probe: &[u8]| -> Option<u16> {
+        out.write_all(probe).ok()?;
+        out.flush().ok()?;
+        cursor::position().ok().map(|(x, _)| x)
+    };
+    let found = (|| {
+        let start = col(b"\r")?;
+        let wide = col(b"\x1b]66;w=2; \x07")?;
+        let scaled = col(b"\x1b]66;s=2; \x07")?;
+        Some(wide == start + 2 && scaled == wide + 2)
+    })();
+    let _ = execute!(stdout(), Clear(ClearType::All));
+    found.unwrap_or(false)
 }
 
 fn leave() {
@@ -134,7 +156,7 @@ fn main() -> Result<()> {
         hook(info);
     }));
 
-    enter()?;
+    app.scaled_text = enter()?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout()))?;
     let res = run(&mut terminal, &mut app);
     leave();

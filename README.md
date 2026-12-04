@@ -4,25 +4,25 @@ A small terminal UI (built for [Ghostty](https://ghostty.org) on macOS) for a
 worktree-based workflow with the [Claude Code](https://claude.com/claude-code) CLI.
 
 ```
-╭──╮╭ Worktrees ─────────╮┏ add-dark-mode +2 · Dark mode toggle ━━━━ ⠹ working ┓
-│▌≡││  my-app (3)        │┃ ✻ Adding a dark mode toggle…                       ┃
-│ ⇄││  ◉ main            │┃                                                    ┃
-│  ││▌ ⠹ add-dark-mo… +2 │┃   Edit src/settings.tsx                            ┃
-│  ││  ○ fix-login-redi… │┃                                                    ┃
-│  ││  api-server (1)    │┃ > _                                                ┃
-│  ││  ! main +1         │┃                                                    ┃
-│  ││                    │┃                                                    ┃
-╰──╯╰────────────────────╯┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
+╭─────╮╭ Worktrees ─────────╮┏ add-dark-mode +2 · Dark mode toggle ━ ⠹ working ┓
+│▌●━━ ││  my-app (3)        │┃ ✻ Adding a dark mode toggle…                    ┃
+│▌●━━ ││  ◉ main            │┃                                                 ┃
+│     ││▌ ⠹ add-dark-mo… +2 │┃   Edit src/settings.tsx                         ┃
+│ ━━► ││  ○ fix-login-redi… │┃                                                 ┃
+│ ◄━━ ││  api-server (1)    │┃ > _                                             ┃
+│     ││  ! main +1         │┃                                                 ┃
+│     ││                    │┃                                                 ┃
+╰─────╯╰────────────────────╯┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
                                                                         ⌥? help
 ```
 
 - **Sidebar grouped by git repository**, listing every worktree of each repo.
 - **A PRs/MRs panel** beside the Worktrees one, picked on the rail left of
-  the sidebar (`≡` Worktrees, `⇄` PRs/MRs; `1` and `2` switch): the open
-  GitHub PRs and GitLab MRs of every tracked repository, read with `gh` and
-  `glab`. `Enter` opens one in the browser and `r` reads them again; while
-  it's shown, a mark beside `≡` says a hidden Claude needs you, hit an error
-  or is done. See [The PRs/MRs panel](#the-prsmrs-panel).
+  the sidebar (a list for Worktrees, arrows for PRs/MRs; `1` and `2`
+  switch): the open GitHub PRs and GitLab MRs of every tracked repository,
+  read with `gh` and `glab`. `Enter` opens one in the browser and `r` reads
+  them again; while it's shown, a mark beside the Worktrees icon says a
+  hidden Claude needs you, hit an error or is done. See [The PRs/MRs panel](#the-prsmrs-panel).
 - **New worktree from a prompt** (`n`, or `⌥N` from anywhere but the PRs/MRs
   panel, even while typing to Claude): type what you want Claude to do. A
   short kebab-case name is generated from the prompt (via
@@ -153,17 +153,25 @@ live in memory only, so quitting with one asks first.
 
 ### The PRs/MRs panel
 
-The rail left of the sidebar has one icon per panel, `≡` for Worktrees and
-`⇄` for PRs/MRs; the shown one is marked `▌` and drawn reversed, so it doesn't
-rest on colour. The Worktrees panel behaves as ever while it's shown, and
-keeps its selection while the other is. The rail takes 4 columns from the
-right side, and is left out when that would leave the right side under 3
-columns (a terminal under 23 columns wide).
+The rail left of the sidebar has one icon per panel, a list (`●━━`) for
+Worktrees and arrows both ways (`━━►` over `◄━━`) for PRs/MRs, each 3
+columns by 2 rows so it reads at a glance: a terminal draws all text at one
+size, so a single glyph would be no bigger than a letter. In a terminal
+that draws text at twice the size ([kitty's text sizing
+protocol](https://sw.kovidgoyal.net/kitty/text-sizing-protocol/), as in
+kitty; Ghostty doesn't yet), they are `≡` and `⇄` at that size instead. On a
+screen too short for them, they are `≡` and `⇄` a row each. The shown one
+is marked `▌` and drawn reversed, so it doesn't rest on colour. The
+Worktrees panel behaves as ever while it's shown, and keeps its selection
+while the other is. The rail takes 7 columns from the right side, and is
+left out when that would leave the right side under 3 columns (a terminal
+under 26 columns wide).
 
 - **News from the hidden sessions.** While the PRs/MRs panel is shown, the
   most pressing of the sessions' `!`, `✗` and `✓` badges, in that order,
-  shows beside `≡` for as long as that badge would show on the Worktrees
-  panel (see the badges under [In the Claude pane](#in-the-claude-pane)).
+  shows beside the Worktrees icon for as long as that badge would show on
+  the Worktrees panel (see the badges under [In the Claude
+  pane](#in-the-claude-pane)).
 - **The list** has the open GitHub PRs (read with `gh`) and GitLab MRs (read
   with `glab`) of every tracked repository, up to 50 each (`(50+)` for more),
   under a header with their count. The forge is picked by the host of the

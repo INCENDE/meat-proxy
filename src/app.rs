@@ -481,6 +481,9 @@ pub struct App {
     /// Where the rail is on screen when it has room, for clicks; set by
     /// main. The rail never takes keyboard focus.
     pub rail_rect: Option<Rect>,
+    /// Whether the terminal draws text at twice the size (the kitty text
+    /// sizing protocol), which the rail's icons are then; set by main.
+    pub scaled_text: bool,
     /// Where the PRs/MRs details are on screen while that panel is shown,
     /// for the wheel; set by main.
     pub details_rect: Option<Rect>,
@@ -641,6 +644,7 @@ impl App {
             pane_rect: None,
             sidebar_rect: None,
             rail_rect: None,
+            scaled_text: false,
             details_rect: None,
             pr_scroll: (0, None),
             pr_details_view: DetailsView::default(),
@@ -2278,16 +2282,15 @@ impl App {
         self.info(format!("Copied {}", count(chars, "character")));
     }
 
-    /// Show the panel whose rail icon is at row `y`. The icons stack from
-    /// under the rail's top border.
+    /// Show the panel whose rail icon is at row `y`, if any.
     fn click_rail(&mut self, y: u16) {
         let Some(r) = self.rail_rect else {
             return;
         };
-        let panel = y
-            .checked_sub(r.y.saturating_add(1))
-            .and_then(|line| Panel::ALL.get(usize::from(line)));
-        if let Some(&panel) = panel {
+        let panel = crate::ui::rail_icons(r)
+            .into_iter()
+            .find(|(_, icon)| (icon.y..icon.bottom()).contains(&y));
+        if let Some((panel, _)) = panel {
             self.set_panel(panel);
         }
     }
@@ -5373,27 +5376,31 @@ mod tests {
     #[test]
     fn a_rail_click_switches_the_panel_and_takes_the_keys_from_the_pane() {
         let (mut app, id, rx) = focused_app();
-        app.rail_rect = Some(ratatui::layout::Rect::new(0, 0, 4, 20));
+        app.rail_rect = Some(ratatui::layout::Rect::new(0, 0, 7, 20));
         app.pane_rect = Some(ratatui::layout::Rect::new(50, 1, 40, 10));
         let left = MouseButton::Left;
         let click = |app: &mut App, y| {
             app.handle(mouse(MouseEventKind::Down(left), 1, y)).unwrap();
         };
 
-        // The border and the space under the icons are no icons.
+        // The border, the row between the icons and the space under them
+        // are no icons.
         click(&mut app, 0);
         click(&mut app, 3);
+        click(&mut app, 6);
         click(&mut app, 19);
         assert_eq!(app.panel, Panel::Worktrees);
         assert_eq!(app.focus, Focus::Pane);
 
-        // The first icon, with the panel already shown, changes nothing.
+        // The first icon, either of its rows, with the panel already shown,
+        // changes nothing.
         click(&mut app, 1);
+        click(&mut app, 2);
         assert_eq!(app.panel, Panel::Worktrees);
         assert_eq!(app.focus, Focus::Pane);
 
         app.shown_session().unwrap().lock().process(b"\x1b[?1004h");
-        click(&mut app, 2);
+        click(&mut app, 5);
         assert_eq!(sent(&rx), b"\x1b[O", "Claude is told it lost focus");
         assert_eq!(app.panel, Panel::Prs);
         assert_eq!(app.focus, Focus::Sidebar, "no pane to type into");
@@ -5401,7 +5408,7 @@ mod tests {
         app.on_key(key(KeyCode::Char('z')));
         assert!(sent(&rx).is_empty());
 
-        click(&mut app, 1);
+        click(&mut app, 2);
         assert_eq!(app.panel, Panel::Worktrees);
         assert_eq!(app.list.selected(), Some(2));
         assert_eq!(app.shown_session().map(|s| s.id), Some(id));
